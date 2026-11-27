@@ -1,3 +1,4 @@
+// Modified by kdnk for wm on 2026-11-27. Original attribution is preserved in LICENSE.
 use crate::common::collections::HashSet;
 use crate::sys::screen::{ScreenInfo, SpaceId};
 
@@ -286,6 +287,34 @@ mod tests {
             ]);
 
         assert_eq!(active, vec![None, Some(SpaceId::new(2))]);
+    }
+
+    #[test]
+    fn disabled_space_overrides_an_enabled_display_after_default_changes() {
+        let mut policy = SpaceActivationPolicy::new();
+        let opt_in = SpaceActivationConfig {
+            default_disable: true,
+            one_space: false,
+        };
+        let opt_out = SpaceActivationConfig {
+            default_disable: false,
+            ..opt_in
+        };
+        let [first, second, third] = [1, 2, 3].map(SpaceId::new);
+        let ctx = ToggleSpaceContext {
+            space: first,
+            display_uuid: Some("display-a".into()),
+        };
+
+        policy.toggle_space_activated(opt_in, ctx.clone());
+        policy.toggle_space_activated(opt_out, ctx);
+
+        let active =
+            policy.compute_active_spaces(opt_in, &[Some(first), Some(second), Some(third)], &[
+                Some("display-a".into()),
+                Some("display-a".into()),
+            ]);
+        assert_eq!(active, vec![None, Some(second), None]);
     }
 
     #[test]
