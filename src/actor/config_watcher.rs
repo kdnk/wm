@@ -249,6 +249,65 @@ mod tests {
     }
 
     #[test]
+    fn registration_applies_an_edit_made_before_the_watch_was_installed() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        write_config(&path, false);
+        let (reactor_tx, updates) = actor::channel();
+        let config_tx = config_actor::ConfigActor::spawn_with_path(
+            config::Config::read(&path).unwrap(),
+            reactor_tx,
+            actor::channel().0,
+            path.clone(),
+        );
+        let (response, result) = std::sync::mpsc::sync_channel(1);
+        config_tx.try_send(ConfigEvent::QueryConfig(response)).unwrap();
+        assert!(!result.recv().unwrap().settings.animate);
+        write_config(&path, true);
+        let (actor, events) = ConfigWatcher::watch(config_tx, path.clone()).unwrap();
+        let mut watching = WatchingConfig { actor, events, updates };
+        watching.await_animate(true);
+        write_config(&path, false);
+        watching.await_animate(false);
+    }
+
+    #[test]
+    fn save_notification_preserves_an_edit_made_after_the_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        write_config(&path, false);
+        let mut watching = WatchingConfig::new(&path);
+        let tx = watching.actor.config_tx.clone();
+        let apply = |cmd| {
+            let (response, result) = std::sync::mpsc::sync_channel(1);
+            tx.try_send(ConfigEvent::ApplyConfig { cmd, response }).unwrap();
+            result.recv().unwrap().unwrap();
+        };
+        apply(ConfigCommand::SetAnimate(true));
+        apply(ConfigCommand::SaveConfig);
+        apply(ConfigCommand::SetAnimate(false));
+        watching.await_animate(true);
+        watching.await_animate(false);
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let event = watching
+                .events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if watching.actor.is_relevant(&event) {
+                watching.actor.handle_event(&watching.events, event);
+                break;
+            }
+        }
+        assert!(!watching.actor.query_config().unwrap().settings.animate);
+        assert!(watching.updates.try_recv().is_err());
+
+        apply(ConfigCommand::ReloadConfig);
+        watching.await_animate(true);
+    }
+
+    #[test]
     fn reloads_after_missing_parent_directories_are_created() {
         let directory = tempfile::Builder::new()
             .prefix("wm-config-watcher-")

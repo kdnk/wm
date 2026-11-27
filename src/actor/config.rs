@@ -247,6 +247,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reload_applies_edits_made_after_the_startup_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(&path, "[settings]\nanimate = false\n[keys]\n").unwrap();
+        let startup = Config::read(&path).unwrap();
+        std::fs::write(&path, "[settings]\nanimate = true\n[keys]\n").unwrap();
+        let (reactor_tx, mut updates) = actor::channel();
+        let mut actor = ConfigActor::load(startup, reactor_tx, actor::channel().0, path);
+        actor.handle_config_command(ConfigCommand::ReloadConfig).unwrap();
+        assert!(actor.config.settings.animate, "reload must apply the newer file");
+        assert!(matches!(
+            updates.try_recv().unwrap().1,
+            reactor::Event::ConfigUpdated(config) if config.settings.animate
+        ));
+    }
+
+    #[test]
     fn reload_rejects_semantic_errors_without_changing_runtime_or_document() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
