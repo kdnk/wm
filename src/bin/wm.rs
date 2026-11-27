@@ -1,13 +1,12 @@
 // Modified by kdnk for wm on 2026-11-14. Original attribution is preserved in LICENSE.
 use std::future::Future;
-use std::path::Path;
-use std::{io, process};
+use std::process;
 
 use clap::Parser;
 use objc2::MainThreadMarker;
 use objc2_application_services::AXUIElement;
 use tokio::join;
-use wm::actor::config::ConfigActor;
+use wm::actor::config::{ConfigActor, StartupConfig};
 use wm::actor::config_watcher::ConfigWatcher;
 use wm::actor::input::Input;
 use wm::actor::menu_bar::Menu;
@@ -21,7 +20,7 @@ use wm::actor::stack_line::StackLine;
 use wm::actor::window_notify as window_notify_actor;
 use wm::actor::wm_controller::{self, WmController};
 use wm::cli::Cli;
-use wm::common::config::{Config, config_file, restore_file};
+use wm::common::config::{config_file, restore_file};
 use wm::common::log;
 use wm::common::util::execute_startup_commands;
 use wm::ipc;
@@ -54,20 +53,6 @@ fn spawn_supervised<F: Future<Output = ()> + 'static>(
         .unwrap_or_else(|error| panic!("failed to spawn {name} thread: {error}"));
 }
 
-fn read_startup_config(path: &Path, allow_missing: bool) -> anyhow::Result<Config> {
-    match Config::read(path) {
-        Err(error)
-            if allow_missing
-                && error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
-        {
-            Ok(Config::default())
-        }
-        result => result,
-    }
-}
-
 fn main() {
     let mut opt = Cli::parse();
     if opt.run_command() {
@@ -95,7 +80,7 @@ fn main() {
     let config_path = opt.config.clone().unwrap_or_else(config_file);
     let load_config = || {
         wm::sys::hotkey::refresh_virtual_keymap(mtm);
-        match read_startup_config(&config_path, opt.config.is_none()) {
+        match StartupConfig::read(&config_path, opt.config.is_none()) {
             Ok(config) => config,
             Err(error) => {
                 eprintln!(
@@ -110,9 +95,10 @@ fn main() {
         load_config();
     }
     ensure_accessibility_permission();
-    let mut config = load_config();
-    config.settings.animate &= !opt.no_animate;
-    config.settings.default_disable |= opt.default_disable;
+    let mut startup = load_config();
+    startup.config.settings.animate &= !opt.no_animate;
+    startup.config.settings.default_disable |= opt.default_disable;
+    let config = startup.config.clone();
 
     init_window_sub_level_server_port();
 
@@ -179,14 +165,34 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Wm."
     );
     let events_tx = reactor.sender();
 
-    let config_tx = ConfigActor::spawn_with_path(
-        config.clone(),
+    let config_tx = ConfigActor::spawn(startup, events_tx.clone(), broadcast_tx.clone());
+
+    let wm_config = wm_controller::Config {
+        restore_file: restore_file(),
+        config: config.clone(),
+    };
+    let mc_channel =
+        wm::actor::mission_control::channel_if_enabled(&config.settings.ui.mission_control);
+    let mc_tx = mc_channel.as_ref().map(|(tx, _)| tx.clone());
+    let (_mc_native_tx, mc_native_rx) = wm::actor::channel();
+    let (wm_controller, wm_controller_sender) = WmController::new(
+        wm_config,
+        config_tx.clone(),
         events_tx.clone(),
-        broadcast_tx.clone(),
-        config_path.clone(),
+        input_tx.clone(),
+        stack_line_tx.clone(),
+        mc_tx.clone(),
+        Some(window_tx_store.clone()),
     );
 
-    ConfigWatcher::spawn(config_tx.clone(), config_path.clone());
+    let (spaces_actor, spaces_tx) =
+        SpacesActor::new(events_tx.clone(), wm_controller_sender.clone());
+    events_tx.send(reactor::Event::RegisterSenders {
+        wm: wm_controller_sender.clone(),
+        spaces: spaces_tx.clone(),
+        topology_guard: spaces_actor.topology_guard(),
+    });
+    ConfigWatcher::spawn(config_tx.clone(), config_path);
 
     let server_state = match ipc::run_mach_server(reactor.clone(), config_tx.clone()) {
         Ok(state) => state,
@@ -217,31 +223,6 @@ Enable it in System Settings > Desktop & Dock (Mission Control) and restart Wm."
         }
     });
 
-    let wm_config = wm_controller::Config {
-        restore_file: restore_file(),
-        config: config.clone(),
-    };
-    let mc_channel =
-        wm::actor::mission_control::channel_if_enabled(&config.settings.ui.mission_control);
-    let mc_tx = mc_channel.as_ref().map(|(tx, _)| tx.clone());
-    let (_mc_native_tx, mc_native_rx) = wm::actor::channel();
-    let (wm_controller, wm_controller_sender) = WmController::new(
-        wm_config,
-        config_tx.clone(),
-        events_tx.clone(),
-        input_tx.clone(),
-        stack_line_tx.clone(),
-        mc_tx.clone(),
-        Some(window_tx_store.clone()),
-    );
-
-    let (spaces_actor, spaces_tx) =
-        SpacesActor::new(events_tx.clone(), wm_controller_sender.clone());
-    events_tx.send(reactor::Event::RegisterSenders {
-        wm: wm_controller_sender.clone(),
-        spaces: spaces_tx.clone(),
-        topology_guard: spaces_actor.topology_guard(),
-    });
     let wn_actor = window_notify_actor::WindowNotify::new(
         events_tx.clone(),
         spaces_tx.clone(),
@@ -384,11 +365,11 @@ mod tests {
     fn startup_uses_defaults_only_for_a_missing_default_config() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
-        assert!(read_startup_config(&path, true).is_ok());
-        assert!(read_startup_config(&path, false).is_err());
+        assert!(StartupConfig::read(&path, true).is_ok());
+        assert!(StartupConfig::read(&path, false).is_err());
 
         std::fs::write(&path, "invalid config").unwrap();
-        assert!(read_startup_config(&path, true).is_err());
-        assert!(read_startup_config(&path, false).is_err());
+        assert!(StartupConfig::read(&path, true).is_err());
+        assert!(StartupConfig::read(&path, false).is_err());
     }
 }

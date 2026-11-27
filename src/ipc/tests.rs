@@ -28,14 +28,10 @@ fn config_ipc_queries_and_commands_complete_while_the_reactor_is_busy() {
     let directory = tempfile::tempdir().unwrap();
     let (reactor_tx, _reactor_events) = crate::actor::channel();
     let (events, _broadcasts) = crate::actor::channel();
-    let mut config = crate::common::config::Config::default();
-    config.settings.animate = true;
-    let config_tx = config_actor::ConfigActor::spawn_with_path(
-        config,
-        reactor_tx.clone(),
-        events,
-        directory.path().join("config.toml"),
-    );
+    let mut startup =
+        config_actor::StartupConfig::read(&directory.path().join("config.toml"), true).unwrap();
+    startup.config.settings.animate = true;
+    let config_tx = config_actor::ConfigActor::spawn(startup, reactor_tx.clone(), events);
     let handler = IpcRequestHandler {
         reactor: Rc::new(RefCell::new(test_reactor())),
         reactor_tx,

@@ -7,10 +7,9 @@ use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::actor::config::{self as config_actor, Event as ConfigEvent};
-use crate::common::config::{self, ConfigCommand};
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -20,7 +19,6 @@ pub struct ConfigWatcher {
     real_file_id: Option<(u64, u64)>,
     watcher: RecommendedWatcher,
     registered_parents: HashSet<PathBuf>,
-    last_text: Option<String>,
     config_tx: config_actor::Sender,
 }
 
@@ -64,10 +62,10 @@ impl ConfigWatcher {
             real_file_id: None,
             watcher,
             registered_parents: HashSet::new(),
-            last_text: None,
             config_tx,
         };
         actor.refresh_watches()?;
+        actor.reload_if_changed();
         Ok((actor, rx))
     }
 
@@ -146,56 +144,13 @@ impl ConfigWatcher {
         })
     }
 
-    fn reload_if_changed(&mut self) {
-        let text = match fs::read_to_string(&self.file) {
-            Ok(text) => text,
-            Err(error) => {
-                // Recreation with the same bytes still deserves a fresh attempt.
-                self.last_text = None;
-                warn!("Failed to read config file: {error}");
-                return;
-            }
-        };
-        if self.last_text.as_ref() == Some(&text) {
-            return;
-        }
-        // Runtime commands can change hot_reload before the file is saved.
-        let Ok(current) = self.query_config() else { return };
-        let text = self.last_text.insert(text);
-        if !current.settings.hot_reload {
-            match config::Config::parse(text) {
-                Ok(new_cfg) if new_cfg.keys != current.keys => {}
-                Ok(_) => return,
-                Err(error) => {
-                    warn!("Failed to parse config file for diff check: {error}");
-                    return;
-                }
-            }
-        }
-        if let Err(error) = self.request_reload() {
-            self.last_text = None;
+    fn reload_if_changed(&self) {
+        let (response, result) = std::sync::mpsc::sync_channel(1);
+        if self.config_tx.try_send(ConfigEvent::FileChanged(response)).is_ok()
+            && let Ok(Err(error)) = result.recv()
+        {
             warn!("Failed to reload config: {error}");
-        } else {
-            debug!("config reloaded successfully");
         }
-    }
-
-    fn request_reload(&self) -> Result<(), String> {
-        info!("requesting config reload");
-        let (response, result) = std::sync::mpsc::sync_channel(1);
-        self.config_tx
-            .try_send(ConfigEvent::ApplyConfig {
-                cmd: ConfigCommand::ReloadConfig,
-                response,
-            })
-            .map_err(|_| "Config actor unavailable".to_string())?;
-        result.recv().map_err(|_| "Config actor stopped before replying".to_string())?
-    }
-
-    fn query_config(&self) -> Result<config::Config, ()> {
-        let (response, result) = std::sync::mpsc::sync_channel(1);
-        self.config_tx.try_send(ConfigEvent::QueryConfig(response)).map_err(|_| ())?;
-        result.recv().map_err(|_| ())
     }
 }
 
@@ -204,7 +159,9 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::actor::config::StartupConfig;
     use crate::actor::{self, reactor};
+    use crate::common::config::{Config, ConfigCommand};
 
     struct WatchingConfig {
         actor: ConfigWatcher,
@@ -215,15 +172,19 @@ mod tests {
     impl WatchingConfig {
         fn new(path: &Path) -> Self {
             let (reactor_tx, updates) = actor::channel();
-            let config_tx = config_actor::ConfigActor::spawn_with_path(
-                config::Config::default(),
+            let config_tx = config_actor::ConfigActor::spawn(
+                StartupConfig::read(path, true).unwrap(),
                 reactor_tx,
                 actor::channel().0,
-                path.to_path_buf(),
             );
             let (actor, events) = ConfigWatcher::watch(config_tx, path.to_path_buf()).unwrap();
-            actor.query_config().unwrap();
             Self { actor, events, updates }
+        }
+
+        fn query_config(&self) -> Config {
+            let (response, result) = std::sync::mpsc::sync_channel(1);
+            self.actor.config_tx.try_send(ConfigEvent::QueryConfig(response)).unwrap();
+            result.recv().unwrap()
         }
 
         fn await_animate(&mut self, expected: bool) {
@@ -254,11 +215,10 @@ mod tests {
         let path = directory.path().join("config.toml");
         write_config(&path, false);
         let (reactor_tx, updates) = actor::channel();
-        let config_tx = config_actor::ConfigActor::spawn_with_path(
-            config::Config::read(&path).unwrap(),
+        let config_tx = config_actor::ConfigActor::spawn(
+            StartupConfig::read(&path, false).unwrap(),
             reactor_tx,
             actor::channel().0,
-            path.clone(),
         );
         let (response, result) = std::sync::mpsc::sync_channel(1);
         config_tx.try_send(ConfigEvent::QueryConfig(response)).unwrap();
@@ -300,7 +260,7 @@ mod tests {
                 break;
             }
         }
-        assert!(!watching.actor.query_config().unwrap().settings.animate);
+        assert!(!watching.query_config().settings.animate);
         assert!(watching.updates.try_recv().is_err());
 
         apply(ConfigCommand::ReloadConfig);

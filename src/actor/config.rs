@@ -17,11 +17,46 @@ pub enum Event {
     #[serde(skip)]
     QueryConfig(SyncSender<Config>),
     #[serde(skip)]
+    FileChanged(SyncSender<Result<(), String>>),
+    #[serde(skip)]
     ApplyConfig {
         cmd: ConfigCommand,
         #[serde(skip)]
         response: SyncSender<Result<(), String>>,
     },
+}
+
+pub struct StartupConfig {
+    pub config: Config,
+    document: ConfigDocument,
+    disk: Option<String>,
+    path: PathBuf,
+}
+
+impl StartupConfig {
+    pub fn read(path: &Path, allow_missing: bool) -> anyhow::Result<Self> {
+        let disk = match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let (document, config) = match &disk {
+            Some(text) => ConfigDocument::load(text)?,
+            None => (ConfigDocument::default(), Config::default()),
+        };
+        Ok(Self {
+            config,
+            document,
+            disk,
+            path: path.to_owned(),
+        })
+    }
+}
+
+#[derive(PartialEq)]
+enum Reload {
+    Explicit,
+    FileChanged,
 }
 
 pub struct ConfigActor {
@@ -37,51 +72,28 @@ pub struct ConfigActor {
 }
 
 impl ConfigActor {
-    pub fn spawn(config: Config, reactor_tx: reactor::Sender, events: BroadcastSender) -> Sender {
-        Self::spawn_with_path(config, reactor_tx, events, crate::common::config::config_file())
-    }
-
-    pub fn spawn_with_path(
-        config: Config,
+    pub fn spawn(
+        startup: StartupConfig,
         reactor_tx: reactor::Sender,
         events: BroadcastSender,
-        config_path: PathBuf,
     ) -> Sender {
         let (tx, rx) = actor::channel();
         std::thread::Builder::new()
             .name("config".to_string())
-            .spawn(move || Self::load(config, reactor_tx, events, config_path).run(rx))
+            .spawn(move || Self::new(startup, reactor_tx, events).run(rx))
             .unwrap();
         tx
     }
 
-    fn load(
-        config: Config,
-        reactor_tx: reactor::Sender,
-        events: BroadcastSender,
-        config_path: PathBuf,
-    ) -> Self {
-        let disk = read_disk(&config_path).unwrap_or_else(|error| {
-            tracing::warn!(%error, "Could not read config file");
-            None
-        });
-        // An unreadable startup file stays unknown, so later saves refuse to replace it.
-        let (document, disk) = match disk.as_deref().map(ConfigDocument::parse) {
-            Some(Ok(document)) => (document, disk),
-            Some(Err(error)) => {
-                tracing::warn!(%error, "Config file changed before the config actor started");
-                (ConfigDocument::default(), None)
-            }
-            None => (ConfigDocument::default(), None),
-        };
+    fn new(startup: StartupConfig, reactor_tx: reactor::Sender, events: BroadcastSender) -> Self {
         ConfigActor {
-            document,
-            disk,
+            document: startup.document,
+            disk: startup.disk,
             source_revision: 0,
-            config,
+            config: startup.config,
             reactor_tx,
             events,
-            config_path,
+            config_path: startup.path,
         }
     }
 
@@ -91,12 +103,41 @@ impl ConfigActor {
                 Event::QueryConfig(resp) => {
                     let _ = resp.send(self.config.clone());
                 }
+                Event::FileChanged(response) => {
+                    let _ = response.send(self.reload(Reload::FileChanged));
+                }
                 Event::ApplyConfig { cmd, response } => {
                     let res = self.handle_config_command(cmd);
                     let _ = response.send(res);
                 }
             }
         }
+    }
+
+    fn reload(&mut self, cause: Reload) -> Result<(), String> {
+        let Some(text) = read_disk(&self.config_path).map_err(|error| error.to_string())? else {
+            return match cause {
+                Reload::Explicit => Err("Config file not found".into()),
+                Reload::FileChanged => Ok(()),
+            };
+        };
+        if self.disk.as_ref() == Some(&text)
+            && (cause == Reload::FileChanged || self.document.to_string() == text)
+        {
+            return Ok(());
+        }
+        let (document, config) = ConfigDocument::load(&text).map_err(|error| error.to_string())?;
+        if cause == Reload::FileChanged
+            && !self.config.settings.hot_reload
+            && config.keys == self.config.keys
+        {
+            return Ok(());
+        }
+        self.config = config;
+        self.document = document;
+        self.disk = Some(text);
+        self.publish();
+        Ok(())
     }
 
     fn publish(&mut self) {
@@ -151,18 +192,7 @@ impl ConfigActor {
                 return Ok(());
             }
             ConfigCommand::SaveConfig => return self.persist(&self.document.clone()),
-            ConfigCommand::ReloadConfig => {
-                let text = read_disk(&self.config_path)
-                    .map_err(|e| e.to_string())?
-                    .ok_or("Config file not found")?;
-                // The watcher also reports Wm's own saves; unchanged files publish nothing.
-                if self.disk.as_ref() == Some(&text) && self.document.to_string() == text {
-                    return Ok(());
-                }
-                (self.document, self.config) =
-                    ConfigDocument::load(&text).map_err(|error| error.to_string())?;
-                self.disk = Some(text);
-            }
+            ConfigCommand::ReloadConfig => return self.reload(Reload::Explicit),
             ConfigCommand::Set { key, value } => {
                 self.config = self.document.set(key, value).map_err(|e| e.to_string())?;
             }
@@ -251,10 +281,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
         std::fs::write(&path, "[settings]\nanimate = false\n[keys]\n").unwrap();
-        let startup = Config::read(&path).unwrap();
+        let startup = StartupConfig::read(&path, false).unwrap();
         std::fs::write(&path, "[settings]\nanimate = true\n[keys]\n").unwrap();
         let (reactor_tx, mut updates) = actor::channel();
-        let mut actor = ConfigActor::load(startup, reactor_tx, actor::channel().0, path);
+        let mut actor = ConfigActor::new(startup, reactor_tx, actor::channel().0);
         actor.handle_config_command(ConfigCommand::ReloadConfig).unwrap();
         assert!(actor.config.settings.animate, "reload must apply the newer file");
         assert!(matches!(
@@ -270,11 +300,10 @@ mod tests {
         let text = "[settings]\nanimate = false\n[keys]\n";
         std::fs::write(&path, text).unwrap();
         let (reactor_tx, mut updates) = actor::channel();
-        let mut actor = ConfigActor::load(
-            Config::read(&path).unwrap(),
+        let mut actor = ConfigActor::new(
+            StartupConfig::read(&path, false).unwrap(),
             reactor_tx,
             actor::channel().0,
-            path.clone(),
         );
         let original = serde_json::to_value(&actor.config).unwrap();
         for (invalid, field) in [
@@ -309,8 +338,11 @@ mod tests {
         let text = include_str!("../../wm.default.toml");
         std::fs::write(&path, text).unwrap();
         let (reactor_tx, _updates) = actor::channel();
-        let mut actor =
-            ConfigActor::load(Config::default(), reactor_tx, actor::channel().0, path.clone());
+        let mut actor = ConfigActor::new(
+            StartupConfig::read(&path, true).unwrap(),
+            reactor_tx,
+            actor::channel().0,
+        );
         actor.handle_config_command(ConfigCommand::SetAnimate(true)).unwrap();
         actor.handle_config_command(ConfigCommand::SaveConfig).unwrap();
         assert_eq!(
@@ -346,11 +378,10 @@ mod tests {
         let path = directory.path().join("config.toml");
         std::fs::write(&path, "[settings]\nanimate = false\n[keys]\n").unwrap();
         let (reactor_tx, mut updates) = actor::channel();
-        let mut actor = ConfigActor::load(
-            Config::read(&path).unwrap(),
+        let mut actor = ConfigActor::new(
+            StartupConfig::read(&path, false).unwrap(),
             reactor_tx,
             actor::channel().0,
-            path.clone(),
         );
 
         // Own saves succeed, and the watcher's echo of them publishes nothing.
@@ -412,8 +443,11 @@ mod tests {
         let target = directory.path().join("dotfiles.toml");
         let path = directory.path().join("config.toml");
         let (reactor_tx, _updates) = actor::channel();
-        let mut actor =
-            ConfigActor::load(Config::default(), reactor_tx, actor::channel().0, path.clone());
+        let mut actor = ConfigActor::new(
+            StartupConfig::read(&path, true).unwrap(),
+            reactor_tx,
+            actor::channel().0,
+        );
         save_toggled_animate(&mut actor).unwrap();
         assert!(Config::read(&path).is_ok(), "an absent file is created");
         std::fs::remove_file(&path).unwrap();
@@ -438,8 +472,10 @@ mod tests {
     #[test]
     fn unread_and_dropped_replies_do_not_stall_actor() {
         let (reactor_tx, _updates) = actor::channel();
-        let config = Config::default();
-        let config_tx = ConfigActor::spawn(config.clone(), reactor_tx, actor::channel().0);
+        let directory = tempfile::tempdir().unwrap();
+        let startup = StartupConfig::read(&directory.path().join("config.toml"), true).unwrap();
+        let config = startup.config.clone();
+        let config_tx = ConfigActor::spawn(startup, reactor_tx, actor::channel().0);
         let (response, unread) = sync_channel(1);
         config_tx.try_send(Event::QueryConfig(response)).unwrap();
         let (response, dropped) = sync_channel(1);
