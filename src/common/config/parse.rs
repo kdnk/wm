@@ -289,13 +289,21 @@ fn validate_binding_command(
 }
 
 pub(super) fn migrate_legacy_resize_bindings(document: &mut toml::Value) -> bool {
-    let Some(keys) = document.get_mut("keys").and_then(toml::Value::as_table_mut) else {
-        return false;
-    };
-
     let mut migrated = false;
-    for (_, command) in keys.iter_mut() {
-        migrated |= migrate_legacy_resize_command(command);
+    let mut migrate_keymap = |keymap: &mut toml::Value| {
+        if let Some(keys) = keymap.as_table_mut() {
+            for (_, command) in keys {
+                migrated |= migrate_legacy_resize_command(command);
+            }
+        }
+    };
+    if let Some(keys) = document.get_mut("keys") {
+        migrate_keymap(keys);
+    }
+    if let Some(modes) = document.get_mut("binding_modes").and_then(toml::Value::as_table_mut) {
+        for (_, keymap) in modes {
+            migrate_keymap(keymap);
+        }
     }
     migrated
 }
