@@ -13,8 +13,6 @@ use crate::sys::screen::{ScreenInfo, SpaceId};
 pub struct SpaceActivationPolicy {
     disabled_spaces: HashSet<SpaceId>,
     enabled_spaces: HashSet<SpaceId>,
-
-    disabled_displays: HashSet<String>,
     enabled_displays: HashSet<String>,
 
     starting_space: Option<SpaceId>,
@@ -43,19 +41,14 @@ impl SpaceActivationPolicy {
     pub fn on_spaces_updated(&mut self, cfg: SpaceActivationConfig, screens: &[ScreenInfo]) {
         // Display preferences belong to durable UUIDs, never a reusable live ScreenId.
         // Native Space identity is transferred only by an authoritative remap.
-        for screen in screens {
-            let Some(space) = screen.space else { continue };
-            let Some(display_uuid) = screen.display_uuid_opt() else {
-                continue;
-            };
-
-            if cfg.default_disable {
-                if self.enabled_displays.contains(display_uuid) {
+        if cfg.default_disable {
+            for screen in screens {
+                if let Some(space) = screen.space
+                    && screen
+                        .display_uuid_opt()
+                        .is_some_and(|uuid| self.enabled_displays.contains(uuid))
+                {
                     self.enabled_spaces.insert(space);
-                }
-            } else {
-                if self.disabled_displays.contains(display_uuid) {
-                    self.disabled_spaces.insert(space);
                 }
             }
         }
@@ -74,28 +67,22 @@ impl SpaceActivationPolicy {
     /// This mutates the policy state only; Reactor is responsible for recomputing
     /// active spaces and performing any follow-up actions.
     pub fn toggle_space_activated(&mut self, cfg: SpaceActivationConfig, ctx: ToggleSpaceContext) {
-        let space_currently_enabled = if cfg.default_disable {
-            self.enabled_spaces.contains(&ctx.space)
-        } else {
-            !self.disabled_spaces.contains(&ctx.space)
-        };
-
-        if space_currently_enabled {
-            if cfg.default_disable {
-                self.enabled_spaces.remove(&ctx.space);
-                if let Some(uuid) = ctx.display_uuid.as_ref() {
-                    self.enabled_displays.remove(uuid);
-                }
-            } else {
+        if !cfg.default_disable {
+            if !self.disabled_spaces.remove(&ctx.space) {
                 self.disabled_spaces.insert(ctx.space);
             }
-        } else if cfg.default_disable {
-            self.enabled_spaces.insert(ctx.space);
-            if let Some(uuid) = ctx.display_uuid.as_ref() {
-                self.enabled_displays.insert(uuid.clone());
+            return;
+        }
+
+        if self.enabled_spaces.remove(&ctx.space) {
+            if let Some(uuid) = ctx.display_uuid {
+                self.enabled_displays.remove(&uuid);
             }
         } else {
-            self.disabled_spaces.remove(&ctx.space);
+            self.enabled_spaces.insert(ctx.space);
+            if let Some(uuid) = ctx.display_uuid {
+                self.enabled_displays.insert(uuid);
+            }
         }
     }
 
@@ -105,37 +92,26 @@ impl SpaceActivationPolicy {
         cur_spaces: &[Option<SpaceId>],
         cur_display_uuids: &[Option<String>],
     ) -> Vec<Option<SpaceId>> {
-        let mut out: Vec<Option<SpaceId>> = cur_spaces.to_vec();
-
-        for (idx, space_opt) in out.iter_mut().enumerate() {
-            let display_uuid = cur_display_uuids.get(idx).and_then(|v| v.as_ref());
-            let (display_enabled, display_disabled) = if cfg.default_disable {
-                (
-                    display_uuid.map(|u| self.enabled_displays.contains(u)).unwrap_or(false),
-                    display_uuid.map(|u| self.disabled_displays.contains(u)).unwrap_or(false),
-                )
-            } else {
-                (false, false)
-            };
-
-            // this is the core logic for deciding whats what
-            let enabled = match *space_opt {
-                _ if self.login_window_active => false,
-                Some(space) if cfg.one_space && Some(space) != self.starting_space => false,
-                Some(space) if self.disabled_spaces.contains(&space) => false,
-                _ if display_disabled => false,
-                Some(space) if self.enabled_spaces.contains(&space) => true,
-                _ if display_enabled => true,
-                _ if cfg.default_disable => false,
-                _ => true,
-            };
-
-            if !enabled {
-                *space_opt = None;
-            }
+        if self.login_window_active {
+            return vec![None; cur_spaces.len()];
         }
-
-        out
+        cur_spaces
+            .iter()
+            .enumerate()
+            .map(|(idx, &space)| {
+                let space = space?;
+                if (cfg.one_space && Some(space) != self.starting_space)
+                    || self.disabled_spaces.contains(&space)
+                {
+                    return None;
+                }
+                if !cfg.default_disable || self.enabled_spaces.contains(&space) {
+                    return Some(space);
+                }
+                let uuid = cur_display_uuids.get(idx)?.as_ref()?;
+                self.enabled_displays.contains(uuid).then_some(space)
+            })
+            .collect()
     }
 
     pub fn on_space_remapped(&mut self, old_space: SpaceId, new_space: SpaceId) {
