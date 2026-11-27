@@ -1,13 +1,9 @@
 // Modified by kdnk for wm on 2026-11-14. Original attribution is preserved in LICENSE.
 use std::path::PathBuf;
 
-use serde::Deserialize;
-
-use super::parse::migrate_legacy_resize_bindings;
 use super::*;
 use crate::actor::reactor;
 use crate::actor::wm_controller::WmCommand;
-use crate::common::collections::HashMap;
 use crate::layout_engine::{LayoutCommand, ResizeOrientation};
 use crate::sys::hotkey::Modifiers;
 
@@ -388,13 +384,9 @@ fn horizontal_mouse_warp_config_parsing() {
 
 #[test]
 fn resize_command_config_supports_legacy_and_oriented_forms() {
-    #[derive(Deserialize)]
-    struct TestConfig {
-        keys: HashMap<String, WmCommand>,
-    }
-
-    let mut document: toml::Value = toml::from_str(
+    let config = super::parse::parse_config_file(
         r#"
+            [settings]
             [keys]
             legacy = "resize_window_grow"
             vertical = { resize_window_shrink = "vertical" }
@@ -403,8 +395,6 @@ fn resize_command_config_supports_legacy_and_oriented_forms() {
             "#,
     )
     .unwrap();
-    assert!(migrate_legacy_resize_bindings(&mut document));
-    let config: TestConfig = document.try_into().unwrap();
 
     assert_eq!(
         config.keys["legacy"],

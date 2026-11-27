@@ -288,12 +288,11 @@ fn validate_binding_command(
     Ok(())
 }
 
-pub(super) fn migrate_legacy_resize_bindings(document: &mut toml::Value) -> bool {
-    let mut migrated = false;
-    let mut migrate_keymap = |keymap: &mut toml::Value| {
+fn migrate_legacy_resize_bindings(document: &mut toml::Value) {
+    let migrate_keymap = |keymap: &mut toml::Value| {
         if let Some(keys) = keymap.as_table_mut() {
             for (_, command) in keys {
-                migrated |= migrate_legacy_resize_command(command);
+                migrate_legacy_resize_command(command);
             }
         }
     };
@@ -305,27 +304,19 @@ pub(super) fn migrate_legacy_resize_bindings(document: &mut toml::Value) -> bool
             migrate_keymap(keymap);
         }
     }
-    migrated
 }
 
-fn migrate_legacy_resize_command(command: &mut toml::Value) -> bool {
+fn migrate_legacy_resize_command(command: &mut toml::Value) {
     if let Some(commands) = command.as_array_mut() {
-        let mut migrated = false;
         for command in commands {
-            migrated |= migrate_legacy_resize_command(command);
+            migrate_legacy_resize_command(command);
         }
-        return migrated;
+    } else if let Some(name @ ("resize_window_grow" | "resize_window_shrink")) = command.as_str() {
+        *command = toml::Value::Table(toml::map::Map::from_iter([(
+            name.to_string(),
+            toml::Value::String("horizontal".to_string()),
+        )]));
     }
-    let legacy_name = match command.as_str() {
-        Some("resize_window_grow") => "resize_window_grow",
-        Some("resize_window_shrink") => "resize_window_shrink",
-        _ => return false,
-    };
-    *command = toml::Value::Table(toml::map::Map::from_iter([(
-        legacy_name.to_string(),
-        toml::Value::String("horizontal".to_string()),
-    )]));
-    true
 }
 
 fn migrate_disabled_floating_rules(document: &mut toml::Value) {
@@ -344,36 +335,32 @@ fn migrate_disabled_floating_rules(document: &mut toml::Value) {
     }
 }
 
-fn migrate_legacy_window_snapping(document: &mut toml::Value) -> bool {
-    let Some(settings) = document.get_mut("settings").and_then(toml::Value::as_table_mut) else {
-        return false;
-    };
-    settings.remove("window_snapping").is_some()
+fn migrate_legacy_window_snapping(document: &mut toml::Value) {
+    if let Some(settings) = document.get_mut("settings").and_then(toml::Value::as_table_mut) {
+        settings.remove("window_snapping");
+    }
 }
 
 /// The stack line became native tabs: drop the old indicator colors and raise thin
 /// indicator thicknesses to the smallest usable tab bar.
-fn migrate_legacy_stack_line(document: &mut toml::Value) -> bool {
+fn migrate_legacy_stack_line(document: &mut toml::Value) {
     let Some(stack_line) = ["settings", "ui", "stack_line"]
         .into_iter()
         .try_fold(document, |table, key| table.get_mut(key))
         .and_then(toml::Value::as_table_mut)
     else {
-        return false;
+        return;
     };
-    let mut migrated = false;
     for key in ["selected_color", "unselected_color", "border_color"] {
-        migrated |= stack_line.remove(key).is_some();
+        stack_line.remove(key);
     }
     let min = StackLineSettings::MIN_THICKNESS;
     if let Some(thickness) = stack_line.get_mut("thickness") {
         let value = thickness.as_float().or_else(|| thickness.as_integer().map(|v| v as f64));
         if value.is_some_and(|value| value.is_finite() && value < min) {
             *thickness = toml::Value::Float(min);
-            migrated = true;
         }
     }
-    migrated
 }
 
 pub(super) fn parse_config_file(buf: &str) -> Result<ConfigSource, toml::de::Error> {
