@@ -154,12 +154,10 @@ impl Config {
                     bail!("`default` is reserved and cannot be defined in [binding_modes]");
                 }
 
-                let mut binding_sets: Vec<_> = c.binding_modes.into_iter().collect();
-                binding_sets.sort_by(|a, b| a.0.cmp(&b.0));
-                binding_sets.insert(0, ("default".to_string(), c.keys));
-
-                let mut binding_mode_specs = Vec::with_capacity(binding_sets.len());
+                let mut binding_mode_specs = Vec::with_capacity(1 + c.binding_modes.len());
                 let mut keys = Vec::new();
+                let binding_sets =
+                    std::iter::once(("default".to_string(), c.keys)).chain(c.binding_modes);
                 for (mode, bindings) in binding_sets {
                     let mut specs = Vec::with_capacity(bindings.len());
                     let mut assigned = HashSet::default();

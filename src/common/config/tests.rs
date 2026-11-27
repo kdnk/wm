@@ -654,12 +654,13 @@ fn custom_binding_modes_parse_and_expand_modifier_combinations() {
                 "Alt + R" = { binding_mode = "resize" }
                 [binding_modes.resize]
                 "nav + N" = { binding_mode = "default" }
+                [binding_modes.alpha]
             "#,
     )
     .unwrap();
-    assert_eq!(config.binding_mode_specs[0].0, "default");
-    assert_eq!(config.binding_mode_specs[1].0, "resize");
-    assert!(config.binding_mode_specs[1]
+    let modes: Vec<_> = config.binding_mode_specs.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(modes, ["default", "alpha", "resize"]);
+    assert!(config.binding_mode_specs[2]
             .1
             .iter()
             .any(|(spec, command)| spec == "Alt + Shift + N"
