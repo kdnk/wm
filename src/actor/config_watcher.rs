@@ -10,8 +10,20 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tracing::{info, warn};
 
 use crate::actor::config::{self as config_actor, Event as ConfigEvent};
+use crate::common::config::ConfigDocument;
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
+
+fn canonicalize_parent(file: PathBuf) -> PathBuf {
+    file.ancestors()
+        .skip(1)
+        .find_map(|parent| {
+            fs::canonicalize(parent)
+                .ok()
+                .map(|canonical| canonical.join(file.strip_prefix(parent).unwrap()))
+        })
+        .unwrap_or(file)
+}
 
 pub struct ConfigWatcher {
     file: PathBuf,
@@ -39,16 +51,7 @@ impl ConfigWatcher {
         file: PathBuf,
     ) -> notify::Result<(Self, Receiver<Event>)> {
         // FSEvents reports absolute paths; preserve the final symlink itself.
-        let file = std::path::absolute(file)?;
-        let file = file
-            .ancestors()
-            .skip(1)
-            .find_map(|parent| {
-                fs::canonicalize(parent)
-                    .ok()
-                    .map(|parent_path| parent_path.join(file.strip_prefix(parent).unwrap()))
-            })
-            .unwrap_or(file);
+        let file = canonicalize_parent(std::path::absolute(file)?);
         let (tx, rx) = channel();
         let watcher = notify::recommended_watcher(move |event| match event {
             Ok(event) => {
@@ -105,8 +108,10 @@ impl ConfigWatcher {
     }
 
     fn refresh_watches(&mut self) -> notify::Result<()> {
-        // Keep the last target when it disappears so recreation is still observed.
-        let real_file = fs::canonicalize(&self.file).ok().or_else(|| self.real_file.clone());
+        let real_file = ConfigDocument::resolve_path(&self.file)
+            .map(canonicalize_parent)
+            .ok()
+            .or_else(|| self.real_file.clone());
         // Watch directories so atomic replacements, deletions, and symlink retargeting stay visible.
         let parents: HashSet<_> = self
             .file
