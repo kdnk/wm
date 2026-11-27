@@ -1,7 +1,7 @@
+// Modified by kdnk for wm on 2026-11-27. Original attribution is preserved in LICENSE.
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use dashmap::mapref::entry::Entry;
 use objc2_core_foundation::CGRect;
 
 use crate::actor::reactor::transaction_manager::TransactionId;
@@ -21,14 +21,7 @@ impl WindowTxStore {
     pub fn new() -> Self { Self::default() }
 
     pub fn insert(&self, id: WindowServerId, txid: TransactionId, target: CGRect) {
-        match self.0.entry(id) {
-            Entry::Occupied(mut entry) => {
-                *entry.get_mut() = TxRecord { txid, target: Some(target) }
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(TxRecord { txid, target: Some(target) });
-            }
-        }
+        self.0.insert(id, TxRecord { txid, target: Some(target) });
     }
 
     pub fn get(&self, id: &WindowServerId) -> Option<TxRecord> {
@@ -52,26 +45,15 @@ impl WindowTxStore {
         }
     }
 
-    pub fn next_txid(&self, id: WindowServerId) -> TransactionId { self.advance(id, None) }
-
-    fn advance(&self, id: WindowServerId, target: Option<CGRect>) -> TransactionId {
+    pub fn next_txid(&self, id: WindowServerId) -> TransactionId {
         let mut record = self.0.entry(id).or_default();
         record.txid = record.txid.next();
-        record.target = target;
+        record.target = None;
         record.txid
     }
 
     pub fn set_last_txid(&self, id: WindowServerId, txid: TransactionId) {
-        match self.0.entry(id) {
-            Entry::Occupied(mut entry) => {
-                let record = entry.get_mut();
-                record.txid = txid;
-                record.target = None;
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(TxRecord { txid, target: None });
-            }
-        }
+        self.0.insert(id, TxRecord { txid, target: None });
     }
 
     pub fn last_txid(&self, id: &WindowServerId) -> TransactionId {
@@ -115,24 +97,29 @@ mod tests {
     }
 
     #[test]
-    fn next_txid_advances_after_clearing_target() {
+    fn next_txid_advances_from_the_stored_id_and_clears_its_target() {
         let store = WindowTxStore::new();
         let wsid = WindowServerId::new(2);
 
-        let txid_1 = store.next_txid(wsid);
+        let txid_1 = TransactionId::default().next();
         let target = CGRect::new(CGPoint::new(1.0, 2.0), CGSize::new(3.0, 4.0));
         store.insert(wsid, txid_1, target);
-        store.clear_target(&wsid);
+        assert_eq!(store.get(&wsid).unwrap().target, Some(target));
 
         let txid_2 = store.next_txid(wsid);
         assert_eq!(txid_2, txid_1.next());
+        assert_eq!(store.last_txid(&wsid), txid_2);
+        assert_eq!(store.get(&wsid).unwrap().target, None);
     }
 
     #[test]
     fn set_last_txid_clears_any_stale_target() {
         let store = WindowTxStore::new();
         let wsid = WindowServerId::new(3);
-        let txid_1 = store.next_txid(wsid);
+        let txid_1 = TransactionId::default().next();
+        store.set_last_txid(wsid, txid_1);
+        assert_eq!(store.last_txid(&wsid), txid_1);
+        assert_eq!(store.get(&wsid).unwrap().target, None);
         let target = CGRect::new(CGPoint::new(5.0, 6.0), CGSize::new(7.0, 8.0));
         store.insert(wsid, txid_1, target);
 
