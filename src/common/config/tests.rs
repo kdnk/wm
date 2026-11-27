@@ -240,6 +240,40 @@ fn virtual_workspace_prevent_wrapping_defaults_to_false_and_accepts_suggested_al
 }
 
 #[test]
+fn setting_workspace_wrapping_uses_the_spelling_in_the_document() {
+    for (stored, requested) in [
+        ("prevent_wrapping_around", "prevent_wrapping"),
+        ("prevent_wrapping", "prevent_wrapping_around"),
+    ] {
+        let text = format!("[settings]\n[keys]\n[virtual_workspaces]\n{stored} = false # keep\n");
+        let key = format!("virtual_workspaces.{requested}");
+        let mut document = ConfigDocument::parse(&text).unwrap();
+        let config = document.set(&key, &true.into()).unwrap();
+        assert!(config.virtual_workspaces.prevent_wrapping);
+        assert_eq!(document.to_string(), text.replace("false", "true"));
+        let config = document.set(&key, &serde_json::Value::Null).unwrap();
+        assert!(!config.virtual_workspaces.prevent_wrapping);
+        assert!(!document.to_string().contains(stored));
+    }
+}
+
+#[test]
+fn modifier_combinations_can_use_both_workspace_wrapping_spellings() {
+    let mut document = ConfigDocument::parse(
+        "[settings]\n[keys]\n[modifier_combinations]\nprevent_wrapping_around = 'Alt'\n",
+    )
+    .unwrap();
+    document
+        .update(|source| {
+            source.modifier_combinations.insert("prevent_wrapping".into(), "Shift".into());
+        })
+        .unwrap();
+    let combinations = document.source().unwrap().modifier_combinations;
+    assert_eq!(combinations["prevent_wrapping_around"], "Alt");
+    assert_eq!(combinations["prevent_wrapping"], "Shift");
+}
+
+#[test]
 fn app_rules_parse_placement_size_and_focus() {
     let settings: VirtualWorkspaceSettings = toml::from_str(
         r#"
@@ -401,6 +435,18 @@ fn resize_command_config_supports_legacy_and_oriented_forms() {
             ))),
         ])
     );
+}
+
+#[test]
+fn named_binding_modes_accept_resize_shorthand_in_single_commands_and_sequences() {
+    let bindings = r#"
+        H = "resize_window_shrink"
+        L = ["resize_window_grow", { resize_window_shrink = "vertical" }]
+    "#;
+    let text = format!("[settings]\n[keys]{bindings}\n[binding_modes.resize]{bindings}");
+    let (document, config) = ConfigDocument::load(&text).unwrap();
+    assert_eq!(config.binding_mode_specs[1].1, config.binding_mode_specs[0].1);
+    assert_eq!(document.to_string(), text);
 }
 
 #[test]
@@ -847,6 +893,41 @@ fn document_save_preserves_symlink_and_reloadable_source() {
     assert!(link.is_symlink());
     assert_eq!(std::fs::read_to_string(&target).unwrap(), document.to_string());
     assert!(Config::read(&link).unwrap().settings.animate);
+}
+
+#[test]
+fn document_save_recreates_the_target_of_relative_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("config.toml");
+    let dotfiles = dir.path().join("dotfiles");
+    std::fs::create_dir(&dotfiles).unwrap();
+    let second = dotfiles.join("wm.toml");
+    std::os::unix::fs::symlink("dotfiles/wm.toml", &link).unwrap();
+    std::os::unix::fs::symlink("wm/config.toml", &second).unwrap();
+
+    let document = ConfigDocument::default();
+    document.save(&link).unwrap();
+    assert!(link.is_symlink());
+    assert!(second.is_symlink());
+    assert_eq!(
+        std::fs::read_to_string(dotfiles.join("wm/config.toml")).unwrap(),
+        document.to_string()
+    );
+}
+
+#[test]
+fn document_save_preserves_symlinks_in_a_cycle() {
+    for target in ["config.toml", "missing/../config.toml"] {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("config.toml");
+        let second = dir.path().join("wm.toml");
+        std::os::unix::fs::symlink("wm.toml", &link).unwrap();
+        std::os::unix::fs::symlink(target, &second).unwrap();
+
+        assert!(ConfigDocument::default().save(&link).is_err(), "{target}");
+        assert!(link.is_symlink());
+        assert!(second.is_symlink());
+    }
 }
 
 #[test]
