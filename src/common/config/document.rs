@@ -1,6 +1,6 @@
 // Modified by kdnk for wm on 2026-11-14. Original attribution is preserved in LICENSE.
-use std::io::Write;
-use std::path::Path;
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike};
@@ -129,14 +129,37 @@ impl ConfigDocument {
         Ok(runtime)
     }
 
+    pub(crate) fn resolve_path(path: &Path) -> io::Result<PathBuf> {
+        let mut candidate = path.to_path_buf();
+        loop {
+            match candidate.canonicalize() {
+                Ok(existing) => return Ok(existing),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            match candidate.read_link() {
+                Ok(link) => candidate.set_file_name(link),
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(candidate),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Atomic replacement in the target directory, including symlink targets.
     /// Documents are validated when created or edited, so saving does not reparse.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let parent =
-            target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        let (target, mut file) = loop {
+            let target = Self::resolve_path(path)?;
+            let parent =
+                target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            match tempfile::NamedTempFile::new_in(parent) {
+                Ok(file) => break (target, file),
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    std::fs::create_dir_all(parent)?
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
         if let Ok(metadata) = std::fs::metadata(&target) {
             file.as_file().set_permissions(metadata.permissions())?;
         }
