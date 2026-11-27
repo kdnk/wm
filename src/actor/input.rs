@@ -3,7 +3,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::panic::AssertUnwindSafe;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -16,7 +15,10 @@ use objc2_core_graphics::{
     CGDisplayBounds, CGEvent, CGEventField, CGEventFlags, CGEventMask, CGEventSource,
     CGEventSourceStateID, CGEventTapLocation as CGTapLoc, CGEventTapProxy, CGEventType,
 };
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, error, warn};
+
+mod bindings;
+use bindings::BindingModes;
 
 use super::reactor::{self, Event};
 use crate::actor;
@@ -136,11 +138,7 @@ pub struct Input {
     #[cfg(not(test))]
     tap_generation: Cell<u64>,
     disable_hotkey: RefCell<Option<Hotkey>>,
-    binding_mode_specs: RefCell<BindingModeSpecs>,
-    hotkeys: RefCell<Vec<HashMap<Hotkey, Vec<WmCommand>>>>,
-    mode_indices: RefCell<HashMap<String, usize>>,
-    active_mode: Cell<usize>,
-    hotkeys_active: Cell<bool>,
+    bindings: RefCell<BindingModes>,
     wm_sender: wm_controller::Sender,
     mission_control_tx: RefCell<Option<super::mission_control::Sender>>,
 }
@@ -231,7 +229,7 @@ impl Input {
         let disable_hotkey = self.disable_hotkey.borrow();
         let keyed_disable =
             disable_hotkey.as_ref().is_some_and(|key| !is_modifier_key(key.key_code));
-        let hotkeys_enabled = self.hotkeys.borrow().iter().any(|map| !map.is_empty());
+        let hotkeys_enabled = self.bindings.borrow().has_hotkeys();
         let track_focus_input = state.event_processing_enabled && state.mouse_follows_focus;
         let mut mask = build_event_mask(
             // Keyboard launchers must end wake/unlock activation suppression
@@ -422,15 +420,11 @@ impl Input {
             #[cfg(not(test))]
             tap_generation: Cell::new(0),
             disable_hotkey: RefCell::new(disable_hotkey),
-            binding_mode_specs: RefCell::new(Vec::new()),
-            hotkeys: RefCell::new(Vec::new()),
-            mode_indices: RefCell::new(HashMap::default()),
-            active_mode: Cell::new(0),
-            hotkeys_active: Cell::new(false),
+            bindings: RefCell::default(),
             wm_sender,
             mission_control_tx: RefCell::new(mission_control_tx),
         };
-        input.install_binding_specs(config.binding_mode_specs);
+        input.update_binding_specs(config.binding_mode_specs);
         input
     }
 
@@ -675,31 +669,23 @@ impl Input {
                 should_rebuild_mask = true;
             }
             Request::EnableHotkeys => {
-                if !self.hotkeys_active.replace(true) {
-                    self.rebuild_binding_maps();
-                    should_rebuild_mask = true;
-                }
+                should_rebuild_mask = self.bindings.borrow_mut().enable();
             }
             Request::SetBindingMode(target) => self.transition_binding_mode(&target),
             Request::KeyboardLayoutChanged => {
-                if self.hotkeys_active.get() {
-                    self.rebuild_binding_maps();
-                    should_rebuild_mask = true;
-                }
+                should_rebuild_mask = self.bindings.borrow_mut().rebuild();
             }
             Request::ConfigUpdated(new_config) => {
                 self.activate_on_hotkey_release
                     .set(new_config.settings.ui.mission_control.activate_on_hotkey_release);
                 self.overview_hotkey.set(None);
-                if *self.binding_mode_specs.borrow() != new_config.binding_mode_specs {
-                    self.install_binding_specs(new_config.binding_mode_specs.clone());
-                }
+                state.gesture_settings = super::gesture::Settings::new(&new_config);
+                self.update_binding_specs(new_config.binding_mode_specs);
                 if !new_config.settings.drag_drop.enabled
                     || new_config.settings.drag_drop != state.mouse_settings
                 {
                     self.cancel_captured_drag(&mut state);
                 }
-                state.gesture_settings = super::gesture::Settings::new(&new_config);
                 let mouse_hides_on_focus = new_config.settings.mouse_hides_on_focus;
                 let focus_follows_mouse_config_enabled = new_config.settings.focus_follows_mouse;
                 let mouse_features_enabled = new_config.settings.drag_drop.enabled;
@@ -952,10 +938,7 @@ impl Input {
                                     ),
                                     key_code,
                                 );
-                                self.hotkeys
-                                    .borrow()
-                                    .get(self.active_mode.get())
-                                    .is_some_and(|bindings| bindings.contains_key(&hotkey))
+                                self.bindings.borrow().commands(&hotkey).is_some()
                             });
                         if !configured_hotkey {
                             if matches!(
@@ -1327,9 +1310,8 @@ impl Input {
                     modifiers_from_flags_with_keys(state.current_flags, &state.pressed_keys),
                     key_code,
                 );
-                let active_mode = self.active_mode.get();
-                let bindings = self.hotkeys.borrow();
-                if let Some(commands) = bindings.get(active_mode).and_then(|map| map.get(&hotkey)) {
+                let bindings = self.bindings.borrow();
+                if let Some(commands) = bindings.commands(&hotkey) {
                     // A held key generates repeated KeyDown events. Hotkeys
                     // are press-triggered, so dispatching those repeats can
                     // execute a command over and over. This is especially
@@ -1386,73 +1368,16 @@ impl Input {
         true
     }
 
-    fn active_binding_mode(&self) -> String {
-        self.binding_mode_specs
-            .borrow()
-            .get(self.active_mode.get())
-            .map(|(name, _)| name.clone())
-            .unwrap_or_else(|| "default".into())
-    }
-
-    fn notify_binding_mode_changed(&self, previous_mode: String) {
-        let mode = self.active_binding_mode();
-        if mode != previous_mode {
+    fn update_binding_specs(&self, specs: BindingModeSpecs) {
+        if let Some(mode) = self.bindings.borrow_mut().update(specs) {
             self.events_tx.send(Event::BindingModeChanged { mode });
         }
     }
 
-    fn install_binding_specs(&self, specs: BindingModeSpecs) {
-        let previous_mode = self.active_binding_mode();
-        let indices = specs
-            .iter()
-            .enumerate()
-            .map(|(index, (name, _))| (name.clone(), index))
-            .collect();
-        *self.binding_mode_specs.borrow_mut() = specs;
-        *self.mode_indices.borrow_mut() = indices;
-        self.active_mode.set(0);
-        self.notify_binding_mode_changed(previous_mode);
-        if self.hotkeys_active.get() {
-            self.rebuild_binding_maps();
-        }
-    }
-
     fn transition_binding_mode(&self, target: &str) {
-        if let Some(&index) = self.mode_indices.borrow().get(target) {
-            let previous_mode = self.active_binding_mode();
-            self.active_mode.set(index);
-            self.notify_binding_mode_changed(previous_mode);
+        if self.bindings.borrow().select(target) {
+            self.events_tx.send(Event::BindingModeChanged { mode: target.to_owned() });
         }
-    }
-
-    fn rebuild_binding_maps(&self) {
-        let specs = self.binding_mode_specs.borrow();
-        let mut maps = Vec::with_capacity(specs.len());
-        for (mode, bindings) in specs.iter() {
-            let mut map: HashMap<Hotkey, Vec<WmCommand>> = HashMap::default();
-            for (spec, command) in bindings {
-                let Ok(hotkey) = Hotkey::from_str(spec) else {
-                    warn!(%spec, %mode, "Skipping hotkey that no longer resolves for current keyboard layout");
-                    continue;
-                };
-                let mut insert = |hotkey| {
-                    let entry = map.entry(hotkey).or_default();
-                    if !entry.contains(command) {
-                        entry.push(command.clone());
-                    }
-                };
-                if hotkey.modifiers.has_generic_modifiers() {
-                    for modifiers in hotkey.modifiers.expand_to_specific() {
-                        insert(Hotkey::new(modifiers, hotkey.key_code));
-                    }
-                } else {
-                    insert(hotkey);
-                }
-            }
-            maps.push(map);
-        }
-        trace!("Updated hotkey maps for current keyboard layout: {}", maps.len());
-        *self.hotkeys.borrow_mut() = maps;
     }
 }
 
@@ -2656,7 +2581,6 @@ mod tests {
     #[test]
     fn mask_tracks_mouse_feature_enablement() {
         let (input, _, _) = input();
-        assert!(input.hotkeys.borrow().is_empty());
         let keyboard_mask = 1u64 << CGEventType::KeyDown.0;
         assert_eq!(input.desired_event_mask(), keyboard_mask);
         input.state.borrow_mut().mouse_features_enabled = false;
@@ -2702,13 +2626,11 @@ mod tests {
     fn hotkey_maps_are_deferred_until_app_events_are_registered() {
         std::thread::spawn(|| {
             let (input, _, _) = input();
-            assert!(!input.hotkeys_active.get());
-            assert!(input.hotkeys.borrow().is_empty());
-
-            input.hotkeys_active.set(true);
-            input.rebuild_binding_maps();
-
-            assert!(!input.hotkeys.borrow().is_empty());
+            assert!(!input.bindings.borrow().has_hotkeys());
+            let (recovery, _) = tokio::sync::mpsc::unbounded_channel();
+            input.on_request(Request::KeyboardLayoutChanged, &recovery);
+            assert!(!input.bindings.borrow().has_hotkeys());
+            input.on_request(Request::EnableHotkeys, &recovery);
             let key_mask = (1u64 << CGEventType::KeyDown.0) | (1u64 << CGEventType::FlagsChanged.0);
             assert_eq!(input.desired_event_mask() & key_mask, key_mask);
         })
@@ -2750,8 +2672,7 @@ mod tests {
                             Some(overview),
                             Arc::default(),
                         );
-                        input.hotkeys_active.set(true);
-                        input.rebuild_binding_maps();
+                        input.bindings.borrow_mut().enable();
                         assert_eq!(
                             input.desired_event_mask() & (1u64 << CGEventType::KeyUp.0) != 0,
                             enabled
@@ -2859,14 +2780,15 @@ mod tests {
             let (overview, mut rx) = actor::channel();
             *input.mission_control_tx.borrow_mut() = Some(overview);
             input.mission_control_active.set(true);
-            input.hotkeys_active.set(true);
-            input.active_mode.set(1);
-            *input.hotkeys.borrow_mut() = vec![
-                HashMap::default(),
-                HashMap::from_iter([(Hotkey::new(Modifiers::ALT_LEFT, KeyCode::KeyA), vec![
-                    command,
-                ])]),
-            ];
+            input.update_binding_specs(vec![
+                ("default".into(), vec![]),
+                ("overview".into(), vec![("Alt + A".into(), command)]),
+            ]);
+            input.bindings.borrow_mut().enable();
+            input.transition_binding_mode("overview");
+            assert!(
+                matches!(events_rx.try_recv().unwrap().1, Event::BindingModeChanged { mode } if mode == "overview")
+            );
             let key = CGEvent::new_keyboard_event(None, 0, true).unwrap();
             CGEvent::set_flags(Some(&key), CGEventFlags::MaskAlternate);
             assert!(!input.on_event(CGEventType::KeyDown, &key, None));
@@ -2902,11 +2824,11 @@ mod tests {
             let (overview, mut rx) = actor::channel();
             *input.mission_control_tx.borrow_mut() = Some(overview);
             input.activate_on_hotkey_release.set(true);
-            input.hotkeys_active.set(true);
-            *input.hotkeys.borrow_mut() = vec![HashMap::from_iter([(
-                Hotkey::new(Modifiers::ALT_LEFT, KeyCode::KeyA),
-                vec![WmCommand::Wm(wm_controller::WmCmd::ShowMissionControlAll)],
-            )])];
+            input.update_binding_specs(vec![("default".into(), vec![(
+                "Alt + A".into(),
+                WmCommand::Wm(wm_controller::WmCmd::ShowMissionControlAll),
+            )])]);
+            input.bindings.borrow_mut().enable();
             let key = CGEvent::new_keyboard_event(None, 0, true).unwrap();
             CGEvent::set_flags(Some(&key), CGEventFlags::MaskAlternate);
             input.on_event(CGEventType::KeyDown, &key, None);
@@ -2931,7 +2853,6 @@ mod tests {
     #[test]
     fn unbound_keyboard_input_releases_lifecycle_guard_without_consuming_keys() {
         let (input, mut wm_rx, mut events_rx) = input();
-        assert!(input.hotkeys.borrow().is_empty());
         assert_ne!(input.desired_event_mask() & (1u64 << CGEventType::KeyDown.0), 0);
         let event = CGEvent::new_keyboard_event(None, 0, true).unwrap();
         CGEvent::set_flags(Some(&event), CGEventFlags::empty());
@@ -2955,16 +2876,11 @@ mod tests {
     #[test]
     fn hotkeys_suppress_repeats_but_do_not_intercept_wm_synthetic_keys() {
         let (input, mut wm_rx, _) = input();
-        input.hotkeys_active.set(true);
-        input.rebuild_binding_maps();
-        input
-            .hotkeys
-            .borrow_mut()
-            .get_mut(0)
-            .unwrap()
-            .insert(Hotkey::new(Modifiers::empty(), KeyCode::KeyA), vec![
-                WmCommand::Wm(wm_controller::WmCmd::ReloadConfig),
-            ]);
+        input.update_binding_specs(vec![("default".into(), vec![(
+            "A".into(),
+            WmCommand::Wm(wm_controller::WmCmd::ReloadConfig),
+        )])]);
+        input.bindings.borrow_mut().enable();
         let event = CGEvent::new_keyboard_event(None, 0, true).unwrap();
         CGEvent::set_flags(Some(&event), CGEventFlags::empty());
         assert!(!input.on_event(CGEventType::KeyDown, &event, None));
@@ -2982,23 +2898,42 @@ mod tests {
     }
 
     #[test]
-    fn binding_mode_changes_notify_and_reload_resets_to_default() {
-        let (input, _, mut events) = input();
-        let specs = vec![("default".into(), vec![]), ("resize".into(), vec![])];
-        input.install_binding_specs(specs.clone());
-        assert!(events.try_recv().is_err());
-        input.transition_binding_mode("resize");
-        assert!(
-            matches!(events.try_recv().unwrap().1, Event::BindingModeChanged { mode } if mode == "resize")
-        );
-        input.transition_binding_mode("resize");
-        input.transition_binding_mode("missing");
-        assert!(events.try_recv().is_err());
-        input.install_binding_specs(specs);
-        assert!(
-            matches!(events.try_recv().unwrap().1, Event::BindingModeChanged { mode } if mode == "default")
-        );
-        assert!(events.try_recv().is_err());
+    fn binding_mode_survives_layout_and_unrelated_config_updates_until_bindings_change() {
+        let (input, mut wm, mut events) = input();
+        let (recovery, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut mode_changes = || {
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|(_, event)| match event {
+                    Event::BindingModeChanged { mode } => Some(mode),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut config =
+            Config::parse("[settings]\n[keys]\n[binding_modes.alpha]\nA = \"reload_config\"")
+                .unwrap();
+        input.on_request(Request::ConfigUpdated(config.clone()), &recovery);
+        input.on_request(Request::EnableHotkeys, &recovery);
+        input.on_request(Request::SetBindingMode("alpha".into()), &recovery);
+        assert_eq!(mode_changes(), ["alpha"]);
+        input.on_request(Request::SetBindingMode("alpha".into()), &recovery);
+        input.on_request(Request::SetBindingMode("missing".into()), &recovery);
+        config.settings.animate = !config.settings.animate;
+        input.on_request(Request::ConfigUpdated(config.clone()), &recovery);
+        input.on_request(Request::KeyboardLayoutChanged, &recovery);
+        assert!(mode_changes().is_empty());
+        let a = CGEvent::new_keyboard_event(None, 0, true).unwrap();
+        CGEvent::set_flags(Some(&a), CGEventFlags::empty());
+        assert!(!input.on_event(CGEventType::KeyDown, &a, None));
+        assert!(matches!(
+            wm.try_recv().unwrap().1,
+            WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::ReloadConfig))
+        ));
+        config.binding_mode_specs[1].1.clear();
+        input.on_request(Request::ConfigUpdated(config), &recovery);
+        assert_eq!(mode_changes(), ["default"]);
+        assert!(input.on_event(CGEventType::KeyDown, &a, None));
+        assert!(wm.try_recv().is_err());
     }
 
     #[test]
@@ -3015,13 +2950,12 @@ mod tests {
             "#,
         )
         .unwrap();
-        input.install_binding_specs(config.binding_mode_specs);
-        input.hotkeys_active.set(true);
-        input.rebuild_binding_maps();
+        input.update_binding_specs(config.binding_mode_specs);
+        input.bindings.borrow_mut().enable();
 
         let b = CGEvent::new_keyboard_event(None, 11, true).unwrap();
         assert!(!input.on_event(CGEventType::KeyDown, &b, None));
-        assert_eq!(input.active_mode.get(), 1);
+        assert_eq!(input.bindings.borrow().active_name(), "resize");
 
         let a = CGEvent::new_keyboard_event(None, 0, true).unwrap();
         assert!(input.on_event(CGEventType::KeyDown, &a, None));
@@ -3029,11 +2963,11 @@ mod tests {
 
         CGEvent::set_integer_value_field(Some(&b), CGEventField::KeyboardEventAutorepeat, 1);
         assert!(input.on_event(CGEventType::KeyDown, &b, None));
-        assert_eq!(input.active_mode.get(), 1);
+        assert_eq!(input.bindings.borrow().active_name(), "resize");
 
         let escape = CGEvent::new_keyboard_event(None, 53, true).unwrap();
         assert!(!input.on_event(CGEventType::KeyDown, &escape, None));
-        assert_eq!(input.active_mode.get(), 0);
+        assert_eq!(input.bindings.borrow().active_name(), "default");
 
         assert!(!input.on_event(CGEventType::KeyDown, &a, None));
         assert!(matches!(
@@ -3046,23 +2980,21 @@ mod tests {
     #[test]
     fn normal_command_after_binding_mode_transition_still_runs() {
         let (input, mut wm_rx, _) = input();
-        input.install_binding_specs(vec![
-            ("default".into(), vec![(
-                "A".into(),
-                WmCommand::Wm(wm_controller::WmCmd::BindingMode("other".into())),
-            )]),
+        input.update_binding_specs(vec![
+            ("default".into(), vec![
+                (
+                    "A".into(),
+                    WmCommand::Wm(wm_controller::WmCmd::BindingMode("other".into())),
+                ),
+                ("A".into(), WmCommand::Wm(wm_controller::WmCmd::ReloadConfig)),
+            ]),
             ("other".into(), vec![]),
         ]);
-        input.hotkeys_active.set(true);
-        input.rebuild_binding_maps();
-        input.hotkeys.borrow_mut()[0]
-            .get_mut(&Hotkey::new(Modifiers::empty(), KeyCode::KeyA))
-            .unwrap()
-            .push(WmCommand::Wm(wm_controller::WmCmd::ReloadConfig));
+        input.bindings.borrow_mut().enable();
 
         let a = CGEvent::new_keyboard_event(None, 0, true).unwrap();
         assert!(!input.on_event(CGEventType::KeyDown, &a, None));
-        assert_eq!(input.active_mode.get(), 1);
+        assert_eq!(input.bindings.borrow().active_name(), "other");
         assert!(matches!(
             wm_rx.try_recv().unwrap().1,
             WmEvent::Command(WmCommand::Wm(wm_controller::WmCmd::ReloadConfig))
@@ -3070,31 +3002,9 @@ mod tests {
     }
 
     #[test]
-    fn layout_rebuild_preserves_active_mode_and_rebuilds_each_map() {
+    fn rebuilt_modes_resolve_generic_modifiers_on_both_sides() {
         let (input, _, _) = input();
-        input.install_binding_specs(vec![
-            ("default".into(), vec![(
-                "Ctrl + A".into(),
-                WmCommand::Wm(wm_controller::WmCmd::ReloadConfig),
-            )]),
-            ("other".into(), vec![(
-                "Ctrl + B".into(),
-                WmCommand::Wm(wm_controller::WmCmd::ReloadConfig),
-            )]),
-        ]);
-        input.hotkeys_active.set(true);
-        input.active_mode.set(1);
-        input.rebuild_binding_maps();
-        assert_eq!(input.active_mode.get(), 1);
-        let maps = input.hotkeys.borrow();
-        assert!(!maps[0].is_empty());
-        assert!(!maps[1].is_empty());
-    }
-
-    #[test]
-    fn generic_modifiers_expand_inside_each_mode_and_replacement_resets_to_default() {
-        let (input, _, _) = input();
-        let specs = vec![
+        input.update_binding_specs(vec![
             ("default".into(), vec![(
                 "Ctrl + A".into(),
                 WmCommand::Wm(wm_controller::WmCmd::ReloadConfig),
@@ -3103,20 +3013,18 @@ mod tests {
                 "Alt + B".into(),
                 WmCommand::Wm(wm_controller::WmCmd::ReloadConfig),
             )]),
-        ];
-        input.install_binding_specs(specs.clone());
-        input.hotkeys_active.set(true);
-        input.rebuild_binding_maps();
-        input.active_mode.set(1);
-        input.install_binding_specs(specs);
-        assert_eq!(input.active_mode.get(), 0);
-        let maps = input.hotkeys.borrow();
-        assert!(maps[0].keys().any(|key| {
-            key.key_code == KeyCode::KeyA && !key.modifiers.has_generic_modifiers()
-        }));
-        assert!(maps[1].keys().any(|key| {
-            key.key_code == KeyCode::KeyB && !key.modifiers.has_generic_modifiers()
-        }));
+        ]);
+        let (recovery, _) = tokio::sync::mpsc::unbounded_channel();
+        input.on_request(Request::EnableHotkeys, &recovery);
+        input.on_request(Request::SetBindingMode("other".into()), &recovery);
+        input.on_request(Request::KeyboardLayoutChanged, &recovery);
+        for side in [Modifiers::ALT_LEFT, Modifiers::ALT_RIGHT] {
+            assert!(input.bindings.borrow().commands(&Hotkey::new(side, KeyCode::KeyB)).is_some());
+        }
+        input.on_request(Request::SetBindingMode("default".into()), &recovery);
+        for side in [Modifiers::CONTROL_LEFT, Modifiers::CONTROL_RIGHT] {
+            assert!(input.bindings.borrow().commands(&Hotkey::new(side, KeyCode::KeyA)).is_some());
+        }
     }
 
     #[test]
