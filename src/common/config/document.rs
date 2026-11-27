@@ -108,6 +108,8 @@ impl ConfigDocument {
         while let Some(part) = parts.next() {
             anyhow::ensure!(!part.is_empty(), "Empty config path component");
             if parts.peek().is_none() {
+                let parent = key.rsplit_once('.').map_or("", |(parent, _)| parent);
+                let part = document_key(table, parent, part);
                 if value.is_null() {
                     remove_value(table, part);
                 } else {
@@ -170,6 +172,17 @@ impl ConfigDocument {
     }
 }
 
+fn document_key<'a>(table: &dyn TableLike, parent: &str, key: &'a str) -> &'a str {
+    let wrapping_keys = ["prevent_wrapping", "prevent_wrapping_around"];
+    if parent == "virtual_workspaces" && wrapping_keys.contains(&key) {
+        return wrapping_keys
+            .into_iter()
+            .find(|spelling| table.contains_key(spelling))
+            .unwrap_or(key);
+    }
+    key
+}
+
 fn patch_table(
     table: &mut dyn TableLike,
     before: &toml::Table,
@@ -183,12 +196,7 @@ fn patch_table(
         if old == new {
             continue;
         }
-        // Supported legacy spelling must not leave two competing values behind.
-        let actual = if key == "prevent_wrapping" && table.contains_key("prevent_wrapping_around") {
-            "prevent_wrapping_around"
-        } else {
-            key
-        };
+        let actual = document_key(table, path, key);
         let Some(new) = new else {
             remove_value(table, actual);
             continue;
