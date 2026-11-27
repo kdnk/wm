@@ -285,6 +285,27 @@ mod tests {
     }
 
     #[test]
+    fn reloads_when_a_dangling_symlink_target_is_created() {
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let config_dir = directory.path().join("config");
+        let dotfiles = directory.path().join("dotfiles");
+        fs::create_dir(&config_dir).unwrap();
+        fs::create_dir(&dotfiles).unwrap();
+        let link = config_dir.join("config.toml");
+        let target = dotfiles.join("wm/config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut config = WatchingConfig::new(&link);
+
+        fs::create_dir(dotfiles.join("wm")).unwrap();
+        write_config(&target, true);
+        config.await_animate(true);
+
+        write_config(&target, false);
+        config.await_animate(false);
+        assert!(link.is_symlink());
+    }
+
+    #[test]
     fn reloads_atomic_replacements_and_retargeted_symlinks() {
         let directory = tempfile::tempdir().unwrap();
         let first = directory.path().join("first/config.toml");
