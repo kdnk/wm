@@ -8,6 +8,7 @@ use crate::layout_engine::{LayoutCommand, WindowLayoutInfo};
 use crate::model::WindowStore;
 use crate::sys::app::WindowInfo;
 use crate::sys::screen::SpaceId;
+use crate::sys::window_server::WindowServerId;
 
 /// All mutable domain state is owned by the reactor thread.
 ///
@@ -41,7 +42,19 @@ pub enum MissionControlState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuState {
     Closed,
-    Open(pid_t),
+    Open {
+        owner: pid_t,
+        window: Option<WindowServerId>,
+    },
+}
+
+impl MenuState {
+    pub(crate) fn window(&self) -> Option<WindowServerId> {
+        match *self {
+            Self::Open { window, .. } => window,
+            Self::Closed => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -726,6 +726,7 @@ fn window_is_effectively_invisible(alpha: f32, layer: i32) -> bool {
 pub(crate) enum NativeTransient {
     Blocking,
     AttachedControl,
+    SharingIndicator,
 }
 
 /// Appearance-only metadata and transient classification from one native query.
@@ -778,11 +779,20 @@ fn native_window_is_transient(tags: SLSWindowTags, parent: u32) -> bool {
             ))
 }
 
+fn is_attached_sharing_indicator(tags: SLSWindowTags, parent: u32) -> bool {
+    parent != 0
+        && tags.contains(SLSWindowTags::ATTACHED | SLSWindowTags::WINDOW_SHARING_INDICATOR)
+        && !tags.intersects(SLSWindowTags::DOCUMENT | SLSWindowTags::MODAL)
+}
+
 fn classify_native_transient(
     tags: SLSWindowTags,
     parent: u32,
     layer: i32,
 ) -> Option<NativeTransient> {
+    if is_attached_sharing_indicator(tags, parent) {
+        return Some(NativeTransient::SharingIndicator);
+    }
     native_window_is_transient(tags, parent).then(|| {
         if parent != 0
             && layer == 0
@@ -1145,7 +1155,8 @@ fn key_window_in_z_order(
     windows: impl IntoIterator<Item = (u32, u32, SLSWindowTags, i32)>,
 ) -> Option<(u32, Option<u32>)> {
     let (id, parent, tags, _) = windows.into_iter().find(|&(_, parent, tags, level)| {
-        parent != 0 || level == 0 || tags.contains(SLSWindowTags::DOCUMENT)
+        !is_attached_sharing_indicator(tags, parent)
+            && (parent != 0 || level == 0 || tags.contains(SLSWindowTags::DOCUMENT))
     })?;
     if parent != 0 {
         Some((id, Some(parent)))
@@ -1326,6 +1337,7 @@ fn is_parent_of_ordered_attachment(
         parent != 0
             && parent == target.as_u32()
             && tags.contains(SLSWindowTags::ATTACHED)
+            && !is_attached_sharing_indicator(tags, parent)
             && ordered
     })
 }

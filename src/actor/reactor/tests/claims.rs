@@ -417,7 +417,10 @@ fn suppression_respects_menu_mission_control_and_config() {
     reactor.claim_window(window, OWNER, SUPPRESS).unwrap();
     assert_eq!(ffm_updates(&mut rx), [false]);
 
-    reactor.menu_manager.menu_state = MenuState::Open(window.pid);
+    reactor.menu_manager.menu_state = MenuState::Open {
+        owner: window.pid,
+        window: None,
+    };
     reactor.release_window(window, OWNER).unwrap();
     assert_eq!(ffm_updates(&mut rx), [false]);
     reactor.menu_manager.menu_state = MenuState::Closed;

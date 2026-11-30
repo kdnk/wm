@@ -5881,7 +5881,10 @@ fn menu_open_state_is_cleared_when_owner_deactivates() {
         disable,
         crate::actor::input::Request::SetFocusFollowsMouseEnabled(false)
     ));
-    assert_eq!(reactor.menu_manager.menu_state, MenuState::Open(1));
+    assert_eq!(reactor.menu_manager.menu_state, MenuState::Open {
+        owner: 1,
+        window: None
+    });
 
     reactor.handle_event(Event::ApplicationDeactivated(1));
     let enable = input_rx
@@ -5903,7 +5906,10 @@ fn stale_menu_open_state_is_cleared_when_other_app_activates() {
 
     reactor.handle_event(Event::MenuOpened(1));
     let _ = input_rx.try_recv().expect("menu-open should update event tap");
-    assert_eq!(reactor.menu_manager.menu_state, MenuState::Open(1));
+    assert_eq!(reactor.menu_manager.menu_state, MenuState::Open {
+        owner: 1,
+        window: None
+    });
 
     reactor.handle_event(Event::ApplicationGloballyActivated(2));
     let enable = input_rx
@@ -5915,6 +5921,138 @@ fn stale_menu_open_state_is_cleared_when_other_app_activates() {
         crate::actor::input::Request::SetFocusFollowsMouseEnabled(true)
     ));
     assert_eq!(reactor.menu_manager.menu_state, MenuState::Closed);
+}
+
+#[test]
+fn hover_recovers_when_menu_window_dismisses_without_ax_close() {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let pid = 1234;
+    let first = WindowId::new(pid, 1);
+    let guest = WindowId::new(pid, 2);
+    let picker = WindowServerId::new(12_340_003);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1512., 982.));
+    reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+    make_active_app(&mut apps, &mut reactor, pid, make_windows(2), Some(first));
+
+    let (input_tx, mut input_rx) = actor::channel();
+    reactor.communication_manager.input_tx = Some(input_tx);
+    reactor.handle_event(Event::MenuWindowOpened(pid, picker));
+    assert!(matches!(
+        input_rx.try_recv(),
+        Ok((
+            _,
+            crate::actor::input::Request::SetFocusFollowsMouseEnabled(false)
+        ))
+    ));
+    assert!(
+        reactor
+            .notification_manager
+            .last_sls_notification_ids
+            .contains(&picker.as_u32()),
+        "the menu must receive native lifetime events even before window discovery"
+    );
+    reactor.transient_focus.native(picker, pid, space, Some(Blocking));
+
+    window_server::set_window_ordered_in_override(picker, Some(true));
+    reactor.handle_event(Event::ApplicationMainWindowChanged(pid, Some(guest), Quiet::No));
+    assert!(
+        !std::iter::from_fn(|| input_rx.try_recv().ok()).any(|(_, request)| matches!(
+            request,
+            crate::actor::input::Request::SetFocusFollowsMouseEnabled(true)
+        )),
+        "a still-ordered-in menu must keep hover disabled"
+    );
+
+    window_server::set_window_ordered_in_override(picker, Some(false));
+    reactor.handle_event(Event::ApplicationMainWindowChanged(pid, Some(first), Quiet::No));
+    window_server::set_window_ordered_in_override(picker, None);
+    assert!(
+        std::iter::from_fn(|| input_rx.try_recv().ok()).any(|(_, request)| matches!(
+            request,
+            crate::actor::input::Request::SetFocusFollowsMouseEnabled(true)
+        )),
+        "the hidden menu must release hover without an AX menu-close event"
+    );
+
+    let (raise_tx, mut raise_rx) = actor::channel();
+    reactor.communication_manager.raise_manager_tx = raise_tx;
+    reactor.handle_event(Event::MouseMoved(reactor.test_window_server_id(guest)));
+    assert!(
+        matches!(
+            raise_rx.try_recv(),
+            Ok((_, raise_manager::Event::MouseRaiseRequest(RaiseRequest { focus_window, .. }, _)))
+                if focus_window.is_some_and(|(window, _)| window == guest)
+        ),
+        "moving the cursor into the other window must request focus again"
+    );
+}
+
+#[test]
+fn menu_replacement_ignores_late_dismissal_of_hidden_window() {
+    let mut reactor = test_reactor();
+    let (input_tx, mut input_rx) = actor::channel();
+    reactor.communication_manager.input_tx = Some(input_tx);
+    let first = WindowServerId::new(12_340_003);
+    let second = WindowServerId::new(12_340_004);
+
+    reactor.handle_event(Event::MenuWindowOpened(1, first));
+    window_server::set_window_ordered_in_override(first, Some(false));
+    reactor.handle_event(Event::MenuWindowOpened(1, second));
+    window_server::set_window_ordered_in_override(first, None);
+    while input_rx.try_recv().is_ok() {}
+
+    reactor.handle_event(Event::WindowServerHidden(first));
+    assert!(
+        !std::iter::from_fn(|| input_rx.try_recv().ok()).any(|(_, request)| matches!(
+            request,
+            crate::actor::input::Request::SetFocusFollowsMouseEnabled(true)
+        )),
+        "the replacement menu must keep hover disabled"
+    );
+    reactor.handle_event(Event::WindowServerHidden(second));
+    assert!(
+        std::iter::from_fn(|| input_rx.try_recv().ok()).any(|(_, request)| matches!(
+            request,
+            crate::actor::input::Request::SetFocusFollowsMouseEnabled(true)
+        )),
+        "dismissing the replacement menu must restore hover"
+    );
+}
+
+#[test]
+fn menu_dismissal_matches_native_window_during_topology_change() {
+    let picker = WindowServerId::new(12_340_003);
+    for dismissal in [
+        Event::WindowServerHidden(picker),
+        Event::WindowClosed(picker),
+    ] {
+        let mut reactor = test_reactor();
+        let (input_tx, mut input_rx) = actor::channel();
+        reactor.communication_manager.input_tx = Some(input_tx);
+        reactor.handle_event(Event::MenuWindowOpened(1, picker));
+        reactor.handle_event(Event::TopologyInvalidated(next_test_topology_revision()));
+        assert!(reactor.refreshes_blocked());
+        while input_rx.try_recv().is_ok() {}
+
+        reactor.handle_loop_event(Event::WindowServerHidden(WindowServerId::new(12_340_004)));
+        assert!(
+            !std::iter::from_fn(|| input_rx.try_recv().ok()).any(|(_, request)| matches!(
+                request,
+                crate::actor::input::Request::SetFocusFollowsMouseEnabled(true)
+            )),
+            "an unrelated hidden window must leave hover suspended"
+        );
+
+        reactor.handle_loop_event(dismissal);
+        assert!(
+            std::iter::from_fn(|| input_rx.try_recv().ok()).any(|(_, request)| matches!(
+                request,
+                crate::actor::input::Request::SetFocusFollowsMouseEnabled(true)
+            )),
+            "the menu must release hover during native topology changes"
+        );
+    }
 }
 
 #[test]

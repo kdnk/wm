@@ -388,6 +388,7 @@ pub enum Event {
     ),
     WindowTitleChanged(WindowId, String),
     MenuOpened(pid_t),
+    MenuWindowOpened(pid_t, WindowServerId),
     MenuClosed(pid_t),
 
     /// A mouse button was released.
@@ -1228,6 +1229,10 @@ impl Reactor {
         // presentation) and before queued invalidation reaches this thread.
         if self.should_quarantine_unstable_topology(&event) {
             self.observe_transient_lifecycle(&event);
+            if self.observe_native_menu_dismissal(&event) {
+                self.refresh_window_notifications();
+                self.update_focus_follows_mouse_state();
+            }
             trace!(?event, "quarantined while native topology is unstable");
             return;
         }
@@ -1541,17 +1546,21 @@ impl Reactor {
         );
         let transient_count = self.transient_focus.windows.len();
         self.observe_transient_lifecycle(&event);
+        let menu_window = self.menu_manager.menu_state.window();
+        let menu_dismissed = self.observe_native_menu_dismissal(&event);
         let may_make_ready = matches!(&event, Event::SpaceStateChanged(_));
         let previously_focused_window = self.main_window();
         let claim_suppressed_ffm =
             self.state.windows.suppresses_focus_follows_mouse(previously_focused_window);
         match self.dispatch_workflow(event) {
             Ok(mut outcome) => {
-                outcome.refresh_window_notifications |=
-                    transient_count != self.transient_focus.windows.len();
+                outcome.refresh_window_notifications |= transient_count
+                    != self.transient_focus.windows.len()
+                    || menu_window != self.menu_manager.menu_state.window();
                 let focused_window = self.main_window();
-                if claim_suppressed_ffm
-                    != self.state.windows.suppresses_focus_follows_mouse(focused_window)
+                if menu_dismissed
+                    || claim_suppressed_ffm
+                        != self.state.windows.suppresses_focus_follows_mouse(focused_window)
                 {
                     outcome = outcome.with_focus_follows_mouse_refresh();
                 }
@@ -1759,6 +1768,7 @@ impl Reactor {
             Event::WindowFrameChanged(_, _, _, Requested(true), _)
                 | Event::WindowTitleChanged(..)
                 | Event::MenuOpened(_)
+                | Event::MenuWindowOpened(..)
                 | Event::MenuClosed(_)
                 | Event::WindowInventoryRefreshRequested(_)
                 | Event::RaiseCompleted { .. }
@@ -2831,7 +2841,18 @@ impl Reactor {
                 return Ok(outcome);
             }
             Event::MenuOpened(pid) => {
-                return Ok(system_workflow::handle_menu_opened(&mut self.menu_manager, pid)?);
+                return Ok(system_workflow::handle_menu_opened(
+                    &mut self.menu_manager,
+                    pid,
+                    None,
+                )?);
+            }
+            Event::MenuWindowOpened(pid, window) => {
+                return Ok(system_workflow::handle_menu_opened(
+                    &mut self.menu_manager,
+                    pid,
+                    Some(window),
+                )?);
             }
             Event::MenuClosed(pid) => {
                 return Ok(system_workflow::handle_menu_closed(&mut self.menu_manager, pid)?);
@@ -3791,21 +3812,7 @@ impl Reactor {
         #[cfg(test)]
         self.event_outcome_phase_trace.push("ui");
         if outcome.refresh_window_notifications {
-            let mut ids: Vec<u32> = self
-                .state
-                .windows
-                .iter_tracked_window_server_ids()
-                .chain(self.transient_focus.windows.keys().copied())
-                .map(|wsid| wsid.as_u32())
-                .collect();
-            ids.sort_unstable();
-            ids.dedup();
-
-            if ids != self.notification_manager.last_sls_notification_ids {
-                crate::sys::window_notify::update_window_notifications(&ids);
-
-                self.notification_manager.last_sls_notification_ids = ids;
-            }
+            self.refresh_window_notifications();
         }
         if border_inventory_changed {
             self.publish_window_borders();
@@ -6035,6 +6042,44 @@ impl Reactor {
         }
     }
 
+    fn observe_native_menu_dismissal(&mut self, event: &Event) -> bool {
+        let MenuState::Open { owner, window: Some(menu) } = self.menu_manager.menu_state else {
+            return false;
+        };
+        let dismissed = match *event {
+            Event::WindowServerHidden(window) | Event::WindowClosed(window) => window == menu,
+            Event::ApplicationMainWindowChanged(pid, Some(_), _) => {
+                pid == owner && window_server::window_ordered_in(menu) == Some(false)
+            }
+            _ => false,
+        };
+        if dismissed {
+            debug!(owner, ?menu, "Native menu window dismissed");
+            self.menu_manager.menu_state = MenuState::Closed;
+            self.transient_focus.visibility(menu, false);
+            self.recording_manager.record.on_event(&Event::MenuClosed(owner));
+        }
+        dismissed
+    }
+
+    fn refresh_window_notifications(&mut self) {
+        let mut ids: Vec<u32> = self
+            .state
+            .windows
+            .iter_tracked_window_server_ids()
+            .chain(self.transient_focus.windows.keys().copied())
+            .chain(self.menu_manager.menu_state.window())
+            .map(|wsid| wsid.as_u32())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+
+        if ids != self.notification_manager.last_sls_notification_ids {
+            crate::sys::window_notify::update_window_notifications(&ids);
+            self.notification_manager.last_sls_notification_ids = ids;
+        }
+    }
+
     fn pending_unmanaged_focus_for_event(&mut self, event: &Event) -> Option<(WindowId, SpaceId)> {
         let (native, space) = self.pending_unmanaged_focus?;
         let id = WindowServerId::new(native.idx.get());
@@ -6108,6 +6153,7 @@ impl Reactor {
     fn transient_blocks_mouse_focus(&self) -> bool {
         self.transient_focus.windows.iter().any(|(id, t)| {
             if !t.visible
+                || t.native == Some(window_server::NativeTransient::SharingIndicator)
                 || !self.main_window_tracker.is_globally_frontmost(t.pid)
                 || !self.active_spaces.contains(&t.space)
             {
@@ -6166,7 +6212,7 @@ impl Reactor {
 
         let candidate_frame = window.frame_monotonic;
 
-        if matches!(self.menu_manager.menu_state, MenuState::Open(_)) {
+        if matches!(self.menu_manager.menu_state, MenuState::Open { .. }) {
             trace!(?wid, "Skipping autoraise while menu open");
             return false;
         }
@@ -6902,7 +6948,7 @@ impl Reactor {
 
     #[instrument(skip(self))]
     fn clear_menu_state_for_pid(&mut self, pid: pid_t) {
-        if matches!(self.menu_manager.menu_state, MenuState::Open(owner) if owner == pid) {
+        if matches!(self.menu_manager.menu_state, MenuState::Open { owner, .. } if owner == pid) {
             debug!(pid, "Clearing menu-open state for deactivated app");
             self.menu_manager.menu_state = MenuState::Closed;
             self.update_focus_follows_mouse_state();
@@ -6910,7 +6956,7 @@ impl Reactor {
     }
 
     fn clear_menu_state_for_non_owner(&mut self, pid: pid_t) {
-        if matches!(self.menu_manager.menu_state, MenuState::Open(owner) if owner != pid) {
+        if matches!(self.menu_manager.menu_state, MenuState::Open { owner, .. } if owner != pid) {
             debug!(pid, "Clearing stale menu-open state after app focus changed");
             self.menu_manager.menu_state = MenuState::Closed;
             self.update_focus_follows_mouse_state();

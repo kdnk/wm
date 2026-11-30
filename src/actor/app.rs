@@ -1804,7 +1804,12 @@ impl State {
                     event::get_mouse_state(),
                 ));
             }
-            AxNotificationKind::MenuOpened => self.send_event(Event::MenuOpened(self.pid)),
+            AxNotificationKind::MenuOpened => {
+                self.send_event(match WindowServerId::try_from(&elem) {
+                    Ok(window) => Event::MenuWindowOpened(self.pid, window),
+                    Err(_) => Event::MenuOpened(self.pid),
+                })
+            }
             AxNotificationKind::MenuClosed => self.send_event(Event::MenuClosed(self.pid)),
             AxNotificationKind::WindowDestroyed => {
                 #[cfg(feature = "disable-axuielement-destroyed")]
