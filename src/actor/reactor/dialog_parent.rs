@@ -201,6 +201,45 @@ mod tests {
     }
 
     #[test]
+    fn discovering_picker_and_modal_editor_keeps_the_neighbor_visible() {
+        let mut editor_info = make_window(1);
+        editor_info.frame.size.width = 600.;
+        editor_info.ax_role = Some("AXWindow".into());
+        editor_info.ax_subrole = Some("AXStandardWindow".into());
+        let (mut reactor, space, mut apps) = projects_with_windows(vec![editor_info]);
+        let mut neighbor_info = make_window(2);
+        neighbor_info.frame.size.width = 600.;
+        apps.make_app_and_settle(&mut reactor, 2, vec![neighbor_info]);
+        let editor = WindowId::new(1, 1);
+        let neighbor = WindowId::new(2, 1);
+        reactor.handle_event(Event::WindowServerFocusChanged(editor, space));
+        apps.simulate_until_quiet(&mut reactor);
+        let before = [editor, neighbor].map(|wid| frame(&reactor, wid));
+        assert_eq!(before.map(|rect| rect.origin.x), [0., 600.]);
+
+        let mut modal = reactor.state.windows.window(editor).unwrap().info.clone();
+        modal.ax_subrole = Some("AXDialog".into());
+        modal.is_standard = false;
+        modal.frame = before[0];
+        let picker = WindowId::new(1, 3);
+        let mut picker_info = make_window(3);
+        picker_info.ax_role = Some("AXWindow".into());
+        picker_info.ax_subrole = Some("AXStandardWindow".into());
+        picker_info.title = "Fuzzy Finder".into();
+        let picker_native_id = picker_info.sys_id.unwrap();
+        let owner = reactor.test_window_server_id(editor);
+        window_server::set_window_parent_override(picker_native_id, Some(Some(owner)));
+        reactor.mark_test_window_visible_in_space(picker_native_id, space);
+        reactor.discover_test_windows(1, vec![(editor, modal), (picker, picker_info)], vec![
+            editor, picker,
+        ]);
+        apps.simulate_until_quiet(&mut reactor);
+        window_server::set_window_parent_override(picker_native_id, None);
+
+        assert_eq!([editor, neighbor].map(|wid| frame(&reactor, wid)), before);
+    }
+
+    #[test]
     fn closing_picker_keeps_the_editor_on_the_right() {
         let mut windows = make_windows(3);
         for info in &mut windows {
