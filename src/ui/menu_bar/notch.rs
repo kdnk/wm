@@ -2,12 +2,12 @@
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use objc2_app_kit::NSScreen;
+use objc2_app_kit::{NSRunningApplication, NSScreen};
 use objc2_application_services::{AXError, AXUIElement as RawAXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
     CFBoolean, CFDictionary, CFRetained, CFString, CFType, CGPoint, CGSize,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSPoint, NSRect, NSSize, ns_string};
 
 use crate::actor::menu_bar::DisplayWorkspaces;
 use crate::sys::axuielement::{AXUIElement, Result as AXResult};
@@ -127,6 +127,19 @@ impl MenuRead {
         }
         Some(NSRect::new(point, dimensions))
     }
+
+    fn hosted_items(&self, window: &AXUIElement, host: NSRect) -> Option<Vec<NSRect>> {
+        let children = self.read(window, "AXChildren", || window.children())?;
+        children
+            .into_iter()
+            .map(|child| {
+                let frame = self.item_frame(&child)?;
+                let role = self.read(&child, "AXRole", || child.role())?;
+                // MenuBarAgent can leave empty groups while it rearranges this display.
+                (role == "AXGroup" && is_hosted_item(frame, host)).then_some(frame)
+            })
+            .collect()
+    }
 }
 
 pub(super) fn menu_width_for_pid(pid: i32) -> Option<f64> {
@@ -154,6 +167,42 @@ pub(super) fn menu_width_for_pid(pid: i32) -> Option<f64> {
         .reduce(f64::max)
 }
 
+pub(super) fn hosted_menu_item_frames(bands: &[NSRect]) -> Option<Vec<NSRect>> {
+    let agent = NSRunningApplication::runningApplicationsWithBundleIdentifier(ns_string!(
+        "com.apple.MenuBarAgent"
+    ))
+    .firstObject()?;
+    let pid = agent.processIdentifier();
+    let read = MenuRead { pid, started: Instant::now() };
+    let app = AXUIElement::application(pid);
+    let mut frames = Vec::new();
+    for window in read.read(&app, "AXWindows", || app.windows())? {
+        if let Some(host) = read.item_frame(&window)
+            && bands.iter().any(|band| is_menu_host(host, *band))
+            && let Some(items) = read.hosted_items(&window, host)
+        {
+            frames.extend(items);
+        }
+    }
+    Some(frames)
+}
+
+fn is_menu_host(host: NSRect, band: NSRect) -> bool {
+    band.size.height >= 20.0
+        && (host.origin.x - band.origin.x).abs() <= 2.0
+        && (host.origin.y - band.origin.y).abs() <= 2.0
+        && (host.size.width - band.size.width).abs() <= 2.0
+        && (host.size.height - band.size.height).abs() <= 2.0
+}
+
+fn is_hosted_item(item: NSRect, host: NSRect) -> bool {
+    item.size.width > 0.0
+        && item.origin.x >= host.origin.x - 2.0
+        && item.max().x <= host.max().x + 2.0
+        && (item.origin.y - host.origin.y).abs() <= 2.0
+        && (item.size.height - host.size.height).abs() <= 2.0
+}
+
 pub(super) fn left_menu_domain(left: NSRect, menu_width: f64) -> Option<NSRect> {
     if !menu_width.is_finite() || menu_width < 0.0 || menu_width + 8.0 >= left.size.width {
         return None;
@@ -167,6 +216,21 @@ pub(super) fn left_menu_domain(left: NSRect, menu_width: f64) -> Option<NSRect> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hosted_menu_items_belong_to_their_displays_visible_menu_band() {
+        let primary = NSRect::new(NSPoint::ZERO, NSSize::new(2048.0, 45.0));
+        let external = NSRect::new(NSPoint::new(-256.0, -1440.0), NSSize::new(2560.0, 31.0));
+        let host = NSRect::new(NSPoint::ZERO, NSSize::new(2048.0, 44.0));
+        let group = NSRect::new(NSPoint::new(1720.0, 0.0), NSSize::new(1.0, 44.0));
+        assert!(is_menu_host(host, primary));
+        assert!(is_hosted_item(group, host));
+        assert!(!is_menu_host(host, external));
+        assert!(!is_hosted_item(group, external));
+        let popover = NSRect::new(NSPoint::new(1600.0, 0.0), NSSize::new(448.0, 300.0));
+        assert!(!is_menu_host(popover, primary));
+        assert!(!is_hosted_item(NSRect::ZERO, host));
+    }
+
     #[test]
     fn menu_bar_menu_read_uses_remaining_operation_budget_instead_of_a_short_rpc_cap() {
         let started = Instant::now();

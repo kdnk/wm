@@ -13,8 +13,8 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_graphics::{
-    CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowBounds,
-    kCGWindowLayer, kCGWindowOwnerPID,
+    CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
+    kCGNullWindowID, kCGWindowBounds, kCGWindowLayer, kCGWindowOwnerPID,
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
 
@@ -30,7 +30,7 @@ use crate::actor::menu_bar::DisplayWorkspaces;
 use crate::actor::wm_controller::WmCommand;
 use crate::common::config::MenuBarSettings;
 use crate::sys::hotkey::Hotkey;
-use crate::sys::screen::{NSScreenExt, ScreenId, SpaceId};
+use crate::sys::screen::{CoordinateConverter, NSScreenExt, ScreenId, SpaceId};
 
 struct Controls {
     built: BuiltStatusMenu,
@@ -313,7 +313,9 @@ impl DisplayPanels {
             native.setLength(0.0);
         }
         let screens = NSScreen::screens(mtm);
-        let windows = native_menu_windows(&screens);
+        let items = (unlocked && !displays.is_empty())
+            .then(|| native_menu_item_frames(&screens))
+            .flatten();
         let generation = self.generation;
         let foreground_application = if unlocked && !displays.is_empty() {
             NSWorkspace::sharedWorkspace().frontmostApplication()
@@ -401,9 +403,7 @@ impl DisplayPanels {
             ];
             let intervals = domains.map(|domain| {
                 domain.filter(|_| eligible).and_then(|domain| {
-                    windows.as_ref().and_then(|windows| {
-                        free_menu_interval(frame, domain, windows, super::own_pid())
-                    })
+                    items.as_ref().and_then(|items| free_menu_interval(frame, domain, items))
                 })
             });
             let choice = choose_placement(
@@ -473,79 +473,65 @@ fn choose_placement(
     })
 }
 
-#[derive(Clone, Copy)]
-struct NativeMenuWindow {
-    frame: NSRect,
-    pid: i32,
-    layer: i64,
-}
-
-fn native_menu_windows(
-    screens: &objc2_foundation::NSArray<NSScreen>,
-) -> Option<Vec<NativeMenuWindow>> {
-    let top = screens.firstObject()?.frame().origin.y + screens.firstObject()?.frame().size.height;
+fn native_menu_item_frames(screens: &objc2_foundation::NSArray<NSScreen>) -> Option<Vec<NSRect>> {
+    let converter = CoordinateConverter::from_height(screens.firstObject()?.frame().max().y);
+    if objc2::available!(macos = 27.0) {
+        let bands = screens
+            .iter()
+            .filter_map(|screen| {
+                let frame = screen.frame();
+                let bottom = screen.visibleFrame().max().y;
+                converter.convert_rect(NSRect::new(
+                    NSPoint::new(frame.origin.x, bottom),
+                    NSSize::new(frame.size.width, frame.max().y - bottom),
+                ))
+            })
+            .collect::<Vec<_>>();
+        return super::notch::hosted_menu_item_frames(&bands)?
+            .into_iter()
+            .map(|frame| converter.convert_rect(frame))
+            .collect();
+    }
     let windows = CGWindowListCopyWindowInfo(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         kCGNullWindowID,
     )?;
     let windows: CFRetained<CFArray<CFDictionary<CFString, CFType>>> =
         unsafe { CFRetained::cast_unchecked(windows) };
-    let number = |dict: &CFDictionary<CFString, CFType>, key: &CFString| {
-        dict.get(key)?.downcast::<CFNumber>().ok()?.as_f64()
-    };
     Some(
         windows
             .iter()
-            .filter_map(|window| {
-                let layer = number(&window, unsafe { kCGWindowLayer })? as i64;
-                if layer != 25 {
-                    return None;
-                }
-                let pid = number(&window, unsafe { kCGWindowOwnerPID })? as i32;
-                let bounds =
-                    window.get(unsafe { kCGWindowBounds })?.downcast::<CFDictionary>().ok()?;
-                let bounds: CFRetained<CFDictionary<CFString, CFType>> =
-                    unsafe { CFRetained::cast_unchecked(bounds) };
-                let x = number(&bounds, &CFString::from_static_str("X"))?;
-                let y = number(&bounds, &CFString::from_static_str("Y"))?;
-                let width = number(&bounds, &CFString::from_static_str("Width"))?;
-                let height = number(&bounds, &CFString::from_static_str("Height"))?;
-                [x, y, width, height].iter().all(|v| v.is_finite()).then_some(NativeMenuWindow {
-                    frame: NSRect::new(
-                        NSPoint::new(x, top - y - height),
-                        NSSize::new(width, height),
-                    ),
-                    pid,
-                    layer,
-                })
-            })
+            .filter_map(|window| converter.convert_rect(status_window_frame(&window)?))
             .collect(),
     )
 }
 
-fn free_menu_interval(
-    screen: NSRect,
-    domain: NSRect,
-    windows: &[NativeMenuWindow],
-    own_pid: i32,
-) -> Option<NSRect> {
+fn status_window_frame(window: &CFDictionary<CFString, CFType>) -> Option<NSRect> {
+    let number = |key: &CFString| window.get(key)?.downcast::<CFNumber>().ok()?.as_i64();
+    if number(unsafe { kCGWindowLayer })? != 25
+        || number(unsafe { kCGWindowOwnerPID })? == i64::from(super::own_pid())
+    {
+        return None;
+    }
+    let bounds = window.get(unsafe { kCGWindowBounds })?.downcast::<CFDictionary>().ok()?;
+    let mut frame = NSRect::ZERO;
+    unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &mut frame) }.then_some(frame)
+}
+
+fn free_menu_interval(screen: NSRect, domain: NSRect, items: &[NSRect]) -> Option<NSRect> {
     let band_top = domain.origin.y + domain.size.height;
     let mut measured = false;
-    let occupied = windows
+    let occupied = items
         .iter()
-        .filter(|window| {
-            let rect = window.frame;
-            window.pid != own_pid
-                && window.layer == 25
-                && (rect.size.height - domain.size.height).abs() <= 2.0
+        .filter(|rect| {
+            (rect.size.height - domain.size.height).abs() <= 2.0
                 && (rect.origin.y - domain.origin.y).abs() <= 2.0
                 && rect.origin.x >= screen.origin.x - 2.0
                 && rect.origin.x + rect.size.width <= screen.origin.x + screen.size.width + 2.0
                 && rect.size.width > 0.0
         })
-        .filter_map(|window| {
+        .filter_map(|rect| {
             measured = true;
-            let rect = window.frame;
             (rect.origin.x + rect.size.width > domain.origin.x).then_some(rect.origin.x)
         })
         .reduce(f64::min);
@@ -571,6 +557,30 @@ fn fit_right(interval: NSRect, width: f64) -> Option<NSRect> {
 mod tests {
     use super::*;
     use crate::ui::menu_bar::window_list::WINDOW_PICKER_VIEWPORT_WIDTH as PICKER_WIDTH;
+
+    #[test]
+    fn legacy_menu_bar_reserves_only_other_processes_status_windows() {
+        let screen = NSRect::new(NSPoint::ZERO, NSSize::new(1800.0, 1169.0));
+        let domain = NSRect::new(NSPoint::new(1010.0, 1131.0), NSSize::new(790.0, 38.0));
+        let bounds = objc2_core_graphics::CGRectCreateDictionaryRepresentation(NSRect::new(
+            NSPoint::new(1650.0, 0.0),
+            NSSize::new(38.0, 38.0),
+        ));
+        let converter = CoordinateConverter::from_height(screen.size.height);
+        let interval = |pid, layer| {
+            let pid = CFNumber::new_i32(pid);
+            let layer = CFNumber::new_i32(layer);
+            let info = CFDictionary::<CFString, CFType>::from_slices(
+                &unsafe { [kCGWindowOwnerPID, kCGWindowLayer, kCGWindowBounds] },
+                &[pid.as_ref(), layer.as_ref(), bounds.as_ref()],
+            );
+            let item = converter.convert_rect(status_window_frame(&info)?)?;
+            free_menu_interval(screen, domain, &[item])
+        };
+        assert_eq!(interval(-1, 25).unwrap().max().x, 1642.0);
+        assert!(interval(super::super::own_pid(), 25).is_none());
+        assert!(interval(-1, 24).is_none());
+    }
 
     #[test]
     fn menu_bar_single_strip_keeps_the_right_anchor_when_it_compacts() {
@@ -617,24 +627,23 @@ mod tests {
         let screen = NSRect::new(NSPoint::new(400.0, -1169.0), NSSize::new(2400.0, 1169.0));
         let left = NSRect::new(NSPoint::new(400.0, -64.0), NSSize::new(1200.0, 64.0));
         let domain = super::super::notch::left_menu_domain(left, 700.0).unwrap();
-        let mut windows = [NativeMenuWindow {
-            frame: NSRect::new(NSPoint::new(2100.0, -64.0), NSSize::new(38.0, 64.0)),
-            pid: 702,
-            layer: 25,
-        }];
-        let interval = free_menu_interval(screen, domain, &windows, 99).unwrap();
+        let mut windows = [NSRect::new(
+            NSPoint::new(2100.0, -64.0),
+            NSSize::new(38.0, 64.0),
+        )];
+        let interval = free_menu_interval(screen, domain, &windows).unwrap();
         let (_, frame) =
             choose_placement([None, Some(interval)], 300.0, 100.0, PICKER_WIDTH).unwrap();
         assert_eq!(frame.origin.x + frame.size.width, 1592.0);
         assert!(frame.origin.x >= 1108.0);
-        windows[0].frame.origin.x = 1500.0;
-        let interval = free_menu_interval(screen, domain, &windows, 99).unwrap();
+        windows[0].origin.x = 1500.0;
+        let interval = free_menu_interval(screen, domain, &windows).unwrap();
         let (_, frame) =
             choose_placement([None, Some(interval)], 300.0, 100.0, PICKER_WIDTH).unwrap();
         assert_eq!(frame.origin.x + frame.size.width, 1492.0);
-        windows[0].frame.origin.x = 1100.0;
-        assert!(free_menu_interval(screen, domain, &windows, 99).is_none());
-        assert!(free_menu_interval(screen, domain, &[], 99).is_none());
+        windows[0].origin.x = 1100.0;
+        assert!(free_menu_interval(screen, domain, &windows).is_none());
+        assert!(free_menu_interval(screen, domain, &[]).is_none());
     }
 
     #[test]
@@ -801,16 +810,9 @@ mod tests {
         let measured_native_menu = 420.0;
         let domain = right_menu_domain(screen, visible, None, Some(measured_native_menu)).unwrap();
         assert_eq!(domain.origin, NSPoint::new(428.0, 1409.0));
-        let microphone = NativeMenuWindow {
-            frame: NSRect::new(NSPoint::new(2018.0, 1410.0), NSSize::new(48.0, 30.0)),
-            pid: 702,
-            layer: 25,
-        };
-        let panel = fit_right(
-            free_menu_interval(screen, domain, &[microphone], 99).unwrap(),
-            258.0,
-        )
-        .unwrap();
+        let microphone = NSRect::new(NSPoint::new(2018.0, 1410.0), NSSize::new(48.0, 30.0));
+        let panel =
+            fit_right(free_menu_interval(screen, domain, &[microphone]).unwrap(), 258.0).unwrap();
         assert_eq!(panel.origin.x + panel.size.width, 2010.0);
         assert!(panel.origin.x > measured_native_menu);
         assert!(right_menu_domain(screen, visible, None, None).is_none());
@@ -823,96 +825,73 @@ mod tests {
         let external_domain = NSRect::new(NSPoint::new(600.0, 1409.0), NSSize::new(1960.0, 31.0));
         let builtin_domain = NSRect::new(NSPoint::new(1426.0, -38.0), NSSize::new(790.0, 38.0));
         let mut windows = vec![
-            NativeMenuWindow {
-                frame: NSRect::new(NSPoint::new(2061.0, 1410.0), NSSize::new(38.0, 30.0)),
-                pid: 702,
-                layer: 25,
-            },
-            NativeMenuWindow {
-                frame: NSRect::new(NSPoint::new(1719.0, -39.0), NSSize::new(38.0, 39.0)),
-                pid: 702,
-                layer: 25,
-            },
-            NativeMenuWindow {
-                frame: NSRect::new(NSPoint::new(1500.0, -32.0), NSSize::new(114.0, 26.0)),
-                pid: 99,
-                layer: 25,
-            },
-            NativeMenuWindow {
-                frame: builtin_domain,
-                pid: 401,
-                layer: 24,
-            },
+            NSRect::new(NSPoint::new(2061.0, 1410.0), NSSize::new(38.0, 30.0)),
+            NSRect::new(NSPoint::new(1719.0, -39.0), NSSize::new(38.0, 39.0)),
         ];
         let ext = fit_right(
-            free_menu_interval(external, external_domain, &windows, 99).unwrap(),
+            free_menu_interval(external, external_domain, &windows).unwrap(),
             258.0,
         )
         .unwrap();
         let internal = fit_right(
-            free_menu_interval(builtin, builtin_domain, &windows, 99).unwrap(),
+            free_menu_interval(builtin, builtin_domain, &windows).unwrap(),
             114.0,
         )
         .unwrap();
         assert_eq!(ext.origin.x + ext.size.width, 2053.0);
         assert_eq!(internal.origin.x + internal.size.width, 1711.0);
-        assert!(internal.origin.x + internal.size.width < windows[1].frame.origin.x);
+        assert!(internal.origin.x + internal.size.width < windows[1].origin.x);
         let same = internal;
         let wider = fit_right(
-            free_menu_interval(external, external_domain, &windows, 99).unwrap(),
+            free_menu_interval(external, external_domain, &windows).unwrap(),
             500.0,
         )
         .unwrap();
         assert_eq!(wider.origin.x + wider.size.width, ext.origin.x + ext.size.width);
         assert_eq!(
             fit_right(
-                free_menu_interval(builtin, builtin_domain, &windows, 99).unwrap(),
+                free_menu_interval(builtin, builtin_domain, &windows).unwrap(),
                 114.0
             )
             .unwrap(),
             same
         );
-        windows[1].frame.origin.x = 1660.0;
+        windows[1].origin.x = 1660.0;
         let moved = fit_right(
-            free_menu_interval(builtin, builtin_domain, &windows, 99).unwrap(),
+            free_menu_interval(builtin, builtin_domain, &windows).unwrap(),
             114.0,
         )
         .unwrap();
         assert_eq!(moved.origin.x + moved.size.width, 1652.0);
         assert!(
             fit_right(
-                free_menu_interval(builtin, builtin_domain, &windows, 99).unwrap(),
+                free_menu_interval(builtin, builtin_domain, &windows).unwrap(),
                 700.0
             )
             .is_none()
         );
-        assert!(free_menu_interval(builtin, builtin_domain, &[], 99).is_none());
+        assert!(free_menu_interval(builtin, builtin_domain, &[]).is_none());
     }
     #[test]
     fn menu_bar_placement_ignores_status_items_wholly_before_the_domain() {
         let screen = NSRect::new(NSPoint::ZERO, NSSize::new(1800.0, 1169.0));
         let right = NSRect::new(NSPoint::new(1010.0, 1131.0), NSSize::new(790.0, 38.0));
         let left = NSRect::new(NSPoint::new(400.0, 1131.0), NSSize::new(400.0, 38.0));
-        let mut windows = vec![NativeMenuWindow {
-            frame: NSRect::new(NSPoint::new(650.0, 1131.0), NSSize::new(38.0, 38.0)),
-            pid: 702,
-            layer: 25,
-        }];
-        let interval = free_menu_interval(screen, right, &windows, 99).unwrap();
+        let mut windows = vec![NSRect::new(
+            NSPoint::new(650.0, 1131.0),
+            NSSize::new(38.0, 38.0),
+        )];
+        let interval = free_menu_interval(screen, right, &windows).unwrap();
         assert_eq!(interval.origin, right.origin);
         assert_eq!(interval.size, NSSize::new(782.0, 38.0));
-        windows.push(NativeMenuWindow {
-            frame: NSRect::new(NSPoint::new(1650.0, 1131.0), NSSize::new(38.0, 38.0)),
-            pid: 702,
-            layer: 25,
-        });
-        let interval = free_menu_interval(screen, right, &windows, 99).unwrap();
+        windows.push(NSRect::new(
+            NSPoint::new(1650.0, 1131.0),
+            NSSize::new(38.0, 38.0),
+        ));
+        let interval = free_menu_interval(screen, right, &windows).unwrap();
         assert_eq!(interval.size, NSSize::new(632.0, 38.0));
         let (presentation, frame) = choose_placement(
-            [
-                Some(interval),
-                free_menu_interval(screen, left, &windows, 99),
-            ],
+            [Some(interval), free_menu_interval(screen, left, &windows)],
             300.0,
             100.0,
             PICKER_WIDTH,
@@ -927,34 +906,28 @@ mod tests {
     fn menu_bar_placement_preserves_native_boundary_collisions_and_measurement_requirements() {
         let screen = NSRect::new(NSPoint::ZERO, NSSize::new(1800.0, 1169.0));
         let domain = NSRect::new(NSPoint::new(1010.0, 1131.0), NSSize::new(790.0, 38.0));
-        let mut windows = [NativeMenuWindow {
-            frame: NSRect::new(NSPoint::new(1000.0, 1131.0), NSSize::new(38.0, 38.0)),
-            pid: 702,
-            layer: 25,
-        }];
+        let mut windows = [NSRect::new(
+            NSPoint::new(1000.0, 1131.0),
+            NSSize::new(38.0, 38.0),
+        )];
         assert!(
-            free_menu_interval(screen, domain, &windows, 99).is_none(),
+            free_menu_interval(screen, domain, &windows).is_none(),
             "a native item straddling the domain start still blocks placement"
         );
-        windows[0].frame.origin.x = 972.0;
-        let interval = free_menu_interval(screen, domain, &windows, 99).unwrap();
+        windows[0].origin.x = 972.0;
+        let interval = free_menu_interval(screen, domain, &windows).unwrap();
         assert_eq!(
             interval.size,
             NSSize::new(782.0, 38.0),
             "an item ending at the domain start cannot occupy its interior"
         );
-        windows[0].frame.origin.x = 1762.0;
-        let interval = free_menu_interval(screen, domain, &windows, 99).unwrap();
+        windows[0].origin.x = 1762.0;
+        let interval = free_menu_interval(screen, domain, &windows).unwrap();
         assert_eq!(
             interval.origin.x + interval.size.width,
             1754.0,
             "items at the screen edge retain the native-item gutter"
         );
-        assert!(free_menu_interval(screen, domain, &[], 99).is_none());
-        windows[0].pid = 99;
-        assert!(free_menu_interval(screen, domain, &windows, 99).is_none());
-        windows[0].pid = 702;
-        windows[0].layer = 24;
-        assert!(free_menu_interval(screen, domain, &windows, 99).is_none());
+        assert!(free_menu_interval(screen, domain, &[]).is_none());
     }
 }
