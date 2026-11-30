@@ -122,7 +122,7 @@ The command prints matching events until the process exits. Press Ctrl-C to end 
 
 ## Verify changes
 
-Run tests and formatting locally. GitHub Actions only builds, signs, and publishes releases. Release binaries target Apple silicon only.
+Run tests and formatting locally. Maintainers build and sign Apple silicon releases locally and publish the verified archives on GitHub. See the [release procedure](docs/release-signing.md#publish-a-release).
 
 Install Rust 1.95.0, stable, and nightly with rustfmt, then run:
 

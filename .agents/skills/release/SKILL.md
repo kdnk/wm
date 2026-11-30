@@ -1,85 +1,48 @@
 ---
 name: release
-description: Prepare or publish a wm release through the existing GitHub Actions workflow, choosing the semantic version from unreleased changes when the user omits it. Use for release requests, version bumps, and release retries.
+description: Prepare, publish, or retry a wm release. Choose the semantic version, verify the candidate, build and sign on the local Mac, and publish the archive to GitHub Releases.
 ---
 
 # Release wm
 
-Choose the version, prepare the release change, and use the existing release workflow when publication is authorized.
+An explicit `$release` invocation or direct request to release or publish authorizes the version change, local commit, fast-forward of local and remote `main`, immutable tag, and GitHub Release. Respect narrower requests, including preparation only, publication only, or skipping installation. Editing this skill, requesting a version bump, or selecting the skill automatically does not authorize publication.
 
-## Establish the release scope
+## Choose the source and version
 
-Read `AGENTS.md`, `docs/release-signing.md`, `.github/workflows/release.yml`, `scripts/verify-local.sh`, and `scripts/release.py`. Treat these files as the current release contract.
-
-Inspect `but status -fv` and `but diff`. Preserve unrelated work, including an existing version bump. Work in the existing checkout on a dedicated GitButler branch. Create dependent branches with `but branch new NAME --above BASE`.
-
-Use `gh` for remote GitHub operations. Inspect published releases, tags, the remote `main` SHA, and existing release runs:
+Read `AGENTS.md` and the [manual release procedure](../../../docs/release-signing.md#publish-a-release). Inspect `but status -fv`, `but diff`, and the current remote state:
 
 ```sh
-gh release list --repo kdnk/wm --limit 30
 gh api repos/kdnk/wm/commits/main --jq .sha
-gh run list --repo kdnk/wm --workflow release.yml --limit 10
+gh release list --repo kdnk/wm --limit 30
+gh api repos/kdnk/wm/tags --paginate --jq '.[].name'
 ```
 
-Determine the intended source commit and the last applicable published release on its history. Compare the actual diff and commit history since that release. Fetch missing history with `but pull --check` when needed. Account for intended uncommitted changes, but exclude unrelated applied branches. Do not release a GitButler workspace merge commit.
+For a retry of a named release, inspect its tag, draft state, and assets first. If already published, skip the bump, build, push, and upload. Resolve its tag to the requested commit, download the existing asset, compare its SHA-256 with GitHub’s recorded digest (and any retained original), and verify its signature and version with a temporary-prefix install. Report a missing digest or discrepancy. Follow the user’s installation preference. For an unfinished draft or reserved tag, resume with its exact commit and verified archive.
 
-## Choose the semantic version
+Compare the actual diff and history against the last applicable published tag. Account for intended local changes and existing version bumps. Exclude unrelated branches and GitButler workspace merges. Use `but pull --check` if local history is missing.
 
-Choose the version yourself unless the user supplies one. Explain the choice with concrete changes. Commit prefixes are hints, not evidence of compatibility.
+When the user omits the version, choose the highest bump required by the changes to the CLI, configuration, IPC, installation, or documented behavior. Below 1.0, use a minor bump for a new feature or incompatible change and a patch for compatible fixes, performance, or packaging. At or above 1.0, use major for incompatible changes, minor for compatible features, and patch for compatible fixes. Reset lower components. Keep the project below 1.0 unless the user requests a stable API milestone. Use prerelease identifiers only on request. An explicit release of maintenance-only changes takes a patch bump.
 
-Assess compatibility across CLI commands, configuration, IPC, installation, and documented window-management behavior. Use the highest applicable category:
+Reuse an available pending bump if it fits. An existing tag reserves its version for its exact commit. Retry that commit or choose a higher version for changed source. Resolve a conflicting user-specified version before publishing.
 
-- At or above `1.0.0`, increment major for incompatible changes, minor for compatible features, and patch for compatible fixes.
-- Below `1.0.0`, increment minor for new features or incompatible changes. Increment patch for compatible fixes, performance improvements, or release packaging corrections. Describe migrations for incompatible changes.
-- Reset lower components when incrementing major or minor. For example, a feature after `0.8.2` becomes `0.9.0`.
-- Keep the project below `1.0.0` unless the user requests a stable API milestone. Use prerelease identifiers only when requested. Avoid build metadata for ordinary releases.
-- Documentation, tests, and internal maintenance alone do not require a release. If the user explicitly requests a release anyway, choose the smallest valid patch increment.
+## Prepare and verify
 
-Inspect root `[package].version` alongside remote tags and releases. Reuse a pending bump if the version fits the complete release scope and is still available. If the bump is too small, explain and update it. Choose a version above the applicable published versions, accounting for any existing pending bump.
+1. Use a dedicated GitButler branch in the existing checkout. For a dependent branch, use `but branch new NAME --above BASE`. Change the root package version in `Cargo.toml` and the matching `wm` entry in `Cargo.lock`. Preserve other package versions and dependency resolution.
+2. Review `but diff` and `but status -fv` and commit the two version hunks using an English Conventional Commit with a body. Record the full candidate SHA. Check that the files under test match that commit, including any untracked build inputs.
+3. Run `bash scripts/verify-local.sh` and the [integration and desktop checks for the changed behavior](../../../docs/verification.md). Use isolated fixtures. Keep the running installation and its layout intact while testing.
+4. Follow the [packaging instructions](../../../docs/release-signing.md#publish-a-release) to build and sign from the exact commit with `scripts/package-release.sh`. Use the established identity in `~/.local/share/wm/release-signing`. Restore its protected backup if needed. Keep the installer-verified archive for upload and comparison with the public download.
 
-An existing tag reserves its version for its exact source commit, even if publication failed. Retry that same commit or choose a higher version for changed source. Never move a tag or replace published assets. If a user-specified version conflicts with compatibility or an existing tag, explain before publication.
+Summarize the chosen version, changes, checks, and exact SHA. End a preparation-only request with the local result.
 
-## Prepare and verify the release change
+## Publish and confirm
 
-Update root `[package].version` in `Cargo.toml` and the matching `wm` entry in `Cargo.lock`. Keep dependency resolution unchanged. The `wm` binary uses the root version. Do not bump `wm-client`, `wm-protocol`, or vendored `cgs` solely to match the binary release.
+For an authorized release, continue after the summary. Confirm the configured target is `main`. Run `but merge RELEASE_BRANCH --ff-only --yes` to fast-forward and push the candidate. Reassess and verify the resulting candidate if a fast-forward is impossible. Confirm remote `main` equals the candidate.
 
-Review with `but diff` and `but status -fv`. Verify that the manifest and lockfile agree and only intended files changed. When committing is authorized, use an English Conventional Commit message with a body explaining why and what changed. Select only the release files with `but`.
+Run the tag and publish commands in the [release procedure](../../../docs/release-signing.md#publish-a-release) using `scripts/release.py`. This is a local publishing process. GitHub Actions is disabled for the entire repository. For a retry, first inspect the tag and release. Confirm any annotated tag resolves to the exact commit. Complete an unfinished draft using the same verified archive. Leave published assets intact.
 
-Run `bash scripts/verify-local.sh` locally against the exact candidate before publication. GitHub Actions does not run tests or formatting checks. Use the [verification guide](../../../docs/verification.md#local-checks) to choose integration and targeted release fixture checks for the change.
+Read back the published release, its source tag, and its nonempty asset. Download the archive with `gh release download`, compare its bytes with the verified archive, then install the download in a fresh temporary prefix. Check the installed binary’s version. On a retry of an existing publication, verify its recorded digest, signature, and version. Include the source SHA and release link in the final report.
 
-Keep fixture tests isolated from the user's installation, service, signing material, keychains, and certificate trust. Live desktop tests require a matching daemon and macOS permissions. Report checks that could not run.
-
-Summarize the version rationale, release contents, verification results, and exact candidate commit before publication. When publication is authorized below, continue without asking for confirmation of the summary. Preparation-only requests end with the local change or commit.
-
-## Publish through the existing workflow
-
-An explicit `$release` invocation or direct request to release or publish authorizes the necessary version preparation, local commit, merge into local `main`, push of `main`, existing workflow dispatch when needed, confirmation of publication, and local installation of the published version. Carry that authorization through the release without asking again after the candidate summary. Respect narrower preparation-only, commit-only, publication-only, or other explicit limits. Creating or editing this skill, a version-bump request alone, and automatic skill selection do not authorize publication or installation.
-
-For sandbox approval justifications, quote the actual user request and name the exact candidate SHA and intended side effects, including the local `main` merge, remote `main` push, and resulting release workflow. For installation, also cite the standing user authorization below and state the installed path, service interruption, and layout restoration. A routine sandbox escalation does not require another user confirmation. Do not substitute a generic claim that the skill authorizes publication. If tool approval review denies an action, report the denied action and stated reason honestly. Do not bypass the denial or retry unchanged without new authorization or evidence that addresses the denial. Ask only for authorization still required by that denial or an explicit user limit.
-
-Follow the repository's GitButler path through local `main`, without creating a PR or merging through GitHub. Confirm that the configured target is `main`, then use `but merge RELEASE_BRANCH --ff-only --yes` to merge and push the verified candidate. Publication authorization includes this push, so do not apply the local-only remote override used for unpublished landing. If fast-forwarding is impossible, reassess and verify the resulting candidate before publication rather than silently creating a different release commit.
-
-The normal path is a root version change merged into `main` after local verification. That push starts `release.yml`, which uses the pinned source SHA, creates an immutable tag, builds ARM64 only, signs the `wm` binary, and publishes the archive. Keep the legacy universal archive filename for existing installers. Keep tag creation and publication in that workflow. Do not create tags or releases manually with `scripts/release.py tag`, `scripts/release.py publish`, or `gh release create`.
-
-For an authorized first release or retry, dispatch against `main` after confirming the remote root version and source commit:
-
-```sh
-gh workflow run release.yml --repo kdnk/wm --ref main
-```
-
-Record the run ID for the intended source SHA. Confirm the run's `headSha` before relying on its result. If `main` moved, reassess the scope instead of treating a different commit as verified. Follow the exact run with `gh run view` or `gh run watch`. Do not dispatch another run while a matching run is active.
-
-For failures, inspect `gh run view RUN_ID --repo kdnk/wm --log-failed`. Retry the same source only after identifying the failure. If source changes are needed after tagging, choose a new version. A published release is complete and must remain unchanged. Report persistent failures rather than repeatedly dispatching or modifying release infrastructure.
-
-Preserve the fixed identity pinned in `assets/release-signing.pem`. Ordinary releases use existing Actions secrets. If signing material is missing, follow `docs/release-signing.md` and restore the protected backup. Do not generate a replacement identity or expose secrets.
-
-## Confirm publication
-
-Confirm workflow success, a published release, and a version tag pointing to the intended source SHA. Inspect the release with `gh release view` and the tag with `gh api`. Resolve annotated tags to their commit when necessary.
-
-Check for the nonempty `wm-universal-macos-VERSION.tar.gz` asset. Confirm that the workflow verified the packaged binary version and the pinned certificate.
-
-Report the version and rationale, source commit, checks, and descriptive links to the release and workflow run. For local preparation, report the branch and changed files instead. State remaining failures or required publication actions explicitly.
+For sandbox approvals, quote the actual user request and identify the exact commit and side effects of the operation. Report any approval-review denial and its reason. Never retry a denied action without authorization or evidence addressing the denial.
 
 ## Install the published version
 

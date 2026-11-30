@@ -10,8 +10,8 @@
 - Create dependent branches with `but branch new NAME --above BASE` so their changes can reference commits on the base branch.
 - Release signing uses the fixed identity prepared by `scripts/setup-release-signing.py` and pinned in `assets/release-signing.pem`. Restore the protected backup if local signing material is missing; do not generate a replacement for an established identity.
 - The fixed self-signed identity has no Team ID. macOS ignores legacy `AssociatedBundleIdentifiers` for this identity. App-bundle packaging alone does not prove a background-item name change; verify the native settings UI and backgroundtaskmanagement logs before changing release or service formats.
-- Keep tag creation and Release publication connected in one workflow. Events generated with `GITHUB_TOKEN` do not start other ordinary workflows.
-- Before reporting a release complete, verify the exact candidate locally and check the release workflow for the same source SHA. Report or resolve any failed, cancelled, or pending run.
+- Build and sign releases locally. GitHub Actions is disabled for this repository. Publish the verified archive through GitHub Releases, using an immutable tag at the exact candidate SHA.
+- Before reporting publication complete, download the public asset, compare it byte for byte with the verified archive, and run the installer in a temporary prefix. Confirm the installed version and the tag’s source SHA.
 - Release binaries target Apple silicon only. Preserve the legacy `wm-universal-macos-VERSION.tar.gz` asset name for existing installers.
 - Keep archive and signature failures from replacing installed binaries.
 - Stop a running service with its matching installed `wm` before replacing the binary. The CLI and daemon must agree on the checkpoint request that saves the layout before shutdown.

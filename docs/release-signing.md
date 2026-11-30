@@ -1,53 +1,38 @@
-# Set up self-signed releases
+# Sign and publish wm releases
 
-wm releases use one persistent, self-signed code-signing identity. GitHub Actions signs `wm` with that identity, and the repository pins its public certificate in `assets/release-signing.pem`. The release archive includes the public certificate. Releases are not notarized by Apple.
+Maintainers build and sign wm on an Apple silicon Mac. GitHub hosts the source, version tag, and signed release archive. GitHub Actions is disabled for this repository.
 
-## Prepare and register the identity
+## Signing identity
 
-Run from this checkout on a Mac with Python 3, OpenSSL, and GitHub CLI authenticated for the repository:
+Use the established identity in `~/.local/share/wm/release-signing`. The encrypted key pair is in `identity.p12` and its password is in `password`. Store the directory with mode `0700` and the files with mode `0600`. The public certificate must match `assets/release-signing.pem`.
 
-```sh
-python3 scripts/setup-release-signing.py --repo kdnk/wm
-```
-
-The command creates a distribution-specific identity under `~/.local/share/wm/release-signing`, then registers `WM_SIGNING_P12` and `WM_SIGNING_PASSWORD` as repository Actions secrets. It does not use the existing local Rift signing identity or change the Mac's keychains or certificate trust.
-
-The local directory has mode `0700`; the encrypted identity and password files have mode `0600`. The directory contains:
-
-| File | Purpose |
-| --- | --- |
-| `identity.p12` | The encrypted signing certificate and private key used by Actions. |
-| `password` | The password protecting the PKCS#12 file. |
-| `certificate.pem` | The public certificate, which can be distributed. |
-| `identity.json` | The identity fingerprints and registration receipts. |
-
-Keep an encrypted backup of the entire directory. GitHub does not provide a way to download the original secret values. Reuse the identity when moving to another Mac instead of generating a replacement.
-
-Use `--local-only` to create or validate the local identity without accessing GitHub. Use `--identity-dir PATH` to select an existing protected identity directory outside the checkout.
-
-## Repeat setup
-
-The command reuses and validates an existing local identity. It does not silently rotate certificates or overwrite existing signing secrets. If registration stops after one secret succeeds, a local receipt permits a retry to register only the missing secret. An unknown partial remote configuration stops setup for review.
-
-If both signing secrets already exist, setup leaves them unchanged. Check the pinned public certificate before using a signing identity created elsewhere. To change the signing identity, plan an explicit rotation of the backup, both secrets, and the pinned public certificate.
+To validate the local identity, run `python3 scripts/setup-release-signing.py --local-only`. If the identity is missing, restore the directory from its protected backup. Changing the certificate changes the identity macOS uses for the existing installation’s permissions.
 
 ## Publish a release
 
-Run `bash scripts/verify-local.sh` locally against the exact candidate before publishing. GitHub Actions does not run tests or formatting checks.
+Start with a release commit that sets the root package version in both Cargo files. Set `release_sha` to its full Git SHA, `version` to the bare version, and `release_dir` to a fresh directory outside the checkout. The local packager needs stable Rust with the Apple silicon target, Apple’s Command Line Tools, OpenSSL 3 or later, and a trusted `rcodesign` on PATH.
 
-The archive retains the `wm-universal-macos-VERSION.tar.gz` filename for existing installers. New archives contain an Apple silicon binary only. Intel is excluded.
+1. Verify the exact candidate with `bash scripts/verify-local.sh` and the [checks for the changed behavior](verification.md). Run these from a checkout matching the candidate.
+2. Build the archive with `bash scripts/package-release.sh "$release_sha" "$release_dir"`. The helper builds from the committed source, signs the ARM64 binary as `git.kdnk.wm`, and tests the archive with the installer in a temporary prefix. It uses the established certificate without changing Keychain trust. The archive retains the filename `wm-universal-macos-VERSION.tar.gz` for existing installers.
+3. Once authorized to publish, fast-forward local and remote `main` to the verified release commit using GitButler. Confirm the SHA with `gh api repos/kdnk/wm/commits/main --jq .sha`. Create or verify the immutable version tag and publish the archive with the commands below.
 
-The release workflow checks that the imported certificate matches the pinned public certificate before trusting it on the temporary Actions runner. It signs `wm` as `git.kdnk.wm`, then packages the signed binary, default configuration, public certificate, and license notices.
+```sh
+python3 scripts/release.py tag --repo kdnk/wm --sha "$release_sha" --tag "v$version"
+python3 scripts/release.py publish --repo kdnk/wm --sha "$release_sha" --tag "v$version" --asset "$release_dir/wm-universal-macos-$version.tar.gz"
+```
 
-The local setup command does not publish a release. To publish a new version, change `[package].version` in `Cargo.toml` and merge that change into `main`. The release workflow detects the version change, creates the matching tag at that exact commit, builds and signs ARM64 only, then creates a GitHub release with the completed archive.
+4. Read back the published release and tag. Download the asset to a fresh directory, compare it to the local archive, and run the installer against the download before announcing publication.
 
-The workflow does not need a pre-existing Release. Build or signing failures leave the Release unpublished. An unfinished draft can be completed by retrying; a published release is left unchanged. Existing tags must point to the planned source commit and are never moved by automation.
+```sh
+gh release view "v$version" --repo kdnk/wm --json tagName,isDraft,url,assets
+gh api "repos/kdnk/wm/git/ref/tags/v$version" --jq .object
+gh release download "v$version" --repo kdnk/wm --pattern "wm-universal-macos-$version.tar.gz" --dir "$release_dir/download"
+cmp "$release_dir/wm-universal-macos-$version.tar.gz" "$release_dir/download/wm-universal-macos-$version.tar.gz"
+python3 scripts/install-release.py "$release_dir/download/wm-universal-macos-$version.tar.gz" --prefix "$release_dir/public-check"
+"$release_dir/public-check/bin/wm" --version
+```
 
-For the first release or a retry of the current version, run the `release` workflow manually against `main`. The workflow reads the version from the selected commit; it does not require entering an existing tag. A push that changes `Cargo.toml` without changing the root package version does not publish a release.
-
-Tag creation and publication belong to the same workflow run. This avoids relying on another workflow being triggered by a tag or release created with `GITHUB_TOKEN`.
-
-Self-signing does not make the developer identity trusted by Apple. Users may need to approve the initial launch and must grant the Accessibility permission used by wm. Keeping the same certificate and identifiers avoids changing the signing identity during ordinary updates; permission behavior still needs to be checked on supported macOS versions.
+The release must be public, the tag must resolve to the candidate, and the installed binary must print `wm VERSION`. If publication stops at a draft, retry using the same verified archive and commit. For an already published release, verify the existing asset. Use a new version for a changed source or replacement binary.
 
 ## Install a signed release
 
@@ -65,7 +50,9 @@ The default prefix is `~/.local`. `wm` goes in `bin`, and the default configurat
 
 Updates leave any existing `bin/wm-cli` untouched. Use `wm query`, `wm execute`, and `wm subscribe` for IPC commands. The current installer accepts single-binary archives. Older two-binary archives require an older installer compatible with that archive.
 
-Failed replacements roll back to the previous files. If rollback also fails, the installer reports the retained backup directory. It does not change certificate trust, sign binaries, or operate the service. Stop wm before updating, then start wm with the installed executable.
+Failed replacements roll back to the previous files. If rollback also fails, the installer reports the retained backup directory. It does not change certificate trust, sign binaries, or operate the service.
+
+When updating a running service, save the layout and record the original window inventory before stopping it with the matching installed binary. Install the public download and start the updated binary. Wait for the original windows to return before loading the saved layout, then verify workspace assignments, order, and sizes. Preserve a stopped service’s state. See the [desktop replacement procedure](verification.md#temporarily-replace-a-running-daemon) for the backup and restore commands.
 
 ## Test changes
 

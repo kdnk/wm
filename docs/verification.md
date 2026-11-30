@@ -2,7 +2,7 @@
 
 ## Local checks
 
-Use an Apple silicon Mac with Apple's Command Line Tools. Install Rust 1.95.0, stable, and nightly with rustfmt. Run verification locally. GitHub Actions builds, signs, and publishes releases.
+Use an Apple silicon Mac with Apple's Command Line Tools. Install Rust 1.95.0, stable, and nightly with rustfmt. Run verification locally, including the [release archive checks](release-signing.md#publish-a-release) when publishing.
 
 | When | Command | Coverage |
 | --- | --- | --- |
