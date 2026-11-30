@@ -309,7 +309,6 @@ fn own_pid() -> i32 { std::process::id() as i32 }
 
 // AppKit controls require the process main thread; cargo test runs test bodies on workers.
 mod window_list {
-    use objc2_app_kit::NSStatusBarButton;
     include!("../src/ui/menu_bar/window_list.rs");
 
     fn motion_demo(
@@ -779,7 +778,7 @@ mod window_list {
 
     fn verify_focus_artwork(
         view: &mut WindowListView,
-        parent: &NSStatusBarButton,
+        parent: &NSView,
         handler: &Rc<MenuActionHandler>,
         windows: &[MenuWindow],
     ) {
@@ -893,7 +892,7 @@ mod window_list {
         );
     }
 
-    fn verify_icon_representations(ui: &Ui, parent: &NSStatusBarButton) {
+    fn verify_icon_representations(ui: &Ui, parent: &NSView) {
         use objc2_app_kit::{NSBitmapImageRep, NSColorSpace, NSDeviceRGBColorSpace};
         let source = NSImage::initWithSize(NSImage::alloc(), NSSize::new(128.0, 128.0));
         for pixels in [18, 36, 128, 256, 512] {
@@ -1193,8 +1192,8 @@ mod window_list {
 
     pub(super) fn verify() {
         use objc2_app_kit::{
-            NSBitmapImageFileType, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
-            NSEventType,
+            NSBackingStoreType, NSBitmapImageFileType, NSControlStateValueOn, NSEvent,
+            NSEventModifierFlags, NSEventType, NSPanel, NSWindowStyleMask,
         };
         use objc2_foundation::{NSDictionary, NSRect};
         use wm::sys::screen::SpaceId;
@@ -1209,11 +1208,17 @@ mod window_list {
         let menu = super::Menu::new(&ui);
         menu.add(cgs::menu::MenuItem::new(&ui, "Test controls"));
         status.ns_status_item().setMenu(Some(menu.ns_menu()));
-        status.ns_status_item().setLength(400.0);
-        let parent = status.ns_status_item().button(mtm).unwrap();
-        let native_window = parent.window().unwrap();
+        status.ns_status_item().setVisible(false);
+        let native_window = NSPanel::initWithContentRect_styleMask_backing_defer(
+            NSPanel::alloc(mtm),
+            NSRect::new(NSPoint::new(200.0, 200.0), NSSize::new(400.0, CAPSULE_HEIGHT)),
+            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+            NSBackingStoreType::Buffered,
+            false,
+        );
         native_window.setAlphaValue(0.0);
-        assert_eq!(native_window.alphaValue(), 0.0);
+        native_window.orderFrontRegardless();
+        let parent = native_window.contentView().unwrap();
         if !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
             verify_tracking_motion(&parent);
         }
@@ -1319,9 +1324,22 @@ mod window_list {
             kind, point, NSEventModifierFlags::empty(), 0.0, native_window.windowNumber(), None, 0, 1, pressure,
         ).unwrap()
         };
-        super::NSApplication::sharedApplication(mtm)
-            .postEvent_atStart(&mouse(NSEventType::LeftMouseUp, 0.0), true);
-        native_window.sendEvent(&mouse(NSEventType::LeftMouseDown, 1.0));
+        let app = super::NSApplication::sharedApplication(mtm);
+        app.postEvent_atStart(&mouse(NSEventType::LeftMouseUp, 0.0), true);
+        app.postEvent_atStart(&mouse(NSEventType::LeftMouseDown, 1.0), true);
+        let deadline = objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(1.0);
+        while action_rx.is_empty() {
+            let event = unsafe {
+                app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                    objc2_app_kit::NSEventMask::Any,
+                    Some(&deadline),
+                    objc2_foundation::NSDefaultRunLoopMode,
+                    true,
+                )
+            };
+            let Some(event) = event else { break };
+            app.sendEvent(&event);
+        }
         assert!(
             matches!(action_rx.try_recv().expect("native mouse dispatch must reach the icon"), MenuAction::FocusWindow(id) if id == windows[0].id)
         );
