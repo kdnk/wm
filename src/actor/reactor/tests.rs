@@ -12268,6 +12268,59 @@ fn zoom_reactions_panel_allows_mouse_focus_on_another_app() {
 }
 
 #[test]
+fn click_through_system_panel_allows_hover_focus_on_another_app() {
+    use crate::sys::skylight::SLSWindowTags;
+
+    let probe = SLSWindowTags::from_bits_retain(0x2001000d2a02);
+    for (tags, is_modal, should_focus) in [
+        (probe, false, true),
+        (probe - SLSWindowTags::IGNORE_FOR_EVENTS, false, false),
+        (probe - SLSWindowTags::PREVENTS_ACTIVATION, false, false),
+        (probe | SLSWindowTags::MODAL, false, false),
+        (probe, true, false),
+    ] {
+        let (mut apps, mut reactor) = test_context();
+        let space = SpaceId::new(1);
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1512., 982.));
+        let target = WindowId::new(1, 1);
+        let owner = WindowId::new(2, 1);
+        reactor.handle_event(space_state_event(vec![screen], vec![Some(space)]));
+        reactor.handle_events(apps.make_app(1, make_windows(1)));
+        reactor.handle_events(apps.make_app_with_opts(2, make_windows(1), Some(owner), true, true));
+        apps.simulate_until_quiet(&mut reactor);
+        reactor.handle_event(Event::ApplicationGloballyActivated(2));
+        reactor.handle_event(Event::WindowServerFocusChanged(owner, space));
+        apps.simulate_until_quiet(&mut reactor);
+
+        let panel_id = WindowServerId::new(20002);
+        window_server::set_window_tags_override(panel_id, Some(tags.bits()));
+        let mut panel = make_window(2);
+        panel.sys_id = Some(panel_id);
+        panel.ax_role = Some("AXWindow".into());
+        panel.ax_subrole = Some("AXSystemDialog".into());
+        panel.is_standard = false;
+        panel.is_modal = Some(is_modal);
+        panel.is_root = true;
+        panel.frame.size = CGSize::new(1., 1.);
+        reactor.handle_event(Event::WindowCreated(WindowId::new(2, 2), panel, None, None));
+        window_server::set_window_tags_override(panel_id, None);
+
+        let (raise_tx, mut raise_rx) = actor::channel();
+        reactor.communication_manager.raise_manager_tx = raise_tx;
+        reactor.handle_event(Event::MouseMoved(reactor.test_window_server_id(target)));
+        assert_eq!(
+            matches!(
+                raise_rx.try_recv(),
+                Ok((_, raise_manager::Event::MouseRaiseRequest(RaiseRequest { focus_window, .. }, _)))
+                    if focus_window.is_some_and(|(window, _)| window == target)
+            ),
+            should_focus,
+            "Hover focus for system panel with tags {tags:?} and AX modal state {is_modal}"
+        );
+    }
+}
+
+#[test]
 fn native_only_transient_appearance_preserves_discovery_and_scopes_hover_cancellation() {
     for background in [false, true] {
         let (_, mut reactor, space, main, mut info) = pending_activation_context();
