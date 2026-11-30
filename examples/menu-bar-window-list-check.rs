@@ -17,6 +17,69 @@ mod ui {
 mod status_mode {
     include!("../src/ui/menu_bar.rs");
 
+    pub(super) fn verify_live_placement(mtm: MainThreadMarker) {
+        use objc2::ClassType;
+        use objc2_app_kit::{NSApplication, NSPanel, NSScreen};
+        use objc2_foundation::{NSDate, NSObjectProtocol, NSRunLoop};
+        use wm::sys::screen::NSScreenExt;
+
+        let screen = NSScreen::mainScreen(mtm).expect("a visible desktop");
+        let screen_id = screen.get_number().unwrap();
+        let display = DisplayWorkspaces {
+            screen_id,
+            is_builtin: unsafe { wm::sys::skylight::CGDisplayIsBuiltin(screen_id.as_u32()) },
+            display_uuid: "fixture".into(),
+            space: SpaceId::new(1),
+            is_active_context: true,
+            space_is_activated: true,
+            workspaces: vec![Workspace {
+                columns: vec![],
+                key: Default::default(),
+                id: "fixture".into(),
+                index: 0,
+                name: "01".into(),
+                layout_mode: "scrolling".into(),
+                is_active: true,
+                window_count: 0,
+                windows: vec![],
+                window_list: vec![],
+                has_fullscreen: false,
+            }],
+        };
+        let (actions, _) = tokio::sync::mpsc::unbounded_channel();
+        let (reactor, _) = crate::actor::channel();
+        let mut icon = MenuIcon::new(
+            mtm,
+            actions,
+            reactor,
+            Path::new("/nonexistent-wm-fixture-layouts"),
+        );
+        let settings = MenuBarSettings {
+            show_window_list: true,
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            icon.update_status_icon(std::slice::from_ref(&display), &settings, "default");
+            NSRunLoop::mainRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.1));
+            for window in NSApplication::sharedApplication(mtm).windows() {
+                let frame = window.frame();
+                if window.isKindOfClass(NSPanel::class())
+                    && window.isVisible()
+                    && window.level() == 25
+                    && frame.size.width > 0.0
+                    && frame.origin.y >= screen.visibleFrame().max().y
+                    && objc2_core_graphics::CGRectContainsRect(screen.frame(), frame)
+                {
+                    println!(
+                        "PASS: wm window list is visible in the main screen's menu bar at {frame:?}"
+                    );
+                    return;
+                }
+            }
+        }
+        panic!("wm window list did not appear in the main screen's menu bar");
+    }
+
     pub(super) fn verify() {
         let mtm = MainThreadMarker::new().unwrap();
         let (actions, _) = tokio::sync::mpsc::unbounded_channel();
@@ -2787,6 +2850,10 @@ fn main() {
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    if std::env::args().any(|arg| arg == "--live-placement") {
+        status_mode::verify_live_placement(mtm);
+        return;
+    }
     if std::env::args().any(|arg| arg == "--interactive" || arg == "--motion-demo") {
         window_list::interactive();
         return;

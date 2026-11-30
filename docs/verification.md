@@ -22,6 +22,7 @@ These checks run in a macOS GUI session and use their own fixture windows. They 
 
 | Changed behavior | Run | Check |
 | --- | --- | --- |
+| Menu placement | `cargo run --locked --example menu-bar-window-list-check -- --live-placement` | With Accessibility access and space in the main display’s menu bar, verify that wm shows a workspace panel there. |
 | Menu interaction | `cargo run --locked --example menu-bar-window-list-check -- --interactive` | Check icon order, offscreen click-to-focus, workspace switching, overflow, and the wm controls menu. |
 | Menu motion | `cargo build --locked --example menu-bar-window-list-check`, then `python3 tests/menu-motion-live-test.py --output NEW_DIRECTORY` | With Screen Recording access, retain the video of focus and workspace reversals and drag-start settlement. |
 | Native window borders | `cargo run --locked --example window-borders-check` | With Screen Recording access, check composited borders and hit testing. For flicker, record the affected window and compare border pixels with WindowServer stacking order during the same interaction. |
