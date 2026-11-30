@@ -42,7 +42,15 @@ impl TransientFocusGuard {
         if self.windows.get(&id).is_some_and(|t| t.native.is_some() && t.pid == pid) {
             return;
         }
+        let click_through_system_panel = info.ax_role.as_deref() == Some("AXWindow")
+            && info.ax_subrole.as_deref() == Some("AXSystemDialog")
+            && info.is_modal == Some(false)
+            && window_tags(id).map(SLSWindowTags::from_bits_retain).is_some_and(|tags| {
+                tags.contains(SLSWindowTags::IGNORE_FOR_EVENTS | SLSWindowTags::PREVENTS_ACTIVATION)
+                    && !tags.contains(SLSWindowTags::MODAL)
+            });
         if is_ax_transient(info)
+            && !click_through_system_panel
             && !is_zoom_reactions_panel(id, info)
             && matches!(
                 info.ax_role.as_deref(),
