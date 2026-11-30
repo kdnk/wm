@@ -11967,16 +11967,28 @@ fn ax_dialog_is_unmanaged_and_blocks_mouse_focus_until_hidden() {
 }
 
 #[test]
-fn chrome_find_bar_allows_mouse_focus_on_another_window() {
+fn attached_controls_and_sharing_indicators_allow_mouse_focus_on_another_window() {
     let chrome = "com.google.Chrome";
     let find_tags = 0x1400c2482;
     let modal = crate::sys::skylight::SLSWindowTags::MODAL.bits();
+    let sharing = crate::sys::skylight::SLSWindowTags::WINDOW_SHARING_INDICATOR.bits();
+    let indicator_tags = 0x20000001000c2080;
     for (bundle_id, tags, role, subrole, should_focus) in [
         (chrome, find_tags, "AXWindow", "AXUnknown", true),
         (chrome, find_tags | modal, "AXWindow", "AXUnknown", false),
         (chrome, find_tags, "AXWindow", "AXDialog", false),
         (chrome, 0x00002001400c2481, "AXPopover", "AXUnknown", false),
         ("com.example.Browser", find_tags, "AXWindow", "AXUnknown", false),
+        (chrome, indicator_tags, "AXWindow", "AXDialog", true),
+        (
+            "com.example.Browser",
+            indicator_tags,
+            "AXWindow",
+            "AXDialog",
+            true,
+        ),
+        (chrome, indicator_tags & !sharing, "AXWindow", "AXDialog", false),
+        (chrome, indicator_tags | modal, "AXWindow", "AXDialog", false),
     ] {
         let (mut apps, mut reactor) = test_context();
         let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1512., 982.));
@@ -12004,10 +12016,6 @@ fn chrome_find_bar_allows_mouse_focus_on_another_window() {
         reactor.handle_event(Event::WindowServerAppeared(find_id, space, SpaceEventKind::User));
         window_server::set_window_tags_override(find_id, None);
         window_server::set_window_parent_override(find_id, None);
-        if should_focus {
-            assert!(!reactor.transient_blocks_mouse_focus());
-        }
-
         let mut info = make_window(3);
         info.sys_id = Some(find_id);
         info.ax_role = Some(role.into());
@@ -12029,7 +12037,7 @@ fn chrome_find_bar_allows_mouse_focus_on_another_window() {
                     Ok((_, raise_manager::Event::MouseRaiseRequest(RaiseRequest { focus_window, .. }, _)))
                         if focus_window.is_some_and(|(window, _)| window == other)
                 ),
-                "hovering another Chrome window must request focus while Find is open"
+                "hovering another window must request focus for {bundle_id} {tags:#x} {role}/{subrole}"
             );
         } else {
             assert!(

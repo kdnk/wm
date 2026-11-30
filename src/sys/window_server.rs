@@ -1457,6 +1457,11 @@ mod tests {
             (parent, vec![(1, tags, false)], 2),
             (parent, vec![], 2),
             (parent, vec![(1, SLSWindowTags::empty(), true)], 2),
+            (
+                parent,
+                vec![(1, tags | SLSWindowTags::WINDOW_SHARING_INDICATOR, true)],
+                2,
+            ),
         ] {
             let calls = std::cell::RefCell::new(Vec::new());
             super::dispatch_key_window_activation(
@@ -1489,8 +1494,10 @@ mod tests {
     fn key_window_resolves_front_window_without_substituting_a_sibling() {
         let (doc, none) = (SLSWindowTags::DOCUMENT, SLSWindowTags::empty());
         let popup = SLSWindowTags::FLOATING | SLSWindowTags::ATTACHED;
-        let cases: [(&[_], _); 5] = [
+        let indicator = SLSWindowTags::ATTACHED | SLSWindowTags::WINDOW_SHARING_INDICATOR;
+        let cases: [(&[_], _); 6] = [
             (&[(2, 0, doc, 0), (1, 0, doc, 0)], Some((2, None))),
+            (&[(3, 1, indicator, 0), (2, 0, doc, 0)], Some((2, None))),
             // Brave permission bubble attached to 1 while sibling 2 is above 1.
             (
                 &[(3, 1, popup, 0), (2, 0, doc, 0), (1, 0, doc, 0)],
