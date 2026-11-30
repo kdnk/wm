@@ -5153,6 +5153,7 @@ impl Reactor {
                 focused_window,
             },
         ));
+        self.preserve_suspended_dialog_owners(&mut outcome.layout_events, focused_window);
         self.apply_event_outcome(outcome);
         self.refresh_dialog_parents(&refreshed_windows);
     }

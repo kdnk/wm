@@ -34,14 +34,51 @@ impl Reactor {
             })
     }
 
-    pub(super) fn refresh_dialog_parents(&mut self, refreshed_windows: &[WindowId]) {
-        self.last_focused_editor
-            .retain(|_, wid| self.state.windows.contains_window(*wid));
-        self.dialog_parents.retain(|dialog, _| {
-            self.state.windows.window(*dialog).is_some_and(|window| {
-                window.manage_override == Some(false) && window.unmanaged.follow_parent
+    pub(super) fn preserve_suspended_dialog_owners(
+        &mut self,
+        events: &mut [LayoutEvent],
+        focused_window: Option<(SpaceId, WindowId)>,
+    ) {
+        let suspended: HashSet<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                LayoutEvent::WindowSuspended(window) => Some(*window),
+                _ => None,
             })
-        });
+            .collect();
+        if suspended.is_empty() {
+            return;
+        }
+        let focused_editor = focused_window
+            .filter(|&(space, window)| {
+                self.is_dialog_owner(window, space) && !self.state.windows.rule_floating(window)
+            })
+            .map(|(_, window)| window);
+        self.bind_new_dialog_parents(focused_editor, |window| suspended.contains(&window));
+        let active_owners: HashSet<_> = self.active_dialog_owners().collect();
+        for event in events {
+            let LayoutEvent::WindowSuspended(window) = *event else {
+                continue;
+            };
+            if !active_owners.contains(&window) {
+                continue;
+            }
+            self.state.windows.window_mut(window).unwrap().following_dialog =
+                FollowingDialog::Active;
+            if self.state.windows.is_admitted(window)
+                && !self.state.windows.is_temporarily_unavailable(window)
+                && let Some(space) = self.assigned_space_for_window_id(window)
+            {
+                *event = LayoutEvent::WindowAdded(space, window);
+            }
+        }
+    }
+
+    fn bind_new_dialog_parents(
+        &mut self,
+        focused_editor: Option<WindowId>,
+        can_bind: impl Fn(WindowId) -> bool,
+    ) {
         let new_dialogs: Vec<_> = self
             .state
             .windows
@@ -60,9 +97,9 @@ impl Reactor {
                     parent.pid == dialog.pid && self.is_dialog_owner(*parent, space)
                 })
             } else {
-                self.last_focused_editor
-                    .get(&dialog.pid)
-                    .copied()
+                focused_editor
+                    .filter(|editor| editor.pid == dialog.pid)
+                    .or_else(|| self.last_focused_editor.get(&dialog.pid).copied())
                     .or_else(|| {
                         self.layout_manager
                             .layout_engine
@@ -80,7 +117,7 @@ impl Reactor {
                         editors.next().is_none().then_some(first)
                     })
             };
-            if let Some(owner) = owner
+            if let Some(owner) = owner.filter(|owner| can_bind(*owner))
                 && let Some(parent) = self.state.windows.window(owner)
             {
                 self.dialog_parents.insert(dialog, DialogParent {
@@ -89,8 +126,10 @@ impl Reactor {
                 });
             }
         }
-        let active_owners: HashSet<_> = self
-            .dialog_parents
+    }
+
+    fn active_dialog_owners(&self) -> impl Iterator<Item = WindowId> + '_ {
+        self.dialog_parents
             .iter()
             .filter(|(dialog, parent)| {
                 self.can_move_dialog_with_parent(**dialog)
@@ -98,7 +137,18 @@ impl Reactor {
                     && self.state.windows.can_place_window(parent.window)
             })
             .map(|(_, parent)| parent.window)
-            .collect();
+    }
+
+    pub(super) fn refresh_dialog_parents(&mut self, refreshed_windows: &[WindowId]) {
+        self.last_focused_editor
+            .retain(|_, wid| self.state.windows.contains_window(*wid));
+        self.dialog_parents.retain(|dialog, _| {
+            self.state.windows.window(*dialog).is_some_and(|window| {
+                window.manage_override == Some(false) && window.unmanaged.follow_parent
+            })
+        });
+        self.bind_new_dialog_parents(None, |_| true);
+        let active_owners: HashSet<_> = self.active_dialog_owners().collect();
         let changes: Vec<_> = self
             .state
             .windows
@@ -237,6 +287,49 @@ mod tests {
         window_server::set_window_parent_override(picker_native_id, None);
 
         assert_eq!([editor, neighbor].map(|wid| frame(&reactor, wid)), before);
+    }
+
+    #[test]
+    fn discovering_picker_restores_an_invalidated_editors_tile() {
+        let (mut reactor, space, _apps) = projects();
+        let editor = WindowId::new(1, 1);
+        let owner = reactor.test_window_server_id(editor);
+        let screen = reactor.space_state.screen_by_space(space).unwrap().frame;
+        let gaps = reactor.config.settings.layout.gaps.clone();
+        let editor_is_tiled = |reactor: &mut Reactor| {
+            reactor
+                .layout_manager
+                .layout_engine
+                .calculate_layout(space, screen, &gaps, Default::default())
+                .iter()
+                .any(|(wid, _)| *wid == editor)
+        };
+        assert!(editor_is_tiled(&mut reactor));
+        reactor.handle_event(Event::WindowInvalidated(
+            editor,
+            WindowInvalidationSource::InvalidUiElement,
+        ));
+        assert!(!editor_is_tiled(&mut reactor));
+
+        let mut modal = reactor.state.windows.window(editor).unwrap().info.clone();
+        modal.ax_role = Some("AXWindow".into());
+        modal.ax_subrole = Some("AXDialog".into());
+        modal.is_standard = false;
+        let picker = WindowId::new(1, 3);
+        let mut picker_info = make_window(3);
+        picker_info.ax_role = Some("AXWindow".into());
+        picker_info.title = "Fuzzy Finder".into();
+        let picker_native = picker_info.sys_id.unwrap();
+        window_server::set_window_parent_override(picker_native, Some(Some(owner)));
+        reactor.mark_test_window_visible_in_space(picker_native, space);
+        reactor.discover_test_windows(1, vec![(editor, modal), (picker, picker_info)], vec![
+            editor,
+            WindowId::new(1, 2),
+            picker,
+        ]);
+        window_server::set_window_parent_override(picker_native, None);
+
+        assert!(editor_is_tiled(&mut reactor));
     }
 
     #[test]
@@ -441,6 +534,48 @@ mod tests {
         assert_eq!(frame(&reactor, grep), grep_frame);
         for idx in [3, 4] {
             window_server::set_window_parent_override(WindowServerId::new(idx), None);
+        }
+    }
+
+    #[test]
+    fn picker_follows_the_editor_whose_focus_is_resolved_by_discovery() {
+        for previous_becomes_modal in [false, true] {
+            let (mut reactor, space, _apps) = projects_with_windows(make_windows(1));
+            let previous_editor = WindowId::new(1, 1);
+            let focused_editor = WindowId::new(1, 2);
+            let focused_info = make_window(2);
+            let picker = WindowId::new(1, 3);
+            let mut picker_info = make_window(3);
+            picker_info.ax_role = Some("AXWindow".into());
+            picker_info.title = "Live Grep".into();
+            let picker_native = picker_info.sys_id.unwrap();
+            window_server::set_window_parent_override(picker_native, Some(None));
+            reactor.handle_event(Event::ApplicationGloballyActivated(1));
+            reactor.handle_event(Event::WindowServerFocusChanged(previous_editor, space));
+            reactor.handle_event(Event::WindowServerFocusChanged(focused_editor, space));
+            reactor.mark_test_window_visible_in_space(focused_info.sys_id.unwrap(), space);
+            reactor.mark_test_window_visible_in_space(picker_native, space);
+            let mut inventory = vec![(focused_editor, focused_info), (picker, picker_info)];
+            if previous_becomes_modal {
+                let mut previous_info =
+                    reactor.state.windows.window(previous_editor).unwrap().info.clone();
+                previous_info.ax_role = Some("AXWindow".into());
+                previous_info.ax_subrole = Some("AXDialog".into());
+                previous_info.is_standard = false;
+                inventory.push((previous_editor, previous_info));
+            }
+            reactor.discover_test_windows(1, inventory, vec![
+                previous_editor,
+                focused_editor,
+                picker,
+            ]);
+            window_server::set_window_parent_override(picker_native, None);
+
+            let previous_frame = frame(&reactor, picker);
+            shift(&mut reactor, space, previous_editor, 50.);
+            assert_eq!(frame(&reactor, picker), previous_frame);
+            shift(&mut reactor, space, focused_editor, 80.);
+            assert_eq!(frame(&reactor, picker).origin.x, previous_frame.origin.x + 80.);
         }
     }
 
