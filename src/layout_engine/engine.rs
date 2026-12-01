@@ -1964,12 +1964,14 @@ impl LayoutEngine {
                 membership_changed |= self.add_window_to_layout(window_store, space, wid);
                 membership_changed |= !contained
                     && self.active_workspace_contains_window(space, target_workspace, wid);
-                if let (Some(previous), Some(layout)) = (
-                    previous_selection,
-                    self.workspaces.active_layout(space, target_workspace),
-                ) && self.workspaces[target_workspace]
-                    .layout_system
-                    .contains_window(layout, previous)
+                if !contained
+                    && let (Some(previous), Some(layout)) = (
+                        previous_selection,
+                        self.workspaces.active_layout(space, target_workspace),
+                    )
+                    && self.workspaces[target_workspace]
+                        .layout_system
+                        .contains_window(layout, previous)
                 {
                     self.workspaces[target_workspace].layout_system.select_window(layout, previous);
                 }

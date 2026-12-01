@@ -1,6 +1,7 @@
 // Modified by kdnk for wm on 2026-11-17. Original attribution is preserved in LICENSE.
 use super::snapshot::PersistedLayout;
 use super::*;
+use crate::layout_engine::LayoutSystemKind;
 
 /// Crash-safe replacement of `path`. Returning success means the complete file reached the
 /// filesystem, because SaveAndExit terminates the process immediately afterwards.
@@ -74,8 +75,11 @@ impl LayoutEngine {
     /// Hold every saved destination until `resolve_saved_spaces` has proven it.
     pub(super) fn await_topology(&mut self) {
         self.persistence.awaiting_topology = true;
-        self.persistence.unresolved_spaces =
-            self.workspaces.workspaces.values().map(|workspace| workspace.space).collect();
+        for workspace in self.workspaces.workspaces.values_mut() {
+            self.persistence.unresolved_spaces.insert(workspace.space);
+            let LayoutSystemKind::Scrolling(system) = &mut workspace.layout_system;
+            system.defer_restored_windows();
+        }
     }
 
     pub(crate) fn deserialize_from_str(buf: &str) -> anyhow::Result<Self> {

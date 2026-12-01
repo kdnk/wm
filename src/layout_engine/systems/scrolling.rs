@@ -799,6 +799,8 @@ struct LayoutState {
     fullscreen_restore: Option<ViewBookmark>,
     #[serde(skip)]
     restored_view: Option<ViewBookmark>,
+    #[serde(skip)]
+    awaiting_active_column: bool,
     fullscreen: HashSet<WindowId>,
     fullscreen_within_gaps: HashSet<WindowId>,
 }
@@ -821,7 +823,7 @@ impl Serialize for LayoutState {
         };
         let offset = bounds.map_or(current, |(min, max)| current.clamp(min, max));
         stored.serialize_field("viewport", &offset)?;
-        let anchor = self.bookmark().or_else(|| self.restored_view.clone()).map(|mut anchor| {
+        let anchor = self.restored_view.clone().or_else(|| self.bookmark()).map(|mut anchor| {
             anchor.relative_offset += offset - current;
             anchor
         });
@@ -912,6 +914,7 @@ impl From<StoredLayoutState> for LayoutState {
             transient_restore: stored.transient_restore,
             fullscreen_restore: stored.fullscreen_restore,
             restored_view: stored.view_anchor,
+            awaiting_active_column: false,
             fullscreen: stored.fullscreen,
             fullscreen_within_gaps: stored.fullscreen_within_gaps,
         };
@@ -929,13 +932,27 @@ impl LayoutState {
     }
 
     fn selected_location(&self, inactive: &HashSet<WindowId>) -> Option<(usize, usize)> {
-        let column = self.columns.get(self.active_column)?;
+        let index = self.available_column(inactive)?;
+        let column = &self.columns[index];
         let row = if column.selected().is_some_and(|w| !inactive.contains(&w)) {
             column.active_window
         } else {
             column.windows.iter().position(|w| !inactive.contains(w))?
         };
-        Some((self.active_column, row))
+        Some((index, row))
+    }
+
+    fn available_column(&self, inactive: &HashSet<WindowId>) -> Option<usize> {
+        if self.awaiting_active_column {
+            return self.nearest_column(|col| col.windows.iter().any(|w| !inactive.contains(w)));
+        }
+        self.columns.get(self.active_column).map(|_| self.active_column)
+    }
+
+    fn nearest_column(&self, mut available: impl FnMut(&Column) -> bool) -> Option<usize> {
+        (self.active_column..self.columns.len())
+            .chain((0..self.active_column).rev())
+            .find(|&index| available(&self.columns[index]))
     }
 
     fn select_available_column(
@@ -944,11 +961,10 @@ impl LayoutState {
         inactive: &HashSet<WindowId>,
     ) -> Option<ColumnId> {
         let preferred = preferred.and_then(|id| self.columns.iter().position(|c| c.id == id));
+        let available = |column: &Column| column.windows.iter().any(|w| !inactive.contains(w));
         let index = preferred
-            .into_iter()
-            .chain(self.active_column..self.columns.len())
-            .chain((0..self.active_column).rev())
-            .find(|&index| self.columns[index].windows.iter().any(|w| !inactive.contains(w)))?;
+            .filter(|&index| available(&self.columns[index]))
+            .or_else(|| self.nearest_column(available))?;
         self.active_column = index;
         Some(self.columns[index].id)
     }
@@ -967,6 +983,10 @@ impl LayoutState {
         let Some((col, row)) = self.locate(wid) else {
             return false;
         };
+        if self.awaiting_active_column && self.active_column != col {
+            self.restored_view = None;
+            self.awaiting_active_column = false;
+        }
         self.active_column = col;
         self.columns[col].active_window = row;
         true
@@ -992,7 +1012,7 @@ impl LayoutState {
         if self.geometry.as_ref().is_some_and(|g| g.matches(screen, constraints, gaps)) {
             return;
         }
-        let bookmark = self.restored_view.take().or_else(|| self.bookmark());
+        let bookmark = self.bookmark();
         let initial = matches!(self.viewport, Viewport::Uninitialized);
         if settings.preserve_window_sizes {
             let tiling = compute_tiling_area(screen, gaps);
@@ -1030,6 +1050,7 @@ impl LayoutState {
             self.viewport.rebase(column.world_x + bookmark.relative_offset - old);
         }
         self.reconcile_camera_bounds();
+        self.reconcile_restored_view(settings);
         if initial {
             self.viewport = Viewport::Static(0.0);
             if self.geometry.as_ref().unwrap().columns.len() == 1 {
@@ -1077,6 +1098,25 @@ impl LayoutState {
         })
     }
 
+    fn reconcile_restored_view(&mut self, settings: &ScrollingLayoutSettings) {
+        let Some(g) = &self.geometry else { return };
+        let column = self.columns.get(self.active_column);
+        if self.awaiting_active_column {
+            if column.and_then(|col| g.column(col.id)).is_none() {
+                self.reveal(settings);
+                return;
+            }
+            self.awaiting_active_column = false;
+        }
+        if let Some(bookmark) = self.restored_view.take()
+            && column.is_some_and(|col| col.id == bookmark.column)
+            && let Some(column) = g.column(bookmark.column)
+        {
+            self.viewport
+                .rebase(column.world_x + bookmark.relative_offset - self.viewport.offset());
+        }
+    }
+
     fn restore(&mut self, bookmark: ViewBookmark) -> bool {
         let Some(index) = self.columns.iter().position(|c| c.id == bookmark.column) else {
             return false;
@@ -1099,7 +1139,13 @@ impl LayoutState {
         let Some(g) = &self.geometry else {
             return;
         };
-        let Some(column) = self.columns.get(self.active_column).and_then(|c| g.column(c.id)) else {
+        let index = if self.awaiting_active_column {
+            self.nearest_column(|column| g.column(column.id).is_some())
+        } else {
+            Some(self.active_column)
+        };
+        let Some(column) = index.and_then(|i| self.columns.get(i)).and_then(|c| g.column(c.id))
+        else {
             return;
         };
         let target = match &self.viewport {
@@ -1179,6 +1225,7 @@ impl LayoutState {
             {
                 self.viewport.rebase(new.world_x - old_x);
             }
+            self.reconcile_restored_view(settings);
         }
         self.reconcile_camera_bounds();
         if self.columns.is_empty() {
@@ -1208,7 +1255,7 @@ impl LayoutState {
         inactive: &HashSet<WindowId>,
     ) -> Option<(ColumnWidth, f64)> {
         let (col, row) = self.locate(wid)?;
-        let selected = self.selected(inactive);
+        let selected = self.selected(inactive).filter(|_| !self.awaiting_active_column);
         let column = &mut self.columns[col];
         let width = column.width;
         column.windows.remove(row);
@@ -1284,6 +1331,9 @@ impl ScrollingLayoutSystem {
     ) -> Option<(&'a mut LayoutState, usize, usize)> {
         let state = layouts.get_mut(layout)?;
         let (column, row) = state.selected_location(inactive)?;
+        if state.awaiting_active_column {
+            state.activate(state.columns[column].windows[row]);
+        }
         Some((state, column, row))
     }
 
@@ -1291,6 +1341,13 @@ impl ScrollingLayoutSystem {
         let mut system = Self::default();
         system.update_settings(settings);
         system
+    }
+
+    pub(crate) fn defer_restored_windows(&mut self) {
+        for layout in self.layouts.values_mut() {
+            self.inactive.extend(layout.columns.iter().flat_map(|column| &column.windows));
+            layout.awaiting_active_column = !layout.columns.is_empty();
+        }
     }
 
     pub fn update_settings(&mut self, settings: &ScrollingLayoutSettings) {
@@ -1352,8 +1409,12 @@ impl ScrollingLayoutSystem {
         let Some((col, _)) = state.locate(wid) else {
             return;
         };
-        let active_removed = state.selected(inactive) == Some(wid);
+        let active_removed = col == state.active_column && state.selected(inactive) == Some(wid);
         let column_removed = state.columns[col].windows.len() == 1;
+        if column_removed && state.awaiting_active_column && state.active_column == col {
+            state.awaiting_active_column = false;
+            state.restored_view = None;
+        }
         let restore = if active_removed && column_removed {
             state.transient_restore.take()
         } else {
@@ -1478,9 +1539,9 @@ impl ScrollingLayoutSystem {
         if !delta.is_finite() {
             return None;
         }
-        let state = self.layouts.get_mut(layout)?;
+        let (state, column, _) = Self::selected_mut(&mut self.layouts, layout, &self.inactive)?;
         let g = state.geometry.as_ref()?;
-        let column = state.columns.get(state.active_column).and_then(|c| g.column(c.id))?;
+        let column = g.column(state.columns[column].id)?;
         let step = column.width + g.gaps.inner.horizontal;
         let raw = state.viewport.offset() + delta * step;
         state.viewport.set_target(raw.clamp(g.bounds.0, g.bounds.1));
@@ -1506,7 +1567,7 @@ impl ScrollingLayoutSystem {
         if !self.viewport_gesture_available(layout) {
             return false;
         }
-        let state = &mut self.layouts[layout];
+        let (state, _, _) = Self::selected_mut(&mut self.layouts, layout, &self.inactive).unwrap();
         state.transient_restore = None;
         if matches!(state.viewport, Viewport::Gesture(_)) {
             return false;
@@ -1668,12 +1729,12 @@ impl ScrollingLayoutSystem {
     }
 
     pub fn center_selected_column(&mut self, layout: LayoutId) {
-        let Some(state) = self.layouts.get_mut(layout) else {
+        let Some((state, index, _)) = Self::selected_mut(&mut self.layouts, layout, &self.inactive)
+        else {
             return;
         };
         if let Some(g) = &state.geometry
-            && let Some(column) =
-                state.columns.get(state.active_column).and_then(|c| g.column(c.id))
+            && let Some(column) = g.column(state.columns[index].id)
         {
             state.viewport.set_target(centered_offset(g.tiling.size.width, column));
         }
@@ -1744,12 +1805,11 @@ impl ScrollingLayoutSystem {
     }
 
     fn toggle_fullscreen(&mut self, layout: LayoutId, within_gaps: bool) -> Vec<WindowId> {
-        let Some(state) = self.layouts.get_mut(layout) else {
+        let Some((state, col, row)) = Self::selected_mut(&mut self.layouts, layout, &self.inactive)
+        else {
             return Vec::new();
         };
-        let Some(wid) = state.selected(&self.inactive) else {
-            return Vec::new();
-        };
+        let wid = state.columns[col].windows[row];
         let fullscreen = state.fullscreen.remove(&wid);
         let gaps = state.fullscreen_within_gaps.remove(&wid);
         let was_same = if within_gaps { gaps } else { fullscreen };
@@ -1937,7 +1997,7 @@ impl LayoutSystem for ScrollingLayoutSystem {
     fn visible_windows_under_selection(&self, layout: LayoutId) -> Vec<WindowId> {
         self.layouts
             .get(layout)
-            .and_then(|s| s.columns.get(s.active_column))
+            .and_then(|s| s.columns.get(s.available_column(&self.inactive)?))
             .map(|c| c.windows.iter().copied().filter(|w| self.window_participates(*w)).collect())
             .unwrap_or_default()
     }
@@ -2054,7 +2114,7 @@ impl LayoutSystem for ScrollingLayoutSystem {
         let Some(state) = self.layouts.get_mut(layout) else {
             return false;
         };
-        if state.selected(&self.inactive) == Some(wid) {
+        if !state.awaiting_active_column && state.selected(&self.inactive) == Some(wid) {
             return true;
         }
         if !state.activate(wid) {
@@ -2432,7 +2492,7 @@ impl LayoutSystem for ScrollingLayoutSystem {
     fn parent_of_selection_is_stacked(&self, layout: LayoutId) -> bool {
         self.layouts
             .get(layout)
-            .and_then(|s| s.columns.get(s.active_column))
+            .and_then(|s| s.columns.get(s.available_column(&self.inactive)?))
             .is_some_and(|c| c.windows.len() > 1)
     }
 

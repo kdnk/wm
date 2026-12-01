@@ -23,6 +23,7 @@
 - Run the `sys::close_window` and wm-client tests after changing close behavior, then use the native close fixture in the guide.
 - After changing signing setup, release automation, or release installation, run the corresponding fixture in the local checks. Fixtures must leave the user's installation, service, signing material, keychains, certificate trust, and live Secrets untouched.
 - Unit tests must isolate mouse-state reads from the real WindowServer. Synthetic frame-change events must specify the mouse state needed by the case.
+- For startup restore changes, check calculated frames as windows arrive from different apps. A saved tree slot can exist before its window participates in the layout.
 - Configuration watcher tests must use temporary paths and observe actual filesystem notifications and `ConfigUpdated` events. Do not use the user's configuration or start a daemon for these tests.
 - If a configuration watcher test times out waiting for `ConfigUpdated` in a sandbox, rerun the same test with access to macOS filesystem notifications before diagnosing a regression.
 - Use the [desktop checks](docs/verification.md#desktop-checks) after changing native menus, borders, close behavior, focus and hover, dialog following, drags, or resize and width behavior. Follow the listed commands, permissions, and pass criteria for the changed behavior.

@@ -1139,6 +1139,11 @@ fn startup_restore_collapses_unconfirmed_columns_until_admission() {
         ));
         let _ = engine.handle_event(&mut store, LayoutEvent::WindowAdded(space, window));
     }
+    let displayed: HashMap<_, _> = engine
+        .calculate_layout(space, screen, &Default::default(), Default::default())
+        .into_iter()
+        .collect();
+    assert_eq!(displayed[&chrome].min().x - displayed[&rex].max().x, 0.0);
     let tiled = frames(&engine);
     assert_eq!(tiled[&chrome].min().x - tiled[&rex].max().x, 0.0);
     assert!(!tiled.contains_key(&saved_okta));
@@ -1239,4 +1244,62 @@ fn closed_windows_expire_after_the_last_replacement_instance_finishes() {
     assert!(in_any_tree(&engine, closed));
     let _ = engine.handle_event(&mut store, LayoutEvent::AppClosed(33));
     assert!(!in_any_tree(&engine, closed));
+}
+
+#[test]
+fn startup_restore_keeps_the_saved_view_when_its_window_arrives_last() {
+    let settings = VirtualWorkspaceSettings::default();
+    let space = SpaceId::new(9);
+    let display = [(space, "display")];
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1200.0, 800.0));
+    let windows = [win(10, 1), win(11, 2), win(12, 3), win(13, 4)];
+    let (mut engine, mut store) = fresh(&settings, &display);
+    let workspace = ws(&engine, space, 0);
+    let layout = engine.workspaces[workspace].active_layout().unwrap();
+    for window in windows {
+        open(&mut engine, &mut store, workspace, window);
+    }
+    let frames = |engine: &mut LayoutEngine| {
+        engine.calculate_layout(space, screen, &Default::default(), Default::default())
+    };
+    let saved_frames = frames(&mut engine);
+    let selected =
+        |engine: &LayoutEngine| engine.workspaces[workspace].layout_system.selected_window(layout);
+    assert_eq!(selected(&engine), Some(windows[3]));
+    let saved = engine.serialize_to_string(&store);
+    for (focus_first, expire_third) in [(false, false), (true, false), (false, true)] {
+        let (mut engine, mut store) = boot(&settings, &saved);
+        resolve(&mut engine, &mut store, &display, &[("display", &[space])]);
+        for window in windows {
+            if expire_third && window == windows[2] {
+                let _ = engine.handle_event(
+                    &mut store,
+                    LayoutEvent::WindowDiscoveryCompleted(window.pid, None, vec![space]),
+                );
+                continue;
+            }
+            let state = live_state(window);
+            let info = state.layout_info(window);
+            store.insert_window(window, state);
+            let _ = engine.handle_event(
+                &mut store,
+                LayoutEvent::windows_observed(space, window.pid, vec![info], None),
+            );
+            let tiled = frames(&mut engine);
+            assert!(tiled.iter().any(
+                |(_, frame)| frame.min().x >= screen.min().x && frame.max().x <= screen.max().x
+            ));
+            if focus_first && window == windows[0] {
+                let _ = engine.handle_event(&mut store, LayoutEvent::WindowFocused(space, window));
+            }
+        }
+        if focus_first {
+            assert_eq!(selected(&engine), Some(windows[0]));
+        } else {
+            assert_eq!(selected(&engine), Some(windows[3]));
+            if !expire_third {
+                assert_eq!(frames(&mut engine), saved_frames);
+            }
+        }
+    }
 }
