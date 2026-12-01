@@ -1111,6 +1111,56 @@ fn global_single_display_restore_stays_in_the_windows_native_space() {
 }
 
 #[test]
+fn startup_restore_collapses_unconfirmed_columns_until_admission() {
+    let settings = VirtualWorkspaceSettings::default();
+    let space = SpaceId::new(9);
+    let (rex, saved_okta, chrome) = (win(21, 1), win(22, 2), win(23, 3));
+    let saved = session(&settings, &[(space, "display", &[rex, saved_okta, chrome])]);
+    let (mut engine, mut store) = boot(&settings, &saved);
+    engine.discard_unmatchable_startup_candidates(|_, _| true, |_| Vec::new());
+    resolve(&mut engine, &mut store, &[(space, "display")], &[(
+        "display",
+        &[space],
+    )]);
+    let workspace = ws(&engine, space, 0);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1200.0, 800.0));
+    let frames = |engine: &LayoutEngine| {
+        engine.logical_window_frames(space, workspace, screen, &Default::default())
+    };
+
+    for window in [rex, chrome] {
+        store.insert_window(window, live_state(window));
+        assert!(observe(
+            &mut engine,
+            &mut store,
+            space,
+            window,
+            &evidence(window)
+        ));
+        let _ = engine.handle_event(&mut store, LayoutEvent::WindowAdded(space, window));
+    }
+    let tiled = frames(&engine);
+    assert_eq!(tiled[&chrome].min().x - tiled[&rex].max().x, 0.0);
+    assert!(!tiled.contains_key(&saved_okta));
+
+    let live_okta = win(saved_okta.pid, 4);
+    store.insert_window(live_okta, live_state(saved_okta));
+    assert!(observe(
+        &mut engine,
+        &mut store,
+        space,
+        live_okta,
+        &evidence(saved_okta)
+    ));
+    assert_eq!(frames(&engine), tiled);
+    let _ = engine.handle_event(&mut store, LayoutEvent::WindowAdded(space, live_okta));
+    let tiled = frames(&engine);
+    assert_eq!(tiled.len(), 3);
+    assert_eq!(tiled[&rex].max().x, tiled[&live_okta].min().x);
+    assert_eq!(tiled[&live_okta].max().x, tiled[&chrome].min().x);
+}
+
+#[test]
 fn same_bundle_instances_restore_their_own_columns() {
     let settings = VirtualWorkspaceSettings::default();
     let space = SpaceId::new(9);
