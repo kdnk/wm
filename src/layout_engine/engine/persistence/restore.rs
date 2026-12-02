@@ -1,9 +1,16 @@
 // Modified by kdnk for wm on 2026-11-14. Original attribution is preserved in LICENSE.
 use super::matcher::MatchScope;
-use super::snapshot::PersistedLayout;
+use super::snapshot::LayoutSnapshot;
 use super::*;
+use crate::model::VirtualWorkspace;
 
-impl PersistedLayout {
+struct RestorePlan {
+    replacements: Vec<(VirtualWorkspaceId, VirtualWorkspace)>,
+    active_workspaces: Vec<(SpaceId, VirtualWorkspaceId)>,
+    candidates: Vec<(WindowId, SavedWindow)>,
+}
+
+impl LayoutSnapshot {
     /// The file's entry for a live Space. The disk master can still contain the previous launch's
     /// SpaceIds even though startup already repaired the live engine; display identity bridges
     /// that interval until the next master save.
@@ -67,7 +74,8 @@ impl PersistedLayout {
     ) -> anyhow::Result<SpaceId> {
         let saved_spaces = self.workspaces.layout_spaces();
         let preferred = match request.source {
-            RestoreSource::SavedActiveSpace => (self.saved_active_space())
+            RestoreSource::SavedActiveSpace => self
+                .saved_active_space
                 .filter(|space| saved_spaces.contains(space))
                 .or(saved_spaces.contains(&request.active_space).then_some(request.active_space)),
             RestoreSource::CurrentSpace => self.entry_for_space(engine, request.active_space),
@@ -146,12 +154,65 @@ impl PersistedLayout {
         }
         Ok(mappings)
     }
+
+    fn into_restore_plan(
+        mut self,
+        engine: &LayoutEngine,
+        request: RestoreRequest,
+        visible_spaces: &[SpaceId],
+    ) -> anyhow::Result<RestorePlan> {
+        let pairs = self.space_pairs(engine, request, visible_spaces)?;
+        let mappings = if request.scope == RestoreScope::Displays
+            && engine.workspaces.effective_mode() == WorkspaceMode::Global
+        {
+            self.catalog_mappings(engine)?
+        } else {
+            let mut mappings = Vec::new();
+            for &(source, active_space) in &pairs {
+                let request = RestoreRequest { active_space, ..request };
+                mappings.extend(self.workspace_mappings(engine, request, source)?);
+            }
+            mappings
+        };
+        let destinations: HashMap<_, _> = mappings.iter().copied().collect();
+        let active_workspaces = pairs
+            .into_iter()
+            .filter(|_| request.scope != RestoreScope::Workspace)
+            .filter_map(|(source, space)| {
+                let source_active = self.workspaces.active_workspace(source)?;
+                let active = destinations.get(&source_active)?;
+                (engine.workspaces[*active].space == space).then_some((space, *active))
+            })
+            .collect();
+        let replacements = mappings
+            .into_iter()
+            .map(|(source, target)| {
+                let saved = self
+                    .workspaces
+                    .workspaces
+                    .remove(source)
+                    .expect("workspace sources were validated before installation");
+                (target, saved)
+            })
+            .collect();
+        let candidates = self
+            .pending
+            .into_iter()
+            .filter_map(|(window, mut saved)| {
+                saved.workspace = *destinations.get(&saved.workspace)?;
+                Some((window, saved))
+            })
+            .collect();
+        Ok(RestorePlan {
+            replacements,
+            active_workspaces,
+            candidates,
+        })
+    }
 }
 
 impl LayoutEngine {
-    /// Everything fallible happens before the first mutation. After that, a window absent from the
-    /// file keeps its assignment and floating state, a saved window with no live match leaves no
-    /// trace, and anything outside the mapped workspaces is not touched.
+    /// Validate all selected workspaces before replacing any live layout.
     pub fn restore_layout(
         &mut self,
         path: PathBuf,
@@ -160,36 +221,22 @@ impl LayoutEngine {
         window_store: &mut WindowStore,
         layout_settings: &LayoutSettings,
     ) -> anyhow::Result<RestoreReport> {
-        let mut snapshot = PersistedLayout::read(&path)?;
-        let pairs = snapshot.space_pairs(self, request, visible_spaces)?;
-        let mappings = if request.scope == RestoreScope::Displays
-            && self.workspaces.effective_mode() == WorkspaceMode::Global
-        {
-            snapshot.catalog_mappings(self)?
-        } else {
-            let mut mappings = Vec::new();
-            for &(source, active_space) in &pairs {
-                let request = RestoreRequest { active_space, ..request };
-                mappings.extend(snapshot.workspace_mappings(self, request, source)?);
-            }
-            mappings
-        };
-        let actives: Vec<_> = (pairs.iter())
-            .filter_map(|(source, space)| {
-                let source_active = snapshot.workspaces.active_workspace(*source)?;
-                let (_, active) = mappings.iter().find(|(source, _)| *source == source_active)?;
-                Some((*space, *active))
-            })
-            .collect();
-        let targets: Vec<_> = mappings.iter().map(|(_, target)| *target).collect();
+        let plan = LayoutSnapshot::read(&path)?.into_restore_plan(self, request, visible_spaces)?;
+        let report = self.apply_restore_plan(plan, window_store, layout_settings);
+        tracing::info!(path = %path.display(), ?report, "Persisted layout restore completed");
+        Ok(report)
+    }
+
+    fn apply_restore_plan(
+        &mut self,
+        plan: RestorePlan,
+        window_store: &mut WindowStore,
+        layout_settings: &LayoutSettings,
+    ) -> RestoreReport {
+        let targets: Vec<_> = plan.replacements.iter().map(|(target, _)| *target).collect();
         // Candidates still waiting in a replaced workspace lose their slots with its tree.
         self.persistence.pending.retain(|_, saved| !targets.contains(&saved.workspace));
-        for &(source, target) in &mappings {
-            let saved = snapshot
-                .workspaces
-                .workspaces
-                .remove(source)
-                .expect("workspace sources were validated before installation");
+        for (target, saved) in plan.replacements {
             self.native_layouts.remove(&target);
             let display = self.space_display_map.get(&self.workspaces[target].space);
             let display = display.and_then(Option::as_deref);
@@ -201,22 +248,12 @@ impl LayoutEngine {
                 display,
             );
         }
-        if request.scope != RestoreScope::Workspace {
-            for (space, active) in actives {
-                if self.workspaces[active].space == space {
-                    self.workspaces.set_active_workspace(space, active);
-                }
-            }
+        for (space, active) in plan.active_workspaces {
+            self.workspaces.set_active_workspace(space, active);
         }
 
-        let mut scoped = 0usize;
-        for (window, mut saved) in snapshot.pending {
-            let Some((_, target)) = mappings.iter().find(|(source, _)| *source == saved.workspace)
-            else {
-                continue;
-            };
-            saved.workspace = *target;
-            scoped += 1;
+        let scoped = plan.candidates.len();
+        for (window, saved) in plan.candidates {
             // A process-local id can collide with a candidate that startup left pending elsewhere.
             if let Some(previous) = self.persistence.pending.insert(window, saved) {
                 self.discard_saved_window(window, previous);
@@ -224,7 +261,7 @@ impl LayoutEngine {
         }
 
         let mut report = RestoreReport {
-            workspaces_replaced: mappings.len(),
+            workspaces_replaced: targets.len(),
             ..RestoreReport::default()
         };
         let scope = MatchScope::Workspaces(&targets);
@@ -265,7 +302,6 @@ impl LayoutEngine {
             .collect();
         self.discard_saved_windows(unmatched);
         report.unmatched = scoped.saturating_sub(report.matched);
-        tracing::info!(path = %path.display(), ?report, "Persisted layout restore completed");
-        Ok(report)
+        report
     }
 }

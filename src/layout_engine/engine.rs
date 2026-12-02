@@ -1692,16 +1692,23 @@ impl LayoutEngine {
         broadcast_tx: Option<BroadcastSender>,
     ) -> Self {
         let workspaces = WorkspaceStore::new_with_config(virtual_workspace_config, layout_settings);
-
         LayoutEngine {
+            app_rules: AppRuleEngine::new(&virtual_workspace_config.app_rules),
+            broadcast_tx,
+            ..Self::from_workspaces(workspaces, layout_settings.clone())
+        }
+    }
+
+    fn from_workspaces(workspaces: WorkspaceStore, layout_settings: LayoutSettings) -> Self {
+        Self {
             floating: FloatingManager::new(),
             floating_positions: FloatingPositionStore::default(),
-            app_rules: AppRuleEngine::new(&virtual_workspace_config.app_rules),
+            app_rules: AppRuleEngine::default(),
             focused_window: None,
             window_layout_constraints: HashMap::default(),
             workspaces,
-            layout_settings: layout_settings.clone(),
-            broadcast_tx,
+            layout_settings,
+            broadcast_tx: None,
             space_display_map: HashMap::default(),
             display_last_space: HashMap::default(),
             persistence: PersistenceState::default(),

@@ -1,5 +1,5 @@
 // Modified by kdnk for wm on 2026-11-17. Original attribution is preserved in LICENSE.
-use super::snapshot::PersistedLayout;
+use super::snapshot::LayoutSnapshot;
 use super::*;
 use crate::layout_engine::LayoutSystemKind;
 
@@ -42,12 +42,12 @@ fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
 impl LayoutEngine {
     /// Check that a layout file can be loaded, without building an engine from it.
     pub fn validate_file(path: PathBuf) -> anyhow::Result<()> {
-        PersistedLayout::read(&path).map(|_| ())
+        LayoutSnapshot::read(&path).map(|_| ())
     }
 
     /// Load the master snapshot used for process startup and report its persisted coverage.
     pub fn load_for_startup_restore(path: PathBuf) -> anyhow::Result<Self> {
-        let snapshot = PersistedLayout::read(&path)?;
+        let snapshot = LayoutSnapshot::read(&path)?;
         let schema_version = snapshot.schema_version;
         let mut engine = snapshot.into_engine();
         engine.await_topology();
@@ -74,7 +74,7 @@ impl LayoutEngine {
 
     /// Hold every saved destination until `resolve_saved_spaces` has proven it.
     pub(super) fn await_topology(&mut self) {
-        self.persistence.awaiting_topology = true;
+        self.persistence.deferred_discoveries.get_or_insert_with(Vec::new);
         for workspace in self.workspaces.workspaces.values_mut() {
             self.persistence.unresolved_spaces.insert(workspace.space);
             let LayoutSystemKind::Scrolling(system) = &mut workspace.layout_system;
@@ -83,7 +83,7 @@ impl LayoutEngine {
     }
 
     pub(crate) fn deserialize_from_str(buf: &str) -> anyhow::Result<Self> {
-        Ok(PersistedLayout::parse(buf)?.into_engine())
+        Ok(LayoutSnapshot::parse(buf)?.into_engine())
     }
 
     /// Capture and atomically save one coherent snapshot, leaving the engine untouched. A file
@@ -96,14 +96,14 @@ impl LayoutEngine {
     ) -> std::io::Result<()> {
         // Until the topology is known, a live window can sit in a different workspace from its own
         // pending slot, so this state has no one coherent snapshot.
-        if self.persistence.awaiting_topology && !self.persistence.pending.is_empty() {
+        if self.persistence.deferred_discoveries.is_some() && !self.persistence.pending.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "saved layout is still waiting for displays",
             ));
         }
         let serialized = self.snapshot_string(window_store, active_space);
-        PersistedLayout::parse(&serialized).map_err(|error| {
+        LayoutSnapshot::parse(&serialized).map_err(|error| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
         })?;
         write_atomically(&path, &serialized)
@@ -128,7 +128,7 @@ impl LayoutEngine {
     }
 }
 
-impl PersistedLayout {
+impl LayoutSnapshot {
     pub(super) fn read(path: &Path) -> anyhow::Result<Self> {
         let mut buf = String::new();
         File::open(path)?.read_to_string(&mut buf)?;

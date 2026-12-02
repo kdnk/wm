@@ -1,6 +1,8 @@
 // Modified by kdnk for wm on 2026-11-19. Original attribution is preserved in LICENSE.
 use super::*;
 
+mod selection;
+
 /// Which saved destinations a live window may adopt.
 #[derive(Clone, Copy)]
 pub(super) enum MatchScope<'a> {
@@ -25,43 +27,6 @@ impl LayoutEngine {
         }
     }
 
-    /// The closest saved size among same-app, same-title candidates; a tie is rejected rather than
-    /// assigning a slot arbitrarily. Size only disambiguates: it is layout output, so it must not
-    /// veto a restarted application's unique title.
-    fn fuzzy_saved_window(
-        &self,
-        pid: pid_t,
-        live: &WindowFingerprint,
-        scope: MatchScope<'_>,
-    ) -> Option<WindowId> {
-        let mut closest = None;
-        let mut closest_delta = f64::INFINITY;
-        for (&window, saved) in &self.persistence.pending {
-            let fingerprint = &saved.fingerprint;
-            if (!saved.pending_discovery_pids.is_empty()
-                && !saved.pending_discovery_pids.contains(&pid))
-                || !fingerprint.same_known_app(live)
-                || !fingerprint.same_title(live)
-                || !self.saved_window_in_scope(saved, scope)
-            {
-                continue;
-            }
-            let delta = fingerprint.size_delta(live);
-            if delta < closest_delta {
-                closest = Some(window);
-                closest_delta = delta;
-            } else if delta == closest_delta {
-                closest = None;
-            }
-        }
-        closest
-    }
-
-    /// Resolve what a live window means for pending restoration; true if it adopted a placement.
-    ///
-    /// Exact evidence proves its placeholder stale wherever it is: the window stays put if the
-    /// destination is out of scope, and duplicates of its server id go with it. A slot under the
-    /// window's own id that it did not select describes a different window it must not inherit.
     pub(super) fn reconcile_saved_window(
         &mut self,
         window_store: &mut WindowStore,
@@ -69,47 +34,20 @@ impl LayoutEngine {
         live: &WindowFingerprint,
         scope: MatchScope<'_>,
     ) -> bool {
-        let pending = &self.persistence.pending;
-        let assigned = window_store.workspace_for_window(window);
-        let direct = pending
-            .get(&window)
-            .is_some_and(|saved| saved.fingerprint.same_process_window(live));
-        let exact = direct.then_some(window).or_else(|| {
-            pending
-                .iter()
-                .filter(|(_, saved)| saved.fingerprint.same_server_window(live))
-                .max_by_key(|(candidate, saved)| {
-                    (
-                        self.saved_window_in_scope(saved, scope),
-                        Some(saved.workspace) == assigned,
-                        std::cmp::Reverse(**candidate),
-                    )
-                })
-                .map(|(candidate, _)| *candidate)
-        });
-        let selected = exact.or_else(|| self.fuzzy_saved_window(window.pid, live, scope));
-        let stale = pending
-            .iter()
-            .filter(|(candidate, saved)| {
-                Some(**candidate) != selected
-                    && (**candidate == window
-                        || (exact.is_some()
-                            && live.window_server_id.is_some()
-                            && saved.fingerprint.window_server_id == live.window_server_id))
-            })
-            .map(|(candidate, _)| *candidate)
-            .collect();
-        self.discard_saved_windows(stale);
-        let Some(selected) = selected else {
+        let decision = selection::match_window(
+            &self.persistence.pending,
+            window,
+            live,
+            window_store.workspace_for_window(window),
+            |saved| self.saved_window_in_scope(saved, scope),
+        );
+        self.discard_saved_windows(decision.discard);
+        let Some(selected) = decision.adopt else {
             return false;
         };
         let saved = self.persistence.pending.remove(&selected).expect("selected window is pending");
-        if self.saved_window_in_scope(&saved, scope) {
-            self.adopt_saved_window(window_store, selected, window, saved);
-            return true;
-        }
-        self.discard_saved_window(selected, saved);
-        false
+        self.adopt_saved_window(window_store, selected, window, saved);
+        true
     }
 
     fn adopt_saved_window(
@@ -126,14 +64,8 @@ impl LayoutEngine {
             self.floating_positions.remove_workspace_window(previous, live);
         }
         self.transfer_persistent_window_identity(old, live);
-        if let Some(frame) = saved.frame {
-            self.workspaces[saved.workspace].layout_system.remove_window(live);
-            self.floating.add_floating(live);
-            self.floating_positions.store(saved.workspace, live, frame);
-        } else {
-            self.floating.remove_floating(live);
-            self.floating_positions.remove_workspace_window(saved.workspace, live);
-        }
+        self.floating.remove_floating(live);
+        self.floating_positions.remove_workspace_window(saved.workspace, live);
         let space = self.workspaces[saved.workspace].space;
         let _ =
             self.workspaces
@@ -142,9 +74,7 @@ impl LayoutEngine {
 
     pub(super) fn discard_saved_window(&mut self, window: WindowId, saved: SavedWindow) {
         let workspace = &mut self.workspaces[saved.workspace];
-        if saved.frame.is_none() {
-            workspace.layout_system.remove_window(window);
-        }
+        workspace.layout_system.remove_window(window);
         if workspace.last_focused() == Some(window) {
             workspace.set_last_focused(None);
         }
@@ -166,11 +96,11 @@ impl LayoutEngine {
         pid: pid_t,
         discovered_spaces: &[SpaceId],
     ) -> usize {
-        if self.persistence.awaiting_topology && !self.persistence.pending.is_empty() {
-            let discovery = (pid, discovered_spaces.to_vec());
-            self.persistence.awaited_discoveries.push(discovery);
+        if self.persistence.pending.is_empty() {
+            return 0;
         }
-        if !self.is_restoring() {
+        if let Some(discoveries) = &mut self.persistence.deferred_discoveries {
+            discoveries.push((pid, discovered_spaces.to_vec()));
             return 0;
         }
         let finished = self
@@ -188,7 +118,11 @@ impl LayoutEngine {
 
     /// Catch up on what happened while the topology was unknown: windows assigned then, in
     /// discovery's own terms, and then the discoveries that finished.
-    pub(super) fn settle_awaited_windows(&mut self, window_store: &mut WindowStore) {
+    pub(super) fn settle_awaited_windows(
+        &mut self,
+        window_store: &mut WindowStore,
+        discoveries: Vec<(pid_t, Vec<SpaceId>)>,
+    ) {
         let assigned: Vec<_> = (window_store.iter_windows())
             .filter_map(|(window, state)| {
                 let workspace = window_store.workspace_for_window(window)?;
@@ -204,7 +138,7 @@ impl LayoutEngine {
                 self.add_window_to_layout(window_store, self.workspaces[owner].space, window);
             }
         }
-        for (pid, spaces) in std::mem::take(&mut self.persistence.awaited_discoveries) {
+        for (pid, spaces) in discoveries {
             self.discard_unmatched_candidates_for_app(pid, &spaces);
         }
     }

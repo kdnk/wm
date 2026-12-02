@@ -1,3 +1,4 @@
+// Modified by kdnk for wm on 2026-12-02. Original attribution is preserved in LICENSE.
 use objc2_core_foundation::CGRect;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
@@ -35,17 +36,6 @@ impl FloatingPositionStore {
             }
         }
         Ok(())
-    }
-
-    /// Every saved frame in a stable order, so a choice between duplicates is deterministic.
-    pub(crate) fn into_sorted(self) -> Vec<(VirtualWorkspaceId, WindowId, CGRect)> {
-        let mut positions: Vec<_> = self
-            .positions
-            .into_iter()
-            .map(|((workspace, window), frame)| (workspace, window, frame))
-            .collect();
-        positions.sort_unstable_by_key(|&(workspace, window, _)| (workspace, window));
-        positions
     }
 
     pub(crate) fn positioned_windows(&self) -> impl Iterator<Item = WindowId> + '_ {

@@ -38,7 +38,7 @@ impl LayoutEngine {
             return;
         }
         let saved = std::mem::take(&mut self.persistence.unresolved_spaces);
-        let opened = std::mem::take(&mut self.persistence.awaiting_topology);
+        let discoveries = self.persistence.deferred_discoveries.take();
         let exists = |space: &SpaceId| inventory.values().any(|spaces| spaces.contains(space));
 
         let proposed: Vec<(SpaceId, SpaceId)> = current_spaces
@@ -109,8 +109,8 @@ impl LayoutEngine {
                 self.display_last_space.retain(|_, last| *last != space);
             }
         }
-        if opened {
-            self.settle_awaited_windows(window_store);
+        if let Some(discoveries) = discoveries {
+            self.settle_awaited_windows(window_store, discoveries);
         }
     }
 }

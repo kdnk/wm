@@ -245,7 +245,7 @@ fn persistence_preserves_layouts_through_every_lifecycle() {
         let current = ron::ser::to_string(&system).unwrap();
         let prefix = format!("{tag}((");
         let legacy = format!("(kind:\"{tag}\",{})", &current[prefix.len()..current.len() - 2]);
-        let migrated = super::snapshot::migrate_legacy_layout_system_tags(&legacy).unwrap();
+        let migrated = super::format::migrate_legacy_layout_system_tags(&legacy).unwrap();
         let _: LayoutSystemKind = ron::from_str(&migrated).unwrap();
     }
     let empty = session(&per_display, &[(a, "x", &[])]);
@@ -324,17 +324,10 @@ fn persistence_preserves_layouts_through_every_lifecycle() {
     let loaded = LayoutEngine::deserialize_from_str(&file).unwrap();
     let saved = &loaded.persistence.pending;
     assert_eq!(tree(&loaded, second), [], "a duplicate keeps its first location");
-    assert_eq!(saved[&w1].workspace, first);
-    assert!(
-        saved[&w2].frame.is_none() && in_any_tree(&loaded, w2),
-        "a marker needs a frame"
-    );
-    assert_eq!((saved[&w3].frame, saved[&w3].workspace), (None, first));
-    assert!(in_any_tree(&loaded, w3));
-    assert!(
-        saved[&other].frame.is_none() && in_any_tree(&loaded, other),
-        "a frame needs a marker"
-    );
+    for window in [w1, w2, w3, other] {
+        assert_eq!(saved[&window].workspace, first);
+        assert!(in_any_tree(&loaded, window));
+    }
     assert!(
         !in_any_tree(&loaded, ghost) && !pending(&loaded, ghost),
         "no fingerprint, no slot"
@@ -365,12 +358,10 @@ fn persistence_preserves_layouts_through_every_lifecycle() {
     assert_eq!(engine.floating_positions.get(hidden, w3), Some(frame));
     let loaded = LayoutEngine::deserialize_from_str(&file).unwrap();
     let saved = &loaded.persistence.pending;
-    assert_eq!(
-        saved[&w1].frame, None,
-        "a tiled window's stale frame stays behind"
-    );
-    assert_eq!(saved[&w2].frame, None);
-    assert_eq!((saved[&w3].frame, saved[&w3].workspace), (None, hidden));
+    assert_eq!(saved[&w1].workspace, shown);
+    assert_eq!(saved[&w2].workspace, shown);
+    assert_eq!(saved[&w3].workspace, hidden);
+    assert!(file.contains(r#""floating_positions":(positions:{})"#));
     assert!(
         saved.contains_key(&minimized),
         "a minimized live window retains its canonical saved slot"
@@ -546,7 +537,7 @@ fn persistence_preserves_layouts_through_every_lifecycle() {
     engine.resolve_saved_spaces(&mut store, &[], 1, &HashMap::default());
     resolve(&mut engine, &mut store, &[(c, "x")], &[("x", &[a])]);
     assert!(
-        engine.persistence.awaiting_topology,
+        !engine.is_restoring() && pending(&engine, w1),
         "a contradictory inventory proves nothing"
     );
     engine.update_space_display(c, Some("x".into()));
@@ -1028,9 +1019,7 @@ fn persistence_preserves_layouts_through_every_lifecycle() {
     assert_eq!(store.workspace_for_window(w1), Some(home));
     assert_eq!(tree(&engine, home), [w1], "the closed window's ghost is gone");
     assert!(tree(&engine, elsewhere).is_empty());
-    assert!(
-        engine.persistence.pending.is_empty() && engine.persistence.awaited_discoveries.is_empty()
-    );
+    assert!(engine.persistence.pending.is_empty());
     engine.save_current_layout(path.clone(), &store, None).unwrap();
     let _ = fs::remove_file(path);
 

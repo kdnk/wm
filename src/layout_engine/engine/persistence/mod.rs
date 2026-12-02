@@ -112,14 +112,11 @@ impl WindowFingerprint {
     }
 }
 
-/// A saved window waiting for its live identity. `workspace` is the one location resolved when the
-/// snapshot was read; a tiled window also holds a tree slot there, while a floating window (`frame`
-/// is set) exists only here until it matches.
+/// A tiled slot waiting for a live window to provide matching identity evidence.
 #[derive(Debug)]
 struct SavedWindow {
     fingerprint: WindowFingerprint,
     workspace: VirtualWorkspaceId,
-    frame: Option<CGRect>,
     pending_discovery_pids: Vec<pid_t>,
 }
 
@@ -138,11 +135,8 @@ impl SavedWindow {
 #[derive(Debug, Default)]
 pub(super) struct PersistenceState {
     pending: HashMap<WindowId, SavedWindow>,
-    /// True until a startup restore has seen a complete display topology.
-    awaiting_topology: bool,
-    /// Application discoveries finished before that, in `discard_unmatched_candidates_for_app`'s
-    /// terms, to replay once saved destinations mean something.
-    awaited_discoveries: Vec<(pid_t, Vec<SpaceId>)>,
+    /// While startup waits for display topology, hold completed discoveries for replay.
+    deferred_discoveries: Option<Vec<(pid_t, Vec<SpaceId>)>>,
     /// Saved native Spaces not proven to exist. They are destinations for nothing, which keeps
     /// their workspaces intact for a display that may return.
     unresolved_spaces: BTreeSet<SpaceId>,
@@ -150,7 +144,7 @@ pub(super) struct PersistenceState {
 
 impl LayoutEngine {
     pub(super) fn is_restoring(&self) -> bool {
-        !self.persistence.pending.is_empty() && !self.persistence.awaiting_topology
+        !self.persistence.pending.is_empty() && self.persistence.deferred_discoveries.is_none()
     }
 
     pub(super) fn saved_space_is_unresolved(&self, space: Option<SpaceId>) -> bool {
@@ -203,6 +197,7 @@ impl LayoutEngine {
     }
 }
 
+mod format;
 mod matcher;
 mod restore;
 mod snapshot;
