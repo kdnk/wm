@@ -1,4 +1,7 @@
 // Modified by kdnk for wm on 2026-11-14. Original attribution is preserved in LICENSE.
+mod names;
+
+pub(crate) use names::WorkspaceSettingsPlan;
 use objc2_core_foundation::CGSize;
 use serde::{Deserialize, Serialize};
 use slotmap::{SlotMap, new_key_type};
@@ -278,11 +281,6 @@ fn deserialize_activations<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
-pub(crate) struct WorkspaceSettingsPlan {
-    names: Vec<(VirtualWorkspaceId, String)>,
-    additions: Vec<(SpaceId, String)>,
-}
-
 /// Owns virtual workspace topology and workspace-scoped layout configurations.
 ///
 /// Membership is single-source-of-truth in `WindowStore`. Any code that
@@ -553,29 +551,6 @@ impl WorkspaceStore {
         true
     }
 
-    /// Old snapshots may contain duplicate local names. Keep every identity and
-    /// disambiguate only at load; live configuration conflicts are rejected.
-    pub(crate) fn normalize_loaded_names(&mut self) { self.normalize_names(false); }
-
-    fn normalize_names(&mut self, shared: bool) {
-        for (index, &id) in self.order.iter().enumerate() {
-            let workspace = &self[id];
-            let duplicate = self.order[..index].iter().any(|&other| {
-                (shared || self[other].space == workspace.space)
-                    && self[other].name == workspace.name
-            });
-            if workspace.name.is_empty() || duplicate {
-                let base = if workspace.name.is_empty() {
-                    format!("Workspace {}", index + 1)
-                } else {
-                    workspace.name.clone()
-                };
-                let name = self.available_name(workspace.space, base);
-                self.workspaces[id].name = name;
-            }
-        }
-    }
-
     pub(crate) fn migrate_legacy_activation(&mut self) {
         for (&space, activation) in &mut self.active_workspace_per_space {
             if let Some(id) = activation.current
@@ -655,136 +630,6 @@ impl WorkspaceStore {
         }
     }
 
-    /// Validate the projected namespace before mutating configuration or layout trees.
-    pub(crate) fn plan_settings(
-        &self,
-        config: &VirtualWorkspaceSettings,
-    ) -> Result<WorkspaceSettingsPlan, String> {
-        self.plan_settings_names(config, false)
-    }
-
-    pub(crate) fn plan_settings_names(
-        &self,
-        config: &VirtualWorkspaceSettings,
-        restoring: bool,
-    ) -> Result<WorkspaceSettingsPlan, String> {
-        self.validate_persisted_topology()?;
-        let issues = config.validate();
-        if !issues.is_empty() {
-            return Err(issues.join("; "));
-        }
-        let mode_changed = !restoring && self.settings.mode != config.mode;
-        let mut plan = WorkspaceSettingsPlan {
-            names: Vec::new(),
-            additions: Vec::new(),
-        };
-        let mut seen = HashSet::default();
-        let namespace = |space| self.namespace(config.mode, space);
-        let scope_ids =
-            |space| self.catalog().filter(move |id| namespace(self[*id].space) == namespace(space));
-        for space in self.initialized_spaces() {
-            if scope_ids(space).count() > MAX_WORKSPACES
-                && (mode_changed || config.mode != WorkspaceMode::Global)
-            {
-                return Err(format!("workspace scope exceeds {MAX_WORKSPACES} workspaces"));
-            }
-        }
-        // Configuration owns the initial names on restore. Reserve them before
-        // repairing legacy/custom extras so saved names cannot shadow them.
-        if restoring {
-            for space in self.initialized_spaces() {
-                let count = scope_ids(space).count();
-                for index in 0..config.default_workspace_count {
-                    if index < config.workspace_names.len() || index >= count {
-                        seen.insert((namespace(space), config.workspace_name(index)));
-                    }
-                }
-            }
-        }
-        for id in self.catalog() {
-            let workspace = &self[id];
-            let index = scope_ids(workspace.space).position(|candidate| candidate == id).unwrap();
-            let configured = restoring && index < config.workspace_names.len();
-            let mut name = if mode_changed {
-                workspace.name.clone()
-            } else {
-                config
-                    .workspace_names
-                    .get(index)
-                    .map(|_| config.workspace_name(index))
-                    .unwrap_or_else(|| workspace.name.clone())
-            };
-            if (restoring && !configured) || (mode_changed && config.mode == WorkspaceMode::Global)
-            {
-                let base = name.clone();
-                let mut suffix = 2;
-                while seen.contains(&(namespace(workspace.space), name.clone())) {
-                    name = format!("{base} ({suffix})");
-                    suffix += 1;
-                }
-            }
-            if !configured && !seen.insert((namespace(workspace.space), name.clone())) {
-                return Err(format!(
-                    "Duplicate workspace name {name:?}. Workspace names must be unique."
-                ));
-            }
-            if name != workspace.name {
-                plan.names.push((id, name));
-            }
-        }
-        let mut planned = HashMap::default();
-        for space in self.initialized_spaces() {
-            let count = self.workspaces_on(space).count();
-            if count == 0 {
-                continue;
-            } // Empty global contexts remain empty.
-            let total = planned.entry(namespace(space)).or_insert_with(|| scope_ids(space).count());
-            let missing = config.default_workspace_count.saturating_sub(*total);
-            for index in *total..*total + missing {
-                let mut name = config.workspace_name(index);
-                let scope = namespace(space);
-                if !restoring && config.workspace_names.get(index).is_none_or(String::is_empty) {
-                    let base = name.clone();
-                    let mut suffix = 2;
-                    while seen.contains(&(scope, name.clone())) {
-                        name = format!("{base} ({suffix})");
-                        suffix += 1;
-                    }
-                }
-                if !restoring && !seen.insert((scope, name.clone())) {
-                    return Err(format!(
-                        "Duplicate workspace name {name:?}. Workspace names must be unique."
-                    ));
-                }
-                plan.additions.push((space, name));
-                *total += 1;
-            }
-        }
-        Ok(plan)
-    }
-
-    pub(crate) fn apply_settings(
-        &mut self,
-        config: &VirtualWorkspaceSettings,
-        layout_settings: &LayoutSettings,
-        plan: WorkspaceSettingsPlan,
-    ) {
-        warn_on_ignored_display_rules(config);
-        self.settings = config.clone();
-        self.layout_settings = layout_settings.clone();
-        for (id, name) in plan.names {
-            self[id].name = name;
-        }
-        for (space, name) in plan.additions {
-            let index = self.scope_ids(space).count();
-            let mode = self.resolve_layout_mode_for_workspace(index, &name);
-            self.insert_workspace(space, name, mode);
-        }
-        for space in self.initialized_spaces() {
-            self.repair_activation(space);
-        }
-    }
-
     /// Adds a workspace to an already-initialized space. If the space has been
     /// shown, the new workspace gets a layout for the space's current size so
     /// it can accept windows immediately instead of waiting for the next
@@ -819,23 +664,11 @@ impl WorkspaceStore {
         self.scope_ids(space).any(|id| self[id].name == name)
     }
 
-    fn available_name(&self, space: SpaceId, base: String) -> String {
-        if !self.name_exists(space, &base) {
-            return base;
-        }
-        let mut suffix = 2;
-        loop {
-            let name = format!("{base} ({suffix})");
-            if !self.name_exists(space, &name) {
-                return name;
-            }
-            suffix += 1;
-        }
-    }
-
     fn append_default_workspace(&mut self, space: SpaceId) -> VirtualWorkspaceId {
         let index = self.scope_ids(space).count();
-        let name = self.available_name(space, self.settings.workspace_name(index));
+        let name = names::available_name(self.settings.workspace_name(index), |name| {
+            self.name_exists(space, name)
+        });
         let mode = self.resolve_layout_mode_for_workspace(index, &name);
         self.insert_workspace(space, name, mode)
     }
@@ -846,7 +679,7 @@ impl WorkspaceStore {
         self.single_display = display_count == 1;
         if was_single && self.effective_mode() == WorkspaceMode::Global {
             // Independent native desktops may have used the same names.
-            self.normalize_names(true);
+            self.normalize_names(WorkspaceMode::Global);
         }
     }
 
@@ -1678,6 +1511,70 @@ mod tests {
     }
 
     #[test]
+    fn reload_and_restore_give_the_generated_workspace_name_to_different_ids() {
+        let space = SpaceId::new(7);
+        let initial = VirtualWorkspaceSettings {
+            default_workspace_count: 1,
+            default_workspace: 0,
+            workspace_names: Vec::new(),
+            ..Default::default()
+        };
+        let expanded = VirtualWorkspaceSettings {
+            default_workspace_count: 2,
+            ..initial.clone()
+        };
+        let layout = LayoutSettings::default();
+        for (restoring, names) in [
+            (false, ["Workspace 2", "Workspace 2 (2)"]),
+            (true, ["Workspace 2 (2)", "Workspace 2"]),
+        ] {
+            let mut store = WorkspaceStore::new_with_config(&initial, &layout);
+            store.ensure_space_initialized(space);
+            let first = store.active_workspace(space).unwrap();
+            assert!(store.rename_workspace(space, first, "Workspace 2".into()));
+            let plan = if restoring {
+                store.plan_restore_settings(&expanded)
+            } else {
+                store.plan_settings(&expanded)
+            }
+            .unwrap();
+            store.apply_settings(&layout, plan);
+            let workspaces = store.list_workspaces(space);
+            assert_eq!(workspaces[0].0, first);
+            assert_eq!(
+                workspaces.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(),
+                names
+            );
+        }
+    }
+
+    #[test]
+    fn rejoining_displays_preserves_a_later_suffix_when_repairing_duplicate_names() {
+        let settings = VirtualWorkspaceSettings {
+            mode: WorkspaceMode::Global,
+            default_workspace_count: 2,
+            workspace_names: vec![],
+            ..Default::default()
+        };
+        let mut store = WorkspaceStore::new_with_config(&settings, &LayoutSettings::default());
+        let a = SpaceId::new(11);
+        let b = SpaceId::new(22);
+        store.ensure_visible_spaces(&[a], 1, |_| None);
+        store.ensure_visible_spaces(&[b], 1, |_| None);
+        let first = store.workspace_ids(a)[0];
+        let second = store.workspace_ids(b);
+        assert!(store.rename_workspace(a, first, "Mail".into()));
+        assert!(store.rename_workspace(b, second[0], "Mail".into()));
+        assert!(store.rename_workspace(b, second[1], "Mail (2)".into()));
+
+        store.ensure_visible_spaces(&[a, b], 2, |_| None);
+
+        assert_eq!(store[first].name, "Mail");
+        assert_eq!(store[second[0]].name, "Mail (3)");
+        assert_eq!(store[second[1]].name, "Mail (2)");
+    }
+
+    #[test]
     fn global_single_display_isolates_native_spaces_and_rejoins_displays() {
         let (a, b, other) = (SpaceId::new(801), SpaceId::new(802), SpaceId::new(803));
         let settings = VirtualWorkspaceSettings {
@@ -1723,12 +1620,12 @@ mod tests {
             );
         }
         let plan = store.plan_settings(&settings).unwrap();
-        store.apply_settings(&settings, &LayoutSettings::default(), plan);
+        store.apply_settings(&LayoutSettings::default(), plan);
         // Loading before the first screen snapshot must preserve independent names.
         let saved = serde_json::to_string(&store).unwrap();
         let mut loaded: WorkspaceStore = serde_json::from_str(&saved).unwrap();
-        let plan = loaded.plan_settings_names(&settings, true).unwrap();
-        loaded.apply_settings(&settings, &LayoutSettings::default(), plan);
+        let plan = loaded.plan_restore_settings(&settings).unwrap();
+        loaded.apply_settings(&LayoutSettings::default(), plan);
         assert_eq!(loaded[independent[0]].name, "Code");
         assert_eq!(loaded[original[0]].name, "Code");
         store.ensure_visible_spaces(&[a], 1, |_| None);
@@ -2558,7 +2455,7 @@ mod tests {
         settings.resize(2);
         settings.prevent_wrapping = true;
         let plan = manager.plan_settings(&settings).unwrap();
-        manager.apply_settings(&settings, &LayoutSettings::default(), plan);
+        manager.apply_settings(&LayoutSettings::default(), plan);
         assert_eq!(
             manager.step_workspace(&window_store, space, workspaces[1].0, None, Direction::Right),
             None

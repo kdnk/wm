@@ -16,9 +16,7 @@ use crate::common::config::{LayoutSettings, VirtualWorkspaceSettings, WorkspaceM
 use crate::layout_engine::LayoutSystem;
 use crate::model::broadcast::BroadcastSender;
 use crate::model::reactor::WindowState;
-use crate::model::{
-    AppRuleEngine, FloatingPositionStore, VirtualWorkspaceId, WindowStore, WorkspaceStore,
-};
+use crate::model::{FloatingPositionStore, VirtualWorkspaceId, WindowStore, WorkspaceStore};
 use crate::sys::screen::SpaceId;
 
 static SAVE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);

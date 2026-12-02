@@ -18,7 +18,9 @@ use crate::layout_engine::LayoutSystem;
 use crate::layout_engine::systems::WindowLayoutConstraints;
 use crate::model::app_rules::{AppRuleOutcome, AppRuleResize, AppRuleWorkspaceFocus};
 use crate::model::broadcast::{BroadcastEvent, BroadcastSender, protocol_workspace_id};
-use crate::model::virtual_workspace::{VirtualWorkspaceId, WorkspaceContext, WorkspaceStore};
+use crate::model::virtual_workspace::{
+    VirtualWorkspaceId, WorkspaceContext, WorkspaceSettingsPlan, WorkspaceStore,
+};
 use crate::model::{
     AppRuleEffects, AppRuleEngine, AppRuleResult, FloatingPositionStore, WindowRuleContext,
     WindowStore, WindowVisibility,
@@ -581,14 +583,13 @@ impl LayoutEngine {
         }
     }
 
-    pub(crate) fn update_virtual_workspace_settings(
-        &mut self,
-        _window_store: &WindowStore,
-        settings: &crate::common::config::VirtualWorkspaceSettings,
-        plan: crate::model::virtual_workspace::WorkspaceSettingsPlan,
-    ) {
-        self.app_rules = AppRuleEngine::new(&settings.app_rules);
-        self.workspaces.apply_settings(settings, &self.layout_settings, plan);
+    fn apply_workspace_settings(&mut self, plan: WorkspaceSettingsPlan) {
+        self.workspaces.apply_settings(&self.layout_settings, plan);
+        self.app_rules = AppRuleEngine::new(&self.workspaces.settings.app_rules);
+    }
+
+    pub(crate) fn update_virtual_workspace_settings(&mut self, plan: WorkspaceSettingsPlan) {
+        self.apply_workspace_settings(plan);
         for space in self.workspaces.initialized_spaces() {
             self.sync_scrolling_widths_for_space(space);
         }
@@ -4544,7 +4545,6 @@ mod tests {
 
     #[test]
     fn update_virtual_workspace_settings_reapplies_workspace_rules() {
-        let window_store = WindowStore::default();
         let mut engine = test_engine();
         let space = SpaceId::new(7);
         let workspace_list = engine.workspaces_mut().list_workspaces(space);
@@ -4564,11 +4564,8 @@ mod tests {
             display: None,
         }];
 
-        engine.update_virtual_workspace_settings(
-            &window_store,
-            &settings,
-            engine.workspaces.plan_settings(&settings).unwrap(),
-        );
+        engine
+            .update_virtual_workspace_settings(engine.workspaces.plan_settings(&settings).unwrap());
 
         assert_eq!(
             engine

@@ -10431,7 +10431,6 @@ fn rejected_config_preserves_live_graph_and_mode_migration_preserves_dormant_mem
         command_workflow::handle_config_updated(
             &mut reactor.config,
             &mut reactor.layout_manager,
-            &reactor.state,
             &mut reactor.drag_manager,
             invalid,
         )

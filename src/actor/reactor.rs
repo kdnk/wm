@@ -3008,7 +3008,6 @@ impl Reactor {
                 let mut outcome = command_workflow::handle_config_updated(
                     &mut self.config,
                     &mut self.layout_manager,
-                    &self.state,
                     &mut self.drag_manager,
                     new_cfg,
                 )?;

@@ -259,7 +259,6 @@ pub fn handle_close_window(
 pub fn handle_config_updated(
     config: &mut Config,
     layout: &mut LayoutManager,
-    state: &WmState,
     drag: &mut DragManager,
     new_config: Config,
 ) -> anyhow::Result<EventOutcome> {
@@ -284,11 +283,7 @@ pub fn handle_config_updated(
     *config = new_config;
     layout.layout_engine.set_layout_settings(&config.settings.layout);
 
-    layout.layout_engine.update_virtual_workspace_settings(
-        &state.windows,
-        &config.virtual_workspaces,
-        migration,
-    );
+    layout.layout_engine.update_virtual_workspace_settings(migration);
 
     drag.update_config(config.settings.drag_drop);
 

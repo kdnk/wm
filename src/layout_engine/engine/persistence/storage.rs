@@ -119,11 +119,10 @@ impl LayoutEngine {
         layout_settings: &LayoutSettings,
         broadcast_tx: Option<BroadcastSender>,
     ) -> Result<(), String> {
-        let plan = self.workspaces.plan_settings_names(virtual_workspace_config, true)?;
+        let plan = self.workspaces.plan_restore_settings(virtual_workspace_config)?;
         self.broadcast_tx = broadcast_tx;
         self.apply_layout_settings(layout_settings);
-        self.app_rules = AppRuleEngine::new(&virtual_workspace_config.app_rules);
-        self.workspaces.apply_settings(virtual_workspace_config, layout_settings, plan);
+        self.apply_workspace_settings(plan);
         Ok(())
     }
 }
