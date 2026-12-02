@@ -19,7 +19,7 @@ use crate::layout_engine::systems::WindowLayoutConstraints;
 use crate::model::app_rules::{AppRuleOutcome, AppRuleResize, AppRuleWorkspaceFocus};
 use crate::model::broadcast::{BroadcastEvent, BroadcastSender, protocol_workspace_id};
 use crate::model::virtual_workspace::{
-    VirtualWorkspaceId, WorkspaceContext, WorkspaceSettingsPlan, WorkspaceStore,
+    VirtualWorkspaceId, WorkspaceContext, WorkspaceSettingsPlan, WorkspaceStore, WorkspaceTarget,
 };
 use crate::model::{
     AppRuleEffects, AppRuleEngine, AppRuleResult, FloatingPositionStore, WindowRuleContext,
@@ -459,10 +459,9 @@ impl LayoutEngine {
         })
     }
 
-    /// Resolve an optional workspace index and snapshot its layout for read-only consumers.
     pub(crate) fn query_workspace_layout(
         &self,
-        target: crate::model::virtual_workspace::WorkspaceTarget,
+        target: WorkspaceTarget,
     ) -> Option<WorkspaceLayoutQuerySnapshot> {
         let workspace_id = target.id;
         let workspace = self.workspaces.workspaces.get(workspace_id)?;
@@ -737,32 +736,15 @@ impl LayoutEngine {
         }
     }
 
-    fn switch_to_workspace_id(
-        &mut self,
-        window_store: &mut WindowStore,
-        context: WorkspaceContext<'_>,
-        id: VirtualWorkspaceId,
-        preferred_focus_window: Option<WindowId>,
-    ) -> EventResponse {
-        let command_space = context.space;
-        if self.workspaces.active_workspace(command_space) == Some(id) {
-            return if self.workspaces.settings.workspace_auto_back_and_forth {
-                self.switch_to_previous_workspace(window_store, context)
-            } else {
-                EventResponse::default()
-            };
-        }
-        self.navigate_to_workspace(window_store, command_space, id, preferred_focus_window)
-    }
-
     fn switch_to_previous_workspace(
         &mut self,
         window_store: &mut WindowStore,
         context: WorkspaceContext<'_>,
     ) -> EventResponse {
         self.workspaces
-            .previous_target(context)
-            .map(|target| self.navigate_to_workspace(window_store, context.space, target.id, None))
+            .view(context)
+            .previous()
+            .map(|target| self.navigate_to_workspace(window_store, context.space, target))
             .unwrap_or_default()
     }
 
@@ -770,10 +752,9 @@ impl LayoutEngine {
         &mut self,
         window_store: &mut WindowStore,
         command_space: SpaceId,
-        id: VirtualWorkspaceId,
-        preferred_focus_window: Option<WindowId>,
+        target: WorkspaceTarget,
     ) -> EventResponse {
-        let space = self.workspaces[id].space;
+        let WorkspaceTarget { id, space } = target;
         let was_active = self.workspaces.active_workspace(space) == Some(id);
         if !self.workspaces.set_active_workspace_from(command_space, id) {
             return EventResponse::default();
@@ -782,16 +763,11 @@ impl LayoutEngine {
             return EventResponse {
                 changed: false,
                 workspace_space: Some(space),
-                focus_window: self.preferred_focus_for_workspace(
-                    window_store,
-                    space,
-                    id,
-                    preferred_focus_window,
-                ),
+                focus_window: self.preferred_focus_for_workspace(window_store, space, id, None),
                 ..EventResponse::default()
             };
         }
-        self.activate_workspace(window_store, space, id, preferred_focus_window)
+        self.activate_workspace(window_store, space, id, None)
     }
 
     fn filter_active_workspace_windows(
@@ -2785,7 +2761,7 @@ impl LayoutEngine {
     pub(crate) fn handle_virtual_workspace_command<'a>(
         &mut self,
         window_store: &mut WindowStore,
-        context: impl Into<crate::model::virtual_workspace::WorkspaceContext<'a>>,
+        context: impl Into<WorkspaceContext<'a>>,
         command: &LayoutCommand,
     ) -> EventResponse {
         let context = context.into();
@@ -2800,27 +2776,24 @@ impl LayoutEngine {
                 } else {
                     Direction::Left
                 };
-                let target = self.workspaces.step_workspace(
-                    window_store,
-                    context,
-                    current,
-                    *skip_empty,
-                    direction,
-                );
-                // Global targets on another display are shown there and focus follows.
-                if let Some(target) = target.filter(|&target| target != current) {
-                    return self.switch_to_workspace_id(window_store, context, target, None);
-                }
-                EventResponse::default()
+                self.workspaces
+                    .view(context)
+                    .step(window_store, current, skip_empty.unwrap_or(false), direction)
+                    .filter(|target| target.id != current)
+                    .map(|target| self.navigate_to_workspace(window_store, space, target))
+                    .unwrap_or_default()
             }
             LayoutCommand::SwitchToWorkspace(workspace_index) => {
-                let Some(target) = self
-                    .workspaces
-                    .resolve_workspace(context, &WorkspaceSelector::Index(*workspace_index))
-                else {
+                let Some(target) = self.workspaces.view(context).at(*workspace_index) else {
                     return EventResponse::default();
                 };
-                self.switch_to_workspace_id(window_store, context, target.id, None)
+                if self.workspaces.active_workspace(space) == Some(target.id) {
+                    if self.workspaces.settings.workspace_auto_back_and_forth {
+                        return self.switch_to_previous_workspace(window_store, context);
+                    }
+                    return EventResponse::default();
+                }
+                self.navigate_to_workspace(window_store, space, target)
             }
             LayoutCommand::MoveWindowToWorkspace {
                 workspace,
@@ -2846,56 +2819,33 @@ impl LayoutEngine {
                     }
                 };
 
-                let inferred_space = self.space_with_window(focused_window);
-                let op_space = if inferred_space == Some(space) {
-                    space
-                } else {
-                    inferred_space.unwrap_or(space)
-                };
-
+                let op_space = self.space_with_window(focused_window).unwrap_or(space);
                 self.workspaces.ensure_space_initialized(op_space);
                 let Some(current_workspace_id) =
-                    self.workspaces().workspace_for_window(&window_store, op_space, focused_window)
+                    self.workspaces.workspace_for_window(window_store, op_space, focused_window)
                 else {
                     return EventResponse::default();
                 };
-                let target_workspace_id = match workspace {
+                let source = self.workspaces.view(WorkspaceContext { space: op_space, ..context });
+                let target = match workspace {
                     WorkspaceSelector::Name(name) if name == "next" => {
-                        self.workspaces.step_workspace(
-                            window_store,
-                            WorkspaceContext {
-                                space: op_space,
-                                visible: context.visible,
-                            },
-                            current_workspace_id,
-                            None,
-                            Direction::Right,
-                        )
+                        source.step(window_store, current_workspace_id, false, Direction::Right)
                     }
                     WorkspaceSelector::Name(name) if name == "prev" => {
-                        self.workspaces.step_workspace(
-                            window_store,
-                            WorkspaceContext {
-                                space: op_space,
-                                visible: context.visible,
-                            },
-                            current_workspace_id,
-                            None,
-                            Direction::Left,
-                        )
+                        source.step(window_store, current_workspace_id, false, Direction::Left)
                     }
-                    selector => {
-                        self.workspaces.resolve_workspace(context, selector).map(|target| target.id)
-                    }
+                    selector => self.workspaces.view(context).resolve(selector),
                 };
-                let Some(target_workspace_id) = target_workspace_id else {
+                let Some(WorkspaceTarget {
+                    id: target_workspace_id,
+                    space: target_space,
+                }) = target
+                else {
                     return EventResponse::default();
                 };
-
                 if current_workspace_id == target_workspace_id {
                     return EventResponse::default();
                 }
-                let target_space = self.workspaces[target_workspace_id].space;
                 if !self.relocate_window_to_workspace(
                     window_store,
                     (op_space, current_workspace_id),
@@ -3009,7 +2959,7 @@ impl LayoutEngine {
         &mut self,
         window_store: &mut WindowStore,
         window_id: WindowId,
-        workspace_context: impl Into<crate::model::virtual_workspace::WorkspaceContext<'a>>,
+        workspace_context: impl Into<WorkspaceContext<'a>>,
         mut context: WindowRuleContext<'_>,
         reapply_workspace_rule: bool,
     ) -> Result<AppRuleResult, crate::model::virtual_workspace::WorkspaceError> {

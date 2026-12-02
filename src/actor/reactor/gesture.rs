@@ -815,13 +815,15 @@ mod tests {
                 let expected = if !enabled || skip_empty || fraction < 1.0 || reverse || cancelled {
                     before
                 } else {
-                    store.step_workspace(
-                        &r.state.windows,
-                        ctx.space,
-                        before.unwrap(),
-                        Some(false),
-                        crate::layout_engine::Direction::Left,
-                    )
+                    store
+                        .view(ctx.space)
+                        .step(
+                            &r.state.windows,
+                            before.unwrap(),
+                            false,
+                            crate::layout_engine::Direction::Left,
+                        )
+                        .map(|target| target.id)
                 };
                 for (total, time) in [(-travel * 0.2, 10), (-travel * 0.5, 20), (-travel, 30)] {
                     m.publish(sample(1, total * 1000.0, time));

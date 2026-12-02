@@ -15,7 +15,7 @@ use crate::layout_engine::systems::LayoutSystem;
 use crate::model::server::{
     RuntimeDisplayData, RuntimeWindowData, RuntimeWorkspaceData, protocol_rect,
 };
-use crate::model::virtual_workspace::VirtualWorkspaceId;
+use crate::model::virtual_workspace::{VirtualWorkspaceId, WorkspaceContext, WorkspaceTarget};
 use crate::sys::screen::{ScreenInfo, SpaceId};
 
 fn union_rect(a: Rect, b: Rect) -> Rect {
@@ -359,13 +359,13 @@ impl Reactor {
         &self,
         space: SpaceId,
         owner: Option<SpaceId>,
-    ) -> Vec<(usize, VirtualWorkspaceId)> {
+    ) -> Vec<(usize, WorkspaceTarget)> {
         let visible: Vec<_> = self.iter_active_spaces().collect();
         let store = self.layout_manager.layout_engine.workspaces();
-        let context =
-            crate::model::virtual_workspace::WorkspaceContext { space, visible: &visible };
-        let view = store.workspace_view(context);
-        view.filter(|(_, id)| owner.is_none_or(|owner| store[*id].space == owner))
+        store
+            .view(WorkspaceContext { space, visible: &visible })
+            .entries()
+            .filter(|(_, target)| owner.is_none_or(|owner| target.space == owner))
             .collect()
     }
 
@@ -383,9 +383,9 @@ impl Reactor {
         let workspaces = self.visible_workspace_view(space, Some(space));
         workspaces
             .into_iter()
-            .map(|(index, id)| {
+            .map(|(index, target)| {
+                let WorkspaceTarget { id, space } = target;
                 let name = self.layout_manager.layout_engine.workspaces()[id].name.clone();
-                let space = self.layout_manager.layout_engine.workspaces()[id].space;
                 let is_active =
                     self.layout_manager.layout_engine.workspaces().active_workspace(space)
                         == Some(id);
@@ -402,11 +402,9 @@ impl Reactor {
                 let has_fullscreen =
                     self.layout_manager.layout_engine.workspace_has_fullscreen(space, id, &windows);
                 let mut frames = Vec::new();
-                let columns: Vec<menu_bar::MenuColumn> = self
-                    .resolve_query_workspace(space, Some(index))
-                    .and_then(|target| {
-                        self.layout_manager.layout_engine.query_workspace_layout(target)
-                    })
+                let layout = self.layout_manager.layout_engine.query_workspace_layout(target);
+                let columns: Vec<menu_bar::MenuColumn> = layout
+                    .as_ref()
                     .map(|snapshot| {
                         snapshot
                             .container_tree
@@ -431,18 +429,20 @@ impl Reactor {
                     .iter()
                     .flat_map(|column| column.members.iter().map(|window| (*window, column.id)))
                     .collect();
-                let positions = if (show_layout || show_window_list)
+                let show_positions = (show_layout || show_window_list)
                     && (!active_only || is_active)
-                    && !windows.is_empty()
-                {
-                    self.logical_window_positions_for(Some(space), Some(index))
+                    && !windows.is_empty();
+                let positions = if show_positions {
+                    layout
+                        .as_ref()
+                        .map(|snapshot| {
+                            logical_window_positions(&snapshot.container_tree).collect()
+                        })
+                        .unwrap_or_default()
                 } else {
                     HashMap::default()
                 };
-                if (show_layout || show_window_list)
-                    && (!active_only || is_active)
-                    && !windows.is_empty()
-                {
+                if show_positions {
                     windows.sort_by_key(|wid| {
                         let position =
                             (!self.layout_manager.layout_engine.is_window_floating(*wid))
@@ -586,14 +586,12 @@ impl Reactor {
             .map(|space| self.visible_workspace_view(space, space_id_param))
             .unwrap_or_default();
 
-        for (index, workspace_id) in &workspace_list {
-            let workspace_name =
-                &self.layout_manager.layout_engine.workspaces()[*workspace_id].name;
-            let space = self.layout_manager.layout_engine.workspaces()[*workspace_id].space;
-            let index = *index;
+        for (index, target) in workspace_list {
+            let WorkspaceTarget { id: workspace_id, space } = target;
+            let workspace_name = &self.layout_manager.layout_engine.workspaces()[workspace_id].name;
             let is_active = self.layout_manager.layout_engine.workspaces().active_workspace(space)
-                == Some(*workspace_id);
-            let workspace_windows_ids = self.state.windows.workspace_windows(*workspace_id);
+                == Some(workspace_id);
+            let workspace_windows_ids = self.state.windows.workspace_windows(workspace_id);
             let predicted_positions = if is_active {
                 Vec::new()
             } else {
@@ -610,7 +608,7 @@ impl Reactor {
                         self.layout_manager.layout_engine.calculate_layout_for_workspace(
                             &self.state.windows,
                             space,
-                            *workspace_id,
+                            workspace_id,
                             screen.frame,
                             &gaps,
                             self.config.settings.ui.stack_line.reserve(),
@@ -620,7 +618,7 @@ impl Reactor {
             };
             let predicted_map: std::collections::HashMap<WindowId, CGRect> =
                 predicted_positions.into_iter().collect();
-            let logical_positions = self.logical_window_positions_for(Some(space), Some(index));
+            let logical_positions = self.logical_window_positions_for(target);
             let layout_frames = self
                 .space_state
                 .screen_by_space(space)
@@ -633,7 +631,7 @@ impl Reactor {
                         .effective_for_display(screen.display_uuid_opt());
                     self.layout_manager.layout_engine.logical_window_frames(
                         space,
-                        *workspace_id,
+                        workspace_id,
                         screen.frame,
                         &gaps,
                     )
@@ -656,11 +654,11 @@ impl Reactor {
             }
             sort_by_layout_position(&mut windows);
 
-            let layout_mode = self.layout_manager.layout_engine.workspaces()[*workspace_id]
+            let layout_mode = self.layout_manager.layout_engine.workspaces()[workspace_id]
                 .layout_mode()
                 .to_string();
 
-            let workspace = &self.layout_manager.layout_engine.workspaces()[*workspace_id];
+            let workspace = &self.layout_manager.layout_engine.workspaces()[workspace_id];
             let belongs = |id: &WindowId| windows.iter().any(|w| w.id == *id);
             let focused_window = is_active
                 .then(|| self.main_window())
@@ -674,7 +672,7 @@ impl Reactor {
                 })
                 .or_else(|| windows.first().map(|w| w.id));
             workspaces.push(RuntimeWorkspaceData {
-                workspace_id: *workspace_id,
+                workspace_id,
                 focused_window,
                 display_frame: self
                     .space_state
@@ -712,7 +710,7 @@ impl Reactor {
         self.visible_workspace_view(space, space_id_param)
             .into_iter()
             .filter(|(index, _)| workspace_id.is_none_or(|target| target == *index))
-            .map(|(index, id)| {
+            .map(|(index, WorkspaceTarget { id, space })| {
                 let workspaces = self.layout_manager.layout_engine.workspaces();
                 let workspace = &workspaces[id];
                 WorkspaceLayoutData {
@@ -720,7 +718,7 @@ impl Reactor {
                     index,
                     name: workspace.name.clone(),
                     layout_mode: workspace.layout_mode().to_string(),
-                    is_active: workspaces.active_workspace(workspace.space) == Some(id),
+                    is_active: workspaces.active_workspace(space) == Some(id),
                 }
             })
             .collect()
@@ -780,33 +778,27 @@ impl Reactor {
             .collect()
     }
 
-    /// Logical `{column, row}` positions for a workspace's tiled windows.
-    ///
-    /// `workspace_index` of `None` means the space's active workspace. The map is
-    /// empty for layout modes without column semantics.
     fn resolve_query_workspace(
         &self,
         space: SpaceId,
         index: Option<usize>,
-    ) -> Option<crate::model::virtual_workspace::WorkspaceTarget> {
+    ) -> Option<WorkspaceTarget> {
         let store = self.layout_manager.layout_engine.workspaces();
-        let index =
-            index.or_else(|| store.workspace_index(space, store.active_workspace(space)?))?;
         let visible: Vec<_> = self.iter_active_spaces().collect();
-        store.resolve_workspace(
-            crate::model::virtual_workspace::WorkspaceContext { space, visible: &visible },
-            &crate::common::config::WorkspaceSelector::Index(index),
-        )
+        let view = store.view(WorkspaceContext { space, visible: &visible });
+        match index {
+            Some(index) => view.at(index),
+            None => view.target(store.active_workspace(space)?),
+        }
     }
 
     fn logical_window_positions_for(
         &self,
-        space_id: Option<SpaceId>,
-        workspace_index: Option<usize>,
+        target: WorkspaceTarget,
     ) -> HashMap<WindowId, WindowLayoutPosition> {
-        space_id
-            .and_then(|space| self.resolve_query_workspace(space, workspace_index))
-            .and_then(|target| self.layout_manager.layout_engine.query_workspace_layout(target))
+        self.layout_manager
+            .layout_engine
+            .query_workspace_layout(target)
             .map(|snapshot| logical_window_positions(&snapshot.container_tree).collect())
             .unwrap_or_default()
     }
@@ -834,7 +826,10 @@ impl Reactor {
                 .layout_engine
                 .workspaces()
                 .windows_in_active_workspace(&self.state.windows, space);
-            let logical_positions = self.logical_window_positions_for(Some(space), None);
+            let logical_positions = self
+                .resolve_query_workspace(space, None)
+                .map(|target| self.logical_window_positions_for(target))
+                .unwrap_or_default();
             let claimed = self
                 .state
                 .windows

@@ -1,7 +1,9 @@
 // Modified by kdnk for wm on 2026-11-14. Original attribution is preserved in LICENSE.
 mod names;
+mod navigation;
 
 pub(crate) use names::WorkspaceSettingsPlan;
+pub(crate) use navigation::{WorkspaceContext, WorkspaceTarget};
 use objc2_core_foundation::CGSize;
 use serde::{Deserialize, Serialize};
 use slotmap::{SlotMap, new_key_type};
@@ -16,32 +18,17 @@ use crate::common::config::{
     WorkspaceMode, WorkspaceSelector,
 };
 use crate::common::log::trace_misc;
+#[cfg(test)]
+use crate::layout_engine::Direction;
+use crate::layout_engine::LayoutId;
 use crate::layout_engine::systems::LayoutSystemKind;
 use crate::layout_engine::workspaces::WorkspaceLayoutState;
-use crate::layout_engine::{Direction, LayoutId};
 use crate::model::WindowStore;
 use crate::model::app_rules::{AppRuleDecision, AppRuleEffects, AppRuleRejection, AppRuleResult};
 use crate::sys::screen::SpaceId;
 
 new_key_type! {
     pub struct VirtualWorkspaceId;
-}
-
-/// Resolution consumes accepted Reactor topology, never the full native inventory.
-#[derive(Clone, Copy)]
-pub(crate) struct WorkspaceContext<'a> {
-    pub space: SpaceId,
-    pub visible: &'a [SpaceId],
-}
-
-impl From<SpaceId> for WorkspaceContext<'_> {
-    fn from(space: SpaceId) -> Self { Self { space, visible: &[] } }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct WorkspaceTarget {
-    pub id: VirtualWorkspaceId,
-    pub space: SpaceId,
 }
 
 /// Allocate only a fresh catalog. Pins are hard constraints. Minimize owner runs
@@ -427,49 +414,8 @@ impl WorkspaceStore {
             .filter(move |id| self.namespace(self.settings.mode, self[*id].space) == namespace)
     }
 
-    fn eligible(&self, context: WorkspaceContext<'_>, id: VirtualWorkspaceId) -> bool {
-        let space = self[id].space;
-        if self.effective_mode() == WorkspaceMode::PerDisplay {
-            space == context.space
-        } else {
-            context.visible.contains(&space)
-                || (context.visible.is_empty() && space == context.space)
-        }
-    }
-
-    /// Navigation history, validated like any target. Unreachable history is kept.
-    pub(crate) fn previous_target(&self, context: WorkspaceContext<'_>) -> Option<WorkspaceTarget> {
-        let id = self.last_workspace(context.space)?;
-        let space = self.workspaces.get(id)?.space;
-        self.eligible(context, id).then_some(WorkspaceTarget { id, space })
-    }
-
-    pub(crate) fn resolve_workspace<'a>(
-        &self,
-        context: impl Into<WorkspaceContext<'a>>,
-        selector: &WorkspaceSelector,
-    ) -> Option<WorkspaceTarget> {
-        let context = context.into();
-        let mut ids = self.scope_ids(context.space);
-        let id = match selector {
-            WorkspaceSelector::Index(index) => ids.nth(*index)?,
-            WorkspaceSelector::Name(name) => ids.find(|id| self[*id].name == *name)?,
-        };
-        self.eligible(context, id)
-            .then_some(WorkspaceTarget { id, space: self[id].space })
-    }
-
     pub(crate) fn workspace_index(&self, space: SpaceId, id: VirtualWorkspaceId) -> Option<usize> {
         self.scope_ids(space).position(|candidate| candidate == id)
-    }
-
-    pub(crate) fn workspace_view<'a>(
-        &'a self,
-        context: WorkspaceContext<'a>,
-    ) -> impl Iterator<Item = (usize, VirtualWorkspaceId)> + 'a {
-        self.scope_ids(context.space)
-            .enumerate()
-            .filter(move |(_, id)| self.eligible(context, *id))
     }
 
     pub(crate) fn catalog(&self) -> impl Iterator<Item = VirtualWorkspaceId> + '_ {
@@ -1022,55 +968,6 @@ impl WorkspaceStore {
         })
     }
 
-    /// Per-display mode steps through `space`'s workspaces. Global mode steps through
-    /// the whole visible catalog, so the target may live on another display.
-    pub(crate) fn step_workspace<'a>(
-        &self,
-        window_store: &WindowStore,
-        context: impl Into<WorkspaceContext<'a>>,
-        current: VirtualWorkspaceId,
-        skip_empty: Option<bool>,
-        dir: Direction,
-    ) -> Option<VirtualWorkspaceId> {
-        let context = context.into();
-        let eligible = |id| {
-            self.eligible(context, id)
-                && (self.effective_mode() == WorkspaceMode::Global
-                    || self[id].space == context.space)
-        };
-        if !self.workspaces.contains_key(current) || !eligible(current) {
-            return None;
-        }
-        let non_empty =
-            |id| skip_empty != Some(true) || window_store.workspace_window_count(id) != 0;
-        let mut crossed = false;
-        let mut wrapped = None;
-        let mut remaining = self.order.iter();
-        loop {
-            let id = match dir {
-                Direction::Right => remaining.next(),
-                Direction::Left => remaining.next_back(),
-                _ => return None,
-            };
-            let Some(&id) = id else { break };
-            if !eligible(id) {
-                continue;
-            }
-            if id == current {
-                crossed = true;
-                if wrapped.is_none() && non_empty(id) {
-                    wrapped = Some(id);
-                }
-            } else if non_empty(id) {
-                if crossed {
-                    return Some(id);
-                }
-                wrapped.get_or_insert(id);
-            }
-        }
-        (!self.settings.prevent_wrapping).then_some(wrapped).flatten()
-    }
-
     pub fn assign_window_to_workspace(
         &mut self,
         window_store: &mut WindowStore,
@@ -1377,7 +1274,7 @@ impl WorkspaceStore {
             });
         let selected = workspace
             .as_ref()
-            .and_then(|selector| self.resolve_workspace(context, selector))
+            .and_then(|selector| self.view(context).resolve(selector))
             .map(|target| target.id);
         if workspace.is_some() && selected.is_none() {
             warn!(
@@ -1454,7 +1351,7 @@ impl WorkspaceStore {
         self.active_workspace(space)
             .or_else(|| {
                 (self.effective_mode() == WorkspaceMode::Global)
-                    .then(|| self.scope_ids(space).find(|id| self.eligible(context, *id)))
+                    .then(|| self.view(context).entries().next().map(|(_, target)| target.id))
                     .flatten()
             })
             .ok_or(WorkspaceError::NoWorkspacesAvailable)
@@ -1605,15 +1502,13 @@ mod tests {
         for (index, &id) in independent.iter().enumerate() {
             assert_eq!(store[id].name, settings.workspace_names[index]);
             assert_eq!(
-                store.resolve_workspace(context, &WorkspaceSelector::Index(index)).unwrap().id,
+                store.view(context).resolve(&WorkspaceSelector::Index(index)).unwrap().id,
                 id
             );
             assert_eq!(
                 store
-                    .resolve_workspace(
-                        context,
-                        &WorkspaceSelector::Name(settings.workspace_names[index].clone())
-                    )
+                    .view(context)
+                    .resolve(&WorkspaceSelector::Name(settings.workspace_names[index].clone()))
                     .unwrap()
                     .id,
                 id
@@ -1636,16 +1531,17 @@ mod tests {
         // either native desktop's workspace identities.
         store.ensure_visible_spaces(&[a, b], 2, |_| None);
         let shared = WorkspaceContext { space: a, visible: &[a, b] };
-        assert_eq!(store.workspace_view(shared).count(), 4);
+        assert_eq!(store.view(shared).entries().count(), 4);
         assert_eq!(
-            store.resolve_workspace(shared, &WorkspaceSelector::Index(2)).unwrap().id,
+            store.view(shared).resolve(&WorkspaceSelector::Index(2)).unwrap().id,
             independent[0]
         );
         store.plan_settings(&settings).unwrap();
         store.ensure_visible_spaces(&[a, other], 2, |_| None);
         assert_eq!(
             store
-                .workspace_view(WorkspaceContext { space: a, visible: &[a, other] })
+                .view(WorkspaceContext { space: a, visible: &[a, other] })
+                .entries()
                 .count(),
             3
         );
@@ -1723,6 +1619,9 @@ mod tests {
             (Global,      true,  0, Right, true,  false, Some(3)),
             (Global,      true,  0, Right, true,  true,  Some(3)),
             (Global,      true,  3, Right, true,  true,  None),
+            (Global,      true,  3, Right, true,  false, Some(3)),
+            (Global,      true,  3, Left,  true,  false, Some(3)),
+            (Global,      false, 3, Right, false, false, None),
             (Global,      false, 0, Right, true,  false, None),
         ];
         for (mode, both, current, direction, skip, prevent_wrapping, expected) in cases {
@@ -1749,8 +1648,11 @@ mod tests {
                 visible: if both { &[a, b] } else { &[a] },
             };
             assert_eq!(
-                store.step_workspace(&windows, context, ids[current], Some(skip), direction),
-                expected.map(|index| ids[index]),
+                store.view(context).step(&windows, ids[current], skip, direction),
+                expected.map(|index| WorkspaceTarget {
+                    id: ids[index],
+                    space: store[ids[index]].space
+                }),
                 "{mode:?} {current} {direction:?}"
             );
         }
@@ -1888,7 +1790,9 @@ mod tests {
         assert!(!store.rename_workspace(b, ids[1], store[ids[0]].name.clone()));
         let context = WorkspaceContext { space: a, visible: &[a, b] };
         assert_eq!(
-            store.resolve_workspace(context, &WorkspaceSelector::Name(store[ids[0]].name.clone())),
+            store
+                .view(context)
+                .resolve(&WorkspaceSelector::Name(store[ids[0]].name.clone())),
             Some(WorkspaceTarget { id: ids[0], space: a })
         );
         store.ensure_space_initialized(dormant);
@@ -1897,16 +1801,13 @@ mod tests {
             visible: &[dormant, b],
             ..context
         };
+        assert_eq!(store.view(switched).resolve(&WorkspaceSelector::Index(0)), None);
         assert_eq!(
-            store.resolve_workspace(switched, &WorkspaceSelector::Index(0)),
-            None
-        );
-        assert_eq!(
-            store.resolve_workspace(switched, &WorkspaceSelector::Index(1)),
+            store.view(switched).resolve(&WorkspaceSelector::Index(1)),
             Some(WorkspaceTarget { id: ids[1], space: b })
         );
         assert_eq!(
-            store.workspace_view(switched).map(|(index, _)| index).collect::<Vec<_>>(),
+            store.view(switched).entries().map(|(index, _)| index).collect::<Vec<_>>(),
             [1]
         );
         assert_eq!(store.active_workspace(a), Some(ids[0]));
@@ -2448,7 +2349,10 @@ mod tests {
         let workspaces = manager.list_workspaces(space).to_vec();
 
         assert_eq!(
-            manager.step_workspace(&window_store, space, workspaces[1].0, None, Direction::Right),
+            manager
+                .view(space)
+                .step(&window_store, workspaces[1].0, false, Direction::Right)
+                .map(|target| target.id),
             Some(workspaces[0].0)
         );
 
@@ -2457,7 +2361,10 @@ mod tests {
         let plan = manager.plan_settings(&settings).unwrap();
         manager.apply_settings(&LayoutSettings::default(), plan);
         assert_eq!(
-            manager.step_workspace(&window_store, space, workspaces[1].0, None, Direction::Right),
+            manager
+                .view(space)
+                .step(&window_store, workspaces[1].0, false, Direction::Right)
+                .map(|target| target.id),
             None
         );
     }
