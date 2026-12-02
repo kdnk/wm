@@ -36,7 +36,6 @@ impl LayoutEngine {
     ) -> Option<WindowId> {
         let mut closest = None;
         let mut closest_delta = f64::INFINITY;
-        let mut tied = false;
         for (&window, saved) in &self.persistence.pending {
             let fingerprint = &saved.fingerprint;
             if (!saved.pending_discovery_pids.is_empty()
@@ -51,12 +50,11 @@ impl LayoutEngine {
             if delta < closest_delta {
                 closest = Some(window);
                 closest_delta = delta;
-                tied = false;
             } else if delta == closest_delta {
-                tied = true;
+                closest = None;
             }
         }
-        (!tied).then_some(closest).flatten()
+        closest
     }
 
     /// Resolve what a live window means for pending restoration; true if it adopted a placement.
