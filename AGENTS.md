@@ -23,6 +23,7 @@
 - Run the `sys::close_window` and wm-client tests after changing close behavior, then use the native close fixture in the guide.
 - After changing signing setup, release automation, or release installation, run the corresponding fixture in the local checks. Fixtures must leave the user's installation, service, signing material, keychains, certificate trust, and live Secrets untouched.
 - Unit tests must isolate mouse-state reads from the real WindowServer. Synthetic frame-change events must specify the mouse state needed by the case.
+- For native fullscreen changes, run `cargo test --locked --lib fullscreen` to cover windows awaiting an Accessibility ID and workspace and frame restoration across notification orderings.
 - For startup restore changes, check calculated frames as windows arrive from different apps. A saved tree slot can exist before its window participates in the layout.
 - To check checkpoint compatibility, put each fixture at `.wm/layout.ron` under a temporary home and run `wm --validate` with that home. Compare the old and new binaries' exit codes and diagnostics for both accepted and rejected files.
 - Configuration watcher tests must use temporary paths and observe actual filesystem notifications and `ConfigUpdated` events. Do not use the user's configuration or start a daemon for these tests.

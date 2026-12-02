@@ -1,4 +1,11 @@
 // Modified by kdnk for wm on 2026-11-14. Original attribution is preserved in LICENSE.
+mod fullscreen;
+mod fullscreen_records;
+
+pub use fullscreen::{
+    NativeFullscreenRecord, NativeFullscreenTransition, PendingNativeFullscreenRecord,
+};
+use fullscreen_records::FullscreenRecords;
 use wm_protocol::WindowClaimFlags;
 
 use crate::actor::app::WindowId;
@@ -93,43 +100,6 @@ impl WindowRecord {
     pub fn pending_transfer(&self) -> Option<PendingWindowTransfer> { self.pending_transfer }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NativeFullscreenTransition {
-    EnterRequested,
-    Suspended,
-    ExitRequested,
-    /// Native exit is confirmed; identity/admission recovery still owns suspension.
-    ExitObserved(Option<SpaceId>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NativeFullscreenRecord {
-    pub original_window_id: WindowId,
-    pub current_window_id: WindowId,
-    pub window_server_id: Option<WindowServerId>,
-    pub workspace: Option<VirtualWorkspaceId>,
-    pub last_known_user_space: Option<SpaceId>,
-    pub fullscreen_space: SpaceId,
-    pub transition: NativeFullscreenTransition,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PendingNativeFullscreenRecord {
-    pub pid: i32,
-    pub window_server_id: WindowServerId,
-    pub last_known_user_space: Option<SpaceId>,
-    pub fullscreen_space: SpaceId,
-    pub transition: NativeFullscreenTransition,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PendingNativeFullscreenState {
-    pid: i32,
-    last_known_user_space: Option<SpaceId>,
-    fullscreen_space: SpaceId,
-    transition: NativeFullscreenTransition,
-}
-
 #[derive(Debug, Default)]
 struct WindowServerRecord {
     window_id: Option<WindowId>,
@@ -137,7 +107,7 @@ struct WindowServerRecord {
     observed: bool,
     space: Option<SpaceId>,
     info: Option<WindowServerInfo>,
-    pending_native_fullscreen: Option<PendingNativeFullscreenState>,
+    pending_native_fullscreen: Option<PendingNativeFullscreenRecord>,
 }
 
 impl WindowServerRecord {
@@ -166,17 +136,8 @@ pub struct WindowStore {
     app_windows: HashMap<i32, HashSet<WindowId>>,
     window_servers: HashMap<WindowServerId, WindowServerRecord>,
     workspace_windows: HashMap<VirtualWorkspaceId, HashSet<WindowId>>,
-    native_fullscreen_records_by_original_window: HashMap<WindowId, NativeFullscreenRecord>,
-    native_fullscreen_original_window_by_current_window: HashMap<WindowId, WindowId>,
-    native_fullscreen_original_window_by_window_server: HashMap<WindowServerId, WindowId>,
+    fullscreen: FullscreenRecords,
     claims: HashMap<ClaimOwner, Vec<WindowId>>,
-}
-
-/// Restored native lifecycle facts; placement and actor effects remain external.
-pub(crate) struct NativeFullscreenRestoration {
-    pub(crate) record: NativeFullscreenRecord,
-    pub(crate) window: Option<WindowId>,
-    pub(crate) removed_window: Option<WindowId>,
 }
 
 /// Native facts supplementing a successful AX inventory omission. Unknown
@@ -365,86 +326,6 @@ impl WindowStore {
                 .record(wid)
                 .and_then(WindowRecord::window_server_id)
                 .is_some_and(|wsid| self.is_window_visible(wsid))
-    }
-
-    /// Restore identity for native presence or a return to the recorded user Space.
-    pub(crate) fn restore_native_identity(
-        &mut self,
-        wsid: Option<WindowServerId>,
-        original: WindowId,
-    ) -> Option<NativeFullscreenRestoration> {
-        let record = wsid
-            .and_then(|wsid| self.native_fullscreen_record_for_window_server_id(wsid))
-            .or_else(|| self.native_fullscreen_record_for_window(original))?;
-        if !matches!(record.transition, NativeFullscreenTransition::ExitObserved(_)) {
-            return None;
-        }
-        let bound = record.window_server_id.and_then(|id| self.tracked_window_id(id));
-        // A specific appearance follows the record's current AX identity first;
-        // a Space return follows its surviving native binding first.
-        let window = [
-            wsid.map(|_| record.current_window_id),
-            bound,
-            Some(record.current_window_id),
-            wsid.and_then(|id| self.tracked_window_id(id)),
-            wsid.map(|_| original),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|wid| self.is_admitted(*wid));
-        let removed_window = window
-            .filter(|wid| *wid != original)
-            .and_then(|_| self.remove_window_assignment(original))
-            .map(|_| original);
-        Some(NativeFullscreenRestoration { record, window, removed_window })
-    }
-
-    /// Native fullscreen suspends admission while retaining identity and ownership.
-    /// Only positive entry/discovery evidence may establish this suspension.
-    pub(crate) fn observe_native_fullscreen(
-        &mut self,
-        wsid: WindowServerId,
-        space: SpaceId,
-        fallback_user_space: Option<SpaceId>,
-        pid: Option<i32>,
-    ) -> Option<WindowId> {
-        let lifecycle = self
-            .native_fullscreen_record_for_window_server_id(wsid)
-            .map(|record| (record.fullscreen_space, record.transition))
-            .or_else(|| {
-                self.pending_native_fullscreen_record_for_window_server_id(wsid)
-                    .map(|record| (record.fullscreen_space, record.transition))
-            });
-        if lifecycle.is_some_and(|(fullscreen, transition)| {
-            fullscreen == space && matches!(transition, NativeFullscreenTransition::ExitObserved(_))
-        }) {
-            return None;
-        }
-        self.set_window_server_space(wsid, Some(space));
-        if let Some(wid) = self.tracked_window_id(wsid) {
-            let assignment = self.workspace_for_window(wid);
-            self.suspend_window_to_native_fullscreen(
-                wid,
-                Some(wsid),
-                fallback_user_space,
-                space,
-                NativeFullscreenTransition::Suspended,
-            );
-            assignment.map(|_| wid)
-        } else {
-            if let Some(pid) =
-                pid.or_else(|| self.get_window_server_info(wsid).map(|info| info.pid))
-            {
-                self.suspend_window_server_to_native_fullscreen(
-                    pid,
-                    wsid,
-                    fallback_user_space,
-                    space,
-                    NativeFullscreenTransition::Suspended,
-                );
-            }
-            None
-        }
     }
 
     pub(crate) fn observe_native_departure(
@@ -688,55 +569,6 @@ impl WindowStore {
         Some((wid, None))
     }
 
-    fn native_fullscreen_original_window(&self, window_id: WindowId) -> Option<WindowId> {
-        if self.native_fullscreen_records_by_original_window.contains_key(&window_id) {
-            Some(window_id)
-        } else {
-            self.native_fullscreen_original_window_by_current_window
-                .get(&window_id)
-                .copied()
-        }
-    }
-
-    fn upsert_native_fullscreen_record(
-        &mut self,
-        record: NativeFullscreenRecord,
-    ) -> NativeFullscreenRecord {
-        if let Some(previous) = self
-            .native_fullscreen_records_by_original_window
-            .insert(record.original_window_id, record)
-        {
-            self.native_fullscreen_original_window_by_current_window
-                .remove(&previous.current_window_id);
-            if let Some(previous_wsid) = previous.window_server_id {
-                self.native_fullscreen_original_window_by_window_server.remove(&previous_wsid);
-            }
-        }
-
-        self.native_fullscreen_original_window_by_current_window
-            .insert(record.current_window_id, record.original_window_id);
-        if let Some(wsid) = record.window_server_id {
-            self.native_fullscreen_original_window_by_window_server
-                .insert(wsid, record.original_window_id);
-        }
-
-        record
-    }
-
-    fn remove_native_fullscreen_record_by_original_window(
-        &mut self,
-        original_window_id: WindowId,
-    ) -> Option<NativeFullscreenRecord> {
-        let record =
-            self.native_fullscreen_records_by_original_window.remove(&original_window_id)?;
-        self.native_fullscreen_original_window_by_current_window
-            .remove(&record.current_window_id);
-        if let Some(wsid) = record.window_server_id {
-            self.native_fullscreen_original_window_by_window_server.remove(&wsid);
-        }
-        Some(record)
-    }
-
     fn remove_window_from_workspace_index(
         &mut self,
         window_id: WindowId,
@@ -908,13 +740,9 @@ impl WindowStore {
         wsid: WindowServerId,
         window_id: WindowId,
     ) -> Option<WindowId> {
-        let (old, pending_record) = {
-            let record = self.server_record_mut(wsid);
-            let old = record.window_id;
-            record.window_id = Some(window_id);
-            let pending = record.pending_native_fullscreen.take();
-            (old, pending)
-        };
+        let server = self.server_record_mut(wsid);
+        let old = server.window_id.replace(window_id);
+        let pending = server.pending_native_fullscreen.take();
         if let Some(old) = old.filter(|old| *old != window_id)
             && let Some(record) = self.windows.get_mut(&old)
         {
@@ -933,26 +761,7 @@ impl WindowStore {
         let window = self.windows.entry(window_id).or_default();
         window.window_server_id = Some(wsid);
         self.app_windows.entry(window_id.pid).or_default().insert(window_id);
-        if let Some(pending_record) = pending_record {
-            if pending_record.pid != window_id.pid {
-                self.prune_window_server_record(wsid);
-                return old;
-            }
-            let _ = self.suspend_window_to_native_fullscreen(
-                window_id,
-                Some(wsid),
-                pending_record.last_known_user_space,
-                pending_record.fullscreen_space,
-                pending_record.transition,
-            );
-        } else if let Some(original_window_id) = self.native_fullscreen_original_window(window_id)
-            && let Some(mut native_record) =
-                self.remove_native_fullscreen_record_by_original_window(original_window_id)
-        {
-            native_record.window_server_id = Some(wsid);
-            self.upsert_native_fullscreen_record(native_record);
-        }
-        self.prune_window_server_record(wsid);
+        self.bind_fullscreen_identity(window_id, wsid, pending);
         old
     }
 
@@ -1085,219 +894,6 @@ impl WindowStore {
         wid
     }
 
-    pub fn suspend_window_to_native_fullscreen(
-        &mut self,
-        window_id: WindowId,
-        window_server_id: Option<WindowServerId>,
-        fallback_last_known_user_space: Option<SpaceId>,
-        fullscreen_space: SpaceId,
-        transition: NativeFullscreenTransition,
-    ) -> NativeFullscreenRecord {
-        let original_window_id =
-            self.native_fullscreen_original_window(window_id).unwrap_or(window_id);
-        let existing = self
-            .native_fullscreen_records_by_original_window
-            .get(&original_window_id)
-            .copied();
-        let workspace = self.workspace_for_window(window_id);
-        let record = NativeFullscreenRecord {
-            original_window_id,
-            current_window_id: window_id,
-            window_server_id: window_server_id
-                .or_else(|| existing.and_then(|record| record.window_server_id)),
-            workspace: workspace.or_else(|| existing.and_then(|record| record.workspace)),
-            last_known_user_space: fallback_last_known_user_space
-                .or_else(|| existing.and_then(|record| record.last_known_user_space)),
-            fullscreen_space,
-            transition,
-        };
-        self.windows.entry(window_id).or_default();
-        self.app_windows.entry(window_id.pid).or_default().insert(window_id);
-        self.upsert_native_fullscreen_record(record)
-    }
-
-    pub fn suspend_window_server_to_native_fullscreen(
-        &mut self,
-        pid: i32,
-        window_server_id: WindowServerId,
-        fallback_last_known_user_space: Option<SpaceId>,
-        fullscreen_space: SpaceId,
-        transition: NativeFullscreenTransition,
-    ) -> PendingNativeFullscreenRecord {
-        let state = {
-            let existing = self
-                .window_servers
-                .get(&window_server_id)
-                .and_then(|record| record.pending_native_fullscreen);
-            PendingNativeFullscreenState {
-                pid,
-                last_known_user_space: fallback_last_known_user_space
-                    .or_else(|| existing.and_then(|record| record.last_known_user_space)),
-                fullscreen_space,
-                transition,
-            }
-        };
-        self.server_record_mut(window_server_id).pending_native_fullscreen = Some(state);
-        PendingNativeFullscreenRecord {
-            pid: state.pid,
-            window_server_id,
-            last_known_user_space: state.last_known_user_space,
-            fullscreen_space: state.fullscreen_space,
-            transition: state.transition,
-        }
-    }
-
-    pub fn native_fullscreen_record_for_window(
-        &self,
-        window_id: WindowId,
-    ) -> Option<NativeFullscreenRecord> {
-        let original_window_id = self.native_fullscreen_original_window(window_id)?;
-        self.native_fullscreen_records_by_original_window
-            .get(&original_window_id)
-            .copied()
-    }
-
-    pub fn native_fullscreen_record_for_window_server_id(
-        &self,
-        wsid: WindowServerId,
-    ) -> Option<NativeFullscreenRecord> {
-        let original_window_id =
-            self.native_fullscreen_original_window_by_window_server.get(&wsid).copied()?;
-        self.native_fullscreen_records_by_original_window
-            .get(&original_window_id)
-            .copied()
-    }
-
-    pub fn pending_native_fullscreen_record_for_window_server_id(
-        &self,
-        wsid: WindowServerId,
-    ) -> Option<PendingNativeFullscreenRecord> {
-        self.window_servers
-            .get(&wsid)
-            .and_then(|record| record.pending_native_fullscreen)
-            .map(|record| PendingNativeFullscreenRecord {
-                pid: record.pid,
-                window_server_id: wsid,
-                last_known_user_space: record.last_known_user_space,
-                fullscreen_space: record.fullscreen_space,
-                transition: record.transition,
-            })
-    }
-
-    pub fn iter_native_fullscreen_records(
-        &self,
-    ) -> impl Iterator<Item = NativeFullscreenRecord> + '_ {
-        self.native_fullscreen_records_by_original_window.values().copied()
-    }
-
-    /// Absence is inconclusive. Exit evidence is positive user membership or a
-    /// corroborated destruction, and either counts only once the fullscreen Space
-    /// is gone: a window listed beside its live fullscreen Space is transitional.
-    pub(crate) fn note_fullscreen_exits(
-        &mut self,
-        existing: &HashSet<SpaceId>,
-        destroyed: &HashSet<SpaceId>,
-        membership: &HashMap<WindowServerId, SpaceId>,
-    ) {
-        let exited = |wsid: Option<WindowServerId>, space: SpaceId| {
-            !existing.contains(&space)
-                && (wsid.is_some_and(|id| membership.contains_key(&id))
-                    || destroyed.contains(&space))
-        };
-        for record in self.native_fullscreen_records_by_original_window.values_mut() {
-            if exited(record.window_server_id, record.fullscreen_space) {
-                let observed = record.window_server_id.and_then(|id| membership.get(&id).copied());
-                record.transition = NativeFullscreenTransition::ExitObserved(observed.or(
-                    match record.transition {
-                        NativeFullscreenTransition::ExitObserved(space) => space,
-                        _ => None,
-                    },
-                ));
-            }
-        }
-        for (&id, server) in &mut self.window_servers {
-            if let Some(record) = server.pending_native_fullscreen.as_mut()
-                && exited(Some(id), record.fullscreen_space)
-            {
-                record.transition =
-                    NativeFullscreenTransition::ExitObserved(membership.get(&id).copied());
-            }
-        }
-    }
-
-    pub(crate) fn note_window_server_fullscreen_exit(
-        &mut self,
-        wsid: WindowServerId,
-        space: SpaceId,
-    ) {
-        if let Some(record) = self.native_fullscreen_record_for_window_server_id(wsid) {
-            self.note_fullscreen_exit(record.current_window_id, space);
-        }
-        if let Some(record) = self
-            .window_servers
-            .get_mut(&wsid)
-            .and_then(|server| server.pending_native_fullscreen.as_mut())
-        {
-            record.transition = NativeFullscreenTransition::ExitObserved(Some(space));
-        }
-    }
-
-    /// AX destruction during native fullscreen can be an identity replacement.
-    /// Retain ownership, classification, transfer intent and the native binding.
-    pub(crate) fn suspend_fullscreen_ax_identity(&mut self, window: WindowId) -> bool {
-        if self.native_fullscreen_record_for_window(window).is_none() {
-            return false;
-        }
-        if let Some(record) = self.windows.get_mut(&window) {
-            record.state = None;
-        }
-        true
-    }
-
-    pub(crate) fn note_fullscreen_exit(&mut self, window: WindowId, space: SpaceId) {
-        if let Some(original) = self.native_fullscreen_original_window(window) {
-            self.native_fullscreen_records_by_original_window
-                .get_mut(&original)
-                .unwrap()
-                .transition = NativeFullscreenTransition::ExitObserved(Some(space));
-        }
-    }
-
-    pub fn restore_window_from_native_fullscreen(
-        &mut self,
-        window_id: WindowId,
-    ) -> Option<NativeFullscreenRecord> {
-        let original_window_id = self.native_fullscreen_original_window(window_id)?;
-        let record = self.remove_native_fullscreen_record_by_original_window(original_window_id)?;
-        Some(record)
-    }
-
-    pub fn is_window_native_fullscreen_suspended(&self, window_id: WindowId) -> bool {
-        self.native_fullscreen_record_for_window(window_id).is_some_and(|record| {
-            matches!(
-                record.transition,
-                NativeFullscreenTransition::Suspended | NativeFullscreenTransition::ExitObserved(_)
-            )
-        })
-    }
-
-    pub fn is_window_server_id_native_fullscreen_suspended(&self, wsid: WindowServerId) -> bool {
-        self.native_fullscreen_record_for_window_server_id(wsid).is_some_and(|record| {
-            matches!(
-                record.transition,
-                NativeFullscreenTransition::Suspended | NativeFullscreenTransition::ExitObserved(_)
-            )
-        })
-    }
-
-    pub fn pending_native_fullscreen_pid_for_window_server_id(
-        &self,
-        wsid: WindowServerId,
-    ) -> Option<i32> {
-        self.pending_native_fullscreen_record_for_window_server_id(wsid)
-            .map(|record| record.pid)
-    }
-
     pub fn assign_window_to_workspace(
         &mut self,
         window_id: WindowId,
@@ -1317,13 +913,7 @@ impl WindowStore {
         self.windows.entry(window_id).or_default().workspace = Some(assignment);
         self.app_windows.entry(window_id.pid).or_default().insert(window_id);
         self.add_window_to_workspace_index(window_id, assignment);
-        if let Some(original_window_id) = self.native_fullscreen_original_window(window_id)
-            && let Some(mut record) =
-                self.remove_native_fullscreen_record_by_original_window(original_window_id)
-        {
-            record.workspace = Some(assignment);
-            self.upsert_native_fullscreen_record(record);
-        }
+        self.fullscreen.set_workspace(window_id, assignment);
         old
     }
 
@@ -1435,22 +1025,7 @@ impl WindowStore {
             claim.workspace = claim.workspace.or(replacement);
         }
 
-        if let Some(original_window_id) = self.native_fullscreen_original_window(from)
-            && let Some(mut record) =
-                self.remove_native_fullscreen_record_by_original_window(original_window_id)
-        {
-            if record.current_window_id == from {
-                record.current_window_id = to;
-            }
-            if record.workspace.is_none() {
-                record.workspace = workspace;
-            }
-            if record.last_known_user_space.is_none() {
-                record.last_known_user_space = self.native_space(to);
-            }
-            self.upsert_native_fullscreen_record(record);
-        }
-
+        self.fullscreen.rekey(from, to, workspace, self.native_space(to));
         self.prune_window_record(from);
     }
 
@@ -1501,16 +1076,7 @@ impl WindowStore {
             self.remove_window(window_id);
         }
 
-        let fullscreen_keys: Vec<_> = self
-            .native_fullscreen_records_by_original_window
-            .keys()
-            .copied()
-            .filter(|window_id| window_id.pid == pid)
-            .collect();
-        for original_window_id in fullscreen_keys {
-            let _ = self.remove_native_fullscreen_record_by_original_window(original_window_id);
-        }
-
+        self.fullscreen.remove_app(pid);
         self.window_servers.retain(|_, record| {
             if record.info.is_some_and(|info| info.pid == pid) {
                 return false;
@@ -1548,11 +1114,7 @@ impl WindowStore {
                 self.remove_window_assignment(window);
             }
         }
-        for record in self.native_fullscreen_records_by_original_window.values_mut() {
-            if record.workspace == Some(old) {
-                record.workspace = replacement;
-            }
-        }
+        self.fullscreen.remap_workspace(old, replacement);
         for wid in self.claims.values().flatten() {
             if let Some(claim) = self.windows.get_mut(wid).and_then(|r| r.claim.as_mut())
                 && claim.workspace == Some(old)
@@ -1574,27 +1136,10 @@ impl WindowStore {
                 operation.requested_space = new_space;
             }
         }
-        for record in self.native_fullscreen_records_by_original_window.values_mut() {
-            if let NativeFullscreenTransition::ExitObserved(Some(space)) = &mut record.transition
-                && *space == old_space
-            {
-                *space = new_space;
-            }
-            if record.last_known_user_space == Some(old_space) {
-                record.last_known_user_space = Some(new_space);
-            }
-        }
+        self.fullscreen.remap_space(old_space, new_space);
         for record in self.window_servers.values_mut() {
             if let Some(pending) = record.pending_native_fullscreen.as_mut() {
-                if pending.last_known_user_space == Some(old_space) {
-                    pending.last_known_user_space = Some(new_space);
-                }
-                if let NativeFullscreenTransition::ExitObserved(Some(space)) =
-                    &mut pending.transition
-                    && *space == old_space
-                {
-                    *space = new_space;
-                }
+                pending.remap_user_space(old_space, new_space);
             }
             if record.space == Some(old_space) {
                 record.space = Some(new_space);
@@ -2376,6 +1921,48 @@ mod tests {
         assert_eq!(store.tracked_window_id(wsid), None);
         assert!(store.window_ids_for_pid(wid.pid).next().is_none());
         store.debug_assert_invariants();
+    }
+
+    #[test]
+    fn fullscreen_destruction_after_membership_preserves_only_the_bound_destination() {
+        let mut store = WindowStore::default();
+        let window = WindowId::new(7, 1);
+        let bound = WindowServerId::new(10);
+        let pending = WindowServerId::new(11);
+        let fullscreen = SpaceId::new(90);
+        let desktop = SpaceId::new(1);
+        let suspended = NativeFullscreenTransition::Suspended;
+        store.suspend_window_to_native_fullscreen(window, Some(bound), None, fullscreen, suspended);
+        store.suspend_window_server_to_native_fullscreen(7, pending, None, fullscreen, suspended);
+
+        let membership = [(bound, desktop), (pending, desktop)].into_iter().collect();
+        store.note_fullscreen_exits(&HashSet::default(), &HashSet::default(), &membership);
+        let observed = NativeFullscreenTransition::ExitObserved(Some(desktop));
+        assert_eq!(
+            store.native_fullscreen_record_for_window(window).unwrap().transition,
+            observed
+        );
+        assert_eq!(
+            store
+                .pending_native_fullscreen_record_for_window_server_id(pending)
+                .unwrap()
+                .transition,
+            observed
+        );
+
+        let destroyed = [fullscreen].into_iter().collect();
+        store.note_fullscreen_exits(&HashSet::default(), &destroyed, &HashMap::default());
+        assert_eq!(
+            store.native_fullscreen_record_for_window(window).unwrap().transition,
+            observed
+        );
+        assert_eq!(
+            store
+                .pending_native_fullscreen_record_for_window_server_id(pending)
+                .unwrap()
+                .transition,
+            NativeFullscreenTransition::ExitObserved(None)
+        );
     }
 
     #[test]
