@@ -49,6 +49,7 @@ use crate::{layout_engine as layout, sys};
 #[derive(Debug)]
 pub enum WmEvent {
     DiscoverRunningApps,
+    DiscoverWindowOwner(pid_t),
     AppEventsRegistered,
     AppLaunch(pid_t, AppInfo, AppDiscoverySource),
     AppGloballyActivated(pid_t),
@@ -312,10 +313,13 @@ impl WmController {
             AppLaunch(pid, info, source) => {
                 self.new_app(pid, info, source);
             }
+            DiscoverWindowOwner(pid) => {
+                self.retry_unattached_app(pid, AppDiscoverySource::WindowServer);
+            }
             AppGloballyActivated(pid) => {
                 _ = self.input_tx.send(input::Request::EnforceHidden);
                 self.events_tx.send(Event::ApplicationGloballyActivated(pid));
-                self.retry_unattached_app(pid);
+                self.retry_unattached_app(pid, AppDiscoverySource::Process);
             }
             AppGloballyDeactivated(pid) => {
                 self.events_tx.send(Event::ApplicationGloballyDeactivated(pid));
@@ -455,15 +459,14 @@ impl WmController {
         }
     }
 
-    /// Attaching fails while an app refuses AX requests; retry when the user activates it.
-    fn retry_unattached_app(&mut self, pid: pid_t) {
+    fn retry_unattached_app(&mut self, pid: pid_t, source: AppDiscoverySource) {
         if self.apps.0.contains_key(&pid) {
             return;
         }
         let Some(running_app) = NSRunningApplication::with_process_id(pid) else {
             return;
         };
-        self.new_app(pid, AppInfo::from(&*running_app), AppDiscoverySource::Process);
+        self.new_app(pid, AppInfo::from(&*running_app), source);
     }
 
     fn new_app(&mut self, pid: pid_t, info: AppInfo, source: AppDiscoverySource) {

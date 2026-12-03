@@ -15,6 +15,8 @@ use crate::sys::geometry::SameAs;
 use crate::sys::window_server::NativeTransient::Blocking;
 use crate::sys::window_server::WindowServerId;
 
+mod display_recovery;
+
 #[test]
 fn reduce_motion_settles_navigation_and_isolates_runtime_preferences() {
     use super::animation::{AnimationManager, AnimationSender};
