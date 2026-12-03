@@ -4923,6 +4923,38 @@ fn unmapped_native_disappearance_restores_repeated_activation() {
 }
 
 #[test]
+fn window_appearance_retries_after_window_server_metadata_is_unavailable() {
+    let (_, mut reactor, space, _, info) = pending_activation_context();
+    let mut appear = |metadata: Option<WindowServerInfo>| {
+        let outcome = topology_workflow::handle_window_server_appeared(
+            &mut reactor.state,
+            topology_workflow::WindowServerLifecyclePayload {
+                window_server_id: info.id,
+                space,
+                kind: SpaceEventKind::User,
+            },
+            topology_workflow::WindowServerAppearedObservations {
+                resolved_space: Some(space),
+                active_spaces: [space].into_iter().collect(),
+                mission_control_active: false,
+                last_known_user_space: Some(space),
+                window_server_info: metadata,
+                app_known: metadata.is_some(),
+                running_app_info: None,
+            },
+        )
+        .unwrap();
+        let requests = outcome.window_inventory_requests.clone();
+        reactor.apply_event_outcome(outcome);
+        requests
+    };
+
+    assert!(appear(None).is_empty());
+    assert_eq!(appear(Some(info)).as_slice(), &[info.pid]);
+    assert!(appear(Some(info)).is_empty());
+}
+
+#[test]
 fn ignored_native_window_does_not_block_repeated_activation() {
     for non_normal_layer in [true, false] {
         let (mut apps, mut reactor, space, main, mut info) = pending_activation_context();
