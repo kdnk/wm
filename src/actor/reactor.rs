@@ -552,6 +552,8 @@ pub struct Reactor {
     #[cfg(test)]
     native_focus_for_removal: Option<WindowId>,
     #[cfg(test)]
+    physical_display_bounds: HashMap<crate::sys::screen::ScreenId, CGRect>,
+    #[cfg(test)]
     native_tab_successor: Option<(WindowId, CGRect)>,
 }
 
@@ -705,6 +707,8 @@ impl Reactor {
             layout_update_count: 0,
             #[cfg(test)]
             native_focus_for_removal: None,
+            #[cfg(test)]
+            physical_display_bounds: HashMap::default(),
             #[cfg(test)]
             native_tab_successor: None,
         };

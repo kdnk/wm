@@ -11364,6 +11364,33 @@ fn commands_follow_a_window_move_node_carried_to_another_display() {
 }
 
 #[test]
+fn shared_mode_places_windows_on_the_display_owning_the_pointer_pixel() {
+    let points = [CGPoint::new(1500., 15.), CGPoint::new(1500., 980.), CGPoint::new(1000., 500.)];
+    let placed_on_external = points.map(|point| {
+        let (mut apps, mut reactor, _, external) = two_displays(shared_settings());
+        let display =
+            reactor.space_state.screens.iter_mut().find(|s| s.space == Some(external)).unwrap();
+        reactor.physical_display_bounds.insert(display.id, display.frame);
+        display.frame.origin.y += 30.;
+        display.frame.size.height -= 80.;
+
+        let window = WindowId::new(1, 1002);
+        let frame = CGRect::new(CGPoint::new(200., 200.), CGSize::new(400., 400.));
+        window_server::set_cursor_location_override(Some(point));
+        reactor.handle_event(Event::WindowCreated(
+            window,
+            make_window_info(frame, None, "New Window", None),
+            None,
+            None,
+        ));
+        apps.simulate_until_quiet(&mut reactor);
+        window_server::set_cursor_location_override(None);
+        reactor.assigned_space_for_window_id(window) == Some(external)
+    });
+    assert_eq!(placed_on_external, [true; 3], "menu bar, Dock and shared edge");
+}
+
+#[test]
 fn shared_mode_opens_new_windows_on_the_pointer_display() {
     let mut ruled = shared_settings();
     ruled.app_rules = vec![crate::common::config::AppWorkspaceRule {
