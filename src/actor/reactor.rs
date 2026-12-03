@@ -2588,7 +2588,7 @@ impl Reactor {
                         // stays at the released frame, even if it straddles the boundary.
                         if source.tiled
                             && let Some(space) =
-                                self.screen_for_point(motion.point).and_then(|s| s.space)
+                                self.screen_for_pointer(motion.point).and_then(|s| s.space)
                         {
                             return Some(space);
                         }
@@ -5270,7 +5270,9 @@ impl Reactor {
         let destination = if source.tiled && self.drag_manager.preview_enabled {
             match self.drag_manager.actor.kind() {
                 Some(DragKind::NativeMove) => self.native_drop_space_at(point),
-                Some(DragKind::ModifierMove) => self.screen_for_point(point).and_then(|s| s.space),
+                Some(DragKind::ModifierMove) => {
+                    self.screen_for_pointer(point).and_then(|s| s.space)
+                }
                 _ => None,
             }
             .filter(|&space| {
@@ -7177,22 +7179,32 @@ impl Reactor {
         self.space_state.screens.iter().find(|screen| screen.frame.contains(point))
     }
 
-    fn native_drop_space_at(&self, point: CGPoint) -> Option<SpaceId> {
-        let usable = self
-            .screen_for_point(point)
-            .and_then(|screen| screen.space)
-            .filter(|&space| self.is_space_active(space));
-        #[cfg(test)]
-        return usable;
-        #[cfg(not(test))]
-        usable.or_else(|| {
-            self.space_state.screens.iter().find_map(|screen| {
-                let space = screen.space.filter(|&space| self.is_space_active(space))?;
-                objc2_core_graphics::CGDisplayBounds(screen.id.as_u32())
-                    .contains(point)
-                    .then_some(space)
+    fn screen_for_pointer(&self, point: CGPoint) -> Option<&ScreenInfo> {
+        use objc2_core_graphics::CGRectContainsPoint;
+
+        let screens = &self.space_state.screens;
+        screens
+            .iter()
+            .find(|screen| CGRectContainsPoint(screen.frame, point))
+            .or_else(|| {
+                screens.iter().find(|screen| {
+                    #[cfg(not(test))]
+                    let bounds = objc2_core_graphics::CGDisplayBounds(screen.id.as_u32());
+                    #[cfg(test)]
+                    let bounds = self
+                        .physical_display_bounds
+                        .get(&screen.id)
+                        .copied()
+                        .unwrap_or(screen.frame);
+                    CGRectContainsPoint(bounds, point)
+                })
             })
-        })
+    }
+
+    fn native_drop_space_at(&self, point: CGPoint) -> Option<SpaceId> {
+        self.screen_for_pointer(point)
+            .and_then(|screen| screen.space)
+            .filter(|&space| self.is_space_active(space))
     }
 
     fn current_screen_center(&self) -> Option<CGPoint> {
@@ -7366,7 +7378,7 @@ impl Reactor {
         }
         let Some(target_screen) = window_server::current_cursor_location()
             .ok()
-            .and_then(|point| self.screen_for_point(point))
+            .and_then(|point| self.screen_for_pointer(point))
             .filter(|screen| screen.space.is_some_and(|s| s != space && self.is_space_active(s)))
             .cloned()
         else {
