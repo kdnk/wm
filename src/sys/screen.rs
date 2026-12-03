@@ -853,8 +853,9 @@ mod test {
             name: Some("Built-in".into()),
             space: Some(SpaceId::new(1)),
         };
+        let external_uuid = "8AAE443C-A326-4EA4-A803-CF710B709E10";
         let mut screens = vec![
-            make("c", 100., 0., false),
+            make(external_uuid, 100., 0., false),
             make("b", 0., -100., true),
             make("a", -100., 0., false),
             make("d", -100., 0., false),
@@ -862,9 +863,10 @@ mod test {
         for _ in 0..screens.len() {
             for (preferences, expected) in [
                 (vec!["builtin", "right"], Some("b")),
-                (vec!["missing", "right"], Some("c")),
+                (vec!["8aae443c-a326-4ea4-a803-cf710b709e10", "builtin"], Some(external_uuid)),
+                (vec!["missing", "right"], Some(external_uuid)),
                 (vec!["left"], Some("a")),
-                (vec!["right"], Some("c")),
+                (vec!["right"], Some(external_uuid)),
                 (vec!["top"], Some("b")),
                 (vec!["bottom"], Some("a")),
                 (vec!["d"], Some("d")),
@@ -884,7 +886,7 @@ mod test {
                 resolve_display_preference(&values, &screens, |s| !s.is_builtin)
                     .unwrap()
                     .display_uuid,
-                "c"
+                external_uuid
             );
             assert!(resolve_display_preference(&values, &screens, |_| false).is_none());
             screens.rotate_left(1);
