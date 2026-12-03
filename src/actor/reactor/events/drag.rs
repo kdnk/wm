@@ -1,6 +1,7 @@
 // Modified by kdnk for wm on 2026-11-14. Original attribution is preserved in LICENSE.
 use tracing::trace;
 
+use crate::actor::app::FrameMode;
 use crate::actor::drag::DragKind;
 use crate::actor::reactor::events::EventOutcome;
 use crate::actor::reactor::managers::{DragManager, LayoutManager};
@@ -55,7 +56,7 @@ pub fn handle_cancel(drag: &mut DragManager) -> EventOutcome {
             EventOutcome::no_change().with_pre_layout_window_frame_write(
                 source.window,
                 source.origin_frame,
-                true,
+                FrameMode::Full,
             )
         }
         _ => EventOutcome::no_change(),

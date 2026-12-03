@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use objc2_core_foundation::{CGPoint, CGRect};
 
-use crate::actor::app::{AppInfo, Request, WindowId, WindowInfo, pid_t};
+use crate::actor::app::{AppInfo, FrameMode, Request, WindowId, WindowInfo, pid_t};
 use crate::actor::raise_manager;
 use crate::actor::wm_controller::{WmCmd, WmEvent};
 use crate::common::config::Config;
@@ -23,9 +23,8 @@ pub(crate) struct WindowDiscoveryRequest {
 pub(crate) struct WindowFrameWriteRequest {
     pub(crate) window: WindowId,
     pub(crate) frame: CGRect,
-    pub(crate) requested: bool,
+    pub(crate) mode: FrameMode,
     pub(crate) coalesced: bool,
-    pub(crate) set_size: bool,
 }
 
 #[derive(Debug)]
@@ -323,7 +322,7 @@ impl EventOutcome {
         mut self,
         window: WindowId,
         frame: CGRect,
-        requested: bool,
+        mode: FrameMode,
     ) -> Self {
         if let Some(write) = self.interactive_window_frame_write.take() {
             self.pre_layout_window_frame_writes.push(write);
@@ -331,9 +330,8 @@ impl EventOutcome {
         self.pre_layout_window_frame_writes.push(WindowFrameWriteRequest {
             window,
             frame,
-            requested,
+            mode,
             coalesced: false,
-            set_size: true,
         });
         self
     }
@@ -350,9 +348,12 @@ impl EventOutcome {
         self.interactive_window_frame_write = Some(WindowFrameWriteRequest {
             window,
             frame,
-            requested: true,
+            mode: if set_size {
+                FrameMode::Full
+            } else {
+                FrameMode::Position
+            },
             coalesced: true,
-            set_size,
         });
         self
     }
@@ -399,8 +400,11 @@ mod tests {
         let first = WindowId::new(1, 1);
         let second = WindowId::new(1, 2);
         let frame = CGRect::default();
-        let mut outcome =
-            EventOutcome::no_change().with_pre_layout_window_frame_write(first, frame, true);
+        let mut outcome = EventOutcome::no_change().with_pre_layout_window_frame_write(
+            first,
+            frame,
+            FrameMode::Full,
+        );
         let interactive =
             EventOutcome::no_change().with_interactive_window_frame_write(second, frame, false);
         assert_eq!(interactive.pre_layout_window_frame_writes.capacity(), 0);

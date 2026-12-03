@@ -82,7 +82,8 @@ use wm_protocol::DirectionalDistance;
 
 use super::input;
 use crate::actor::app::{
-    AppInfo, AppThreadHandle, Quiet, Request, WindowId, WindowInfo, WindowInventoryToken, pid_t,
+    AppInfo, AppThreadHandle, FrameMode, Quiet, Request, WindowId, WindowInfo,
+    WindowInventoryToken, pid_t,
 };
 use crate::actor::raise_manager::{self, RaiseManager, RaiseRequest};
 use crate::actor::reactor::events::window_discovery;
@@ -3256,8 +3257,11 @@ impl Reactor {
                 if let Some(frame) =
                     self.pending_display_move_frame(window, source_space, &selector)
                 {
-                    return Ok(EventOutcome::no_change()
-                        .with_pre_layout_window_frame_write(window, frame, true));
+                    return Ok(EventOutcome::no_change().with_pre_layout_window_frame_write(
+                        window,
+                        frame,
+                        FrameMode::DisplayTransfer,
+                    ));
                 }
                 let origin = self
                     .space_state
@@ -3569,15 +3573,16 @@ impl Reactor {
                     app.handle.send_interactive_frame(
                         write.window,
                         write.frame,
-                        write.set_size,
+                        write.mode == FrameMode::Full,
                         transaction,
                         crate::actor::app::FrameSource::Drag,
                     );
-                } else if let Err(error) = app.handle.send(Request::set_window_frame(
-                    write.window,
-                    write.frame,
+                } else if let Err(error) = app.handle.send(Request::SetWindowFrames(
+                    vec![(write.window, write.frame)],
                     transaction,
-                    write.requested,
+                    write.mode,
+                    true,
+                    Default::default(),
                 )) {
                     warn!(window = ?write.window, %error, "failed to write requested window frame");
                 }
@@ -4931,7 +4936,11 @@ impl Reactor {
                         outcome.absorb(
                             EventOutcome::layout_changed(false)
                                 .with_arrange_space_scope(Some(target))
-                                .with_pre_layout_window_frame_write(window, frame, true),
+                                .with_pre_layout_window_frame_write(
+                                    window,
+                                    frame,
+                                    FrameMode::DisplayTransfer,
+                                ),
                         );
                     }
                 }

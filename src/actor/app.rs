@@ -984,8 +984,7 @@ fn reconcile_frame(
     );
     // A dimension the hint skipped is wrong, so the hint was stale. Correct it as
     // a full write from the observed frame would, rewriting position with any
-    // size correction because some apps move the origin while resizing. A size
-    // that was already attempted and a rejected position are not retried.
+    // size correction because some apps move the origin while resizing.
     let missed = FrameWrites::between(frame, target, mode).without(planned);
     if missed.any() {
         let fix = FrameWrites {
@@ -998,6 +997,18 @@ fn reconcile_frame(
         let fix_failed = write_frame(elem, frame, target, fix, bounds)?;
         failed.position |= fix_failed.position;
         failed.size |= fix_failed.size;
+        frame = elem.frame()?;
+    }
+    // AppKit can apply the old display's size limit to the first resize after a move.
+    if mode == FrameMode::DisplayTransfer
+        && !failed.any()
+        && frame.origin.same_as(target.origin)
+        && (frame.size.width + 0.5 < target.size.width
+            || frame.size.height + 0.5 < target.size.height)
+    {
+        let resize = FrameWrites { size: true, position: false };
+        before_write(resize);
+        failed = write_frame(elem, frame, target, resize, bounds)?;
         frame = elem.frame()?;
     }
     // The accepted size may differ (Terminal character cells, app minima).
@@ -3083,6 +3094,22 @@ mod frame_tests {
                 .unwrap();
         assert_eq!(accepted, target);
         assert_eq!(window.frame.get(), target);
+    }
+
+    #[test]
+    fn display_transfer_reports_the_app_size_when_the_destination_resize_is_limited() {
+        let source = rect(0., 0., 800., 600.);
+        let target = rect(800., 0., 1250., 800.);
+        let window = FakeWindow {
+            frame: Cell::new(source),
+            size_step: 100.,
+            ..Default::default()
+        };
+        let accepted =
+            reconcile_frame(&window, source, target, FrameMode::DisplayTransfer, None, |_| {})
+                .unwrap();
+        assert_eq!(accepted, rect(800., 0., 1200., 800.));
+        assert!(window.calls.borrow().iter().filter(|&&call| call == "size").count() <= 2);
     }
 
     #[test]

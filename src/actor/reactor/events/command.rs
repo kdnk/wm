@@ -2,7 +2,7 @@
 use tracing::{info, warn};
 
 use super::super::ScreenInfo;
-use crate::actor::app::{AppThreadHandle, Quiet, WindowId};
+use crate::actor::app::{AppThreadHandle, FrameMode, Quiet, WindowId};
 use crate::actor::raise_manager;
 use crate::actor::reactor::WorkspaceSwitchOrigin;
 use crate::actor::reactor::events::EventOutcome;
@@ -197,7 +197,11 @@ pub(in crate::actor::reactor) fn request_window_transfer(
         && let Some(frame) = frame
     {
         layout.layout_engine.prepare_window_placement(&mut state.windows, window, frame);
-        EventOutcome::no_change().with_pre_layout_window_frame_write(window, frame, true)
+        EventOutcome::no_change().with_pre_layout_window_frame_write(
+            window,
+            frame,
+            FrameMode::DisplayTransfer,
+        )
     } else {
         EventOutcome::no_change()
     }
