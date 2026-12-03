@@ -226,6 +226,20 @@ fn scrolling_display_widths_merge_and_validate() {
 }
 
 #[test]
+fn per_display_layout_overrides_accept_mixed_case_uuids() {
+    let uuid = "8AAE443C-A326-4EA4-A803-CF710B709E10";
+    let lower = uuid.to_ascii_lowercase();
+    let text = format!(
+        "[settings.layout.scrolling.per_display.'{lower}']\ncolumn_width_ratio = 0.37\n\
+         [settings.layout.gaps.per_display.'{lower}'.outer]\nleft = 13.0\n[keys]\n"
+    );
+    let (_, config) = ConfigDocument::load(&text).unwrap();
+    let layout = config.settings.layout;
+    assert_eq!(layout.scrolling.widths_for_display(Some(uuid)).0, 0.37);
+    assert_eq!(layout.gaps.effective_for_display(Some(uuid)).outer.left, 13.0);
+}
+
+#[test]
 fn virtual_workspace_prevent_wrapping_defaults_to_false_and_accepts_suggested_alias() {
     let defaults: VirtualWorkspaceSettings = toml::from_str("").unwrap();
     assert!(!defaults.prevent_wrapping);
