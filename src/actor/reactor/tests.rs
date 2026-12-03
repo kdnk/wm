@@ -2145,6 +2145,42 @@ fn width_commands_capture_pointer_side_on_the_command_display() {
 }
 
 #[test]
+fn moving_an_expanded_column_between_displays_preserves_its_stored_width() {
+    let screens = [shared_left(), shared_right()];
+    let spaces = [Some(SpaceId::new(1)), Some(SpaceId::new(2))];
+    for home in 0..2 {
+        let (mut apps, mut reactor) = test_context();
+        let scrolling = &mut reactor.config.settings.layout.scrolling;
+        scrolling.expand_single_column = true;
+        scrolling.preserve_window_sizes = true;
+        scrolling.min_column_width_ratio = 0.1;
+        scrolling.max_column_width_ratio = 1.0;
+        reactor.layout_manager.layout_engine.set_layout_settings(&reactor.config.settings.layout);
+        reactor.handle_event(space_state_event(screens.to_vec(), spaces.to_vec()));
+
+        let mut windows = make_windows(2);
+        for window in &mut windows {
+            window.frame = CGRect::new(screens[home].origin, CGSize::new(480., 400.));
+        }
+        apps.make_app_and_settle(&mut reactor, 1, windows);
+        let moved = WindowId::new(1, 1);
+        assert_eq!(apps.windows[&moved].frame.size.width, 480.);
+        for (target, width) in [(1 - home, screens[1 - home].size.width), (home, 480.)] {
+            reactor.handle_event(Event::Command(Command::Reactor(
+                ReactorCommand::MoveWindowToDisplay {
+                    selector: DisplaySelector::Index(target),
+                    window_id: Some(1),
+                },
+            )));
+            apps.simulate_until_quiet(&mut reactor);
+            let frame = apps.windows[&moved].frame;
+            assert!(screens[target].contains(frame.mid()), "{frame:?}");
+            assert_eq!(frame.size.width, width, "home={home}, target={target}");
+        }
+    }
+}
+
+#[test]
 fn scrolling_display_transfer_ignores_intermediate_native_width() {
     let (mut apps, mut reactor, a, _b) = two_displays(Default::default());
     let window = WindowId::new(1, 1);
