@@ -562,7 +562,13 @@ impl CameraAnimation {
         let camera_velocity = self.presentation.position_velocity(now).1;
         for window in &mut self.windows {
             window.motion = None;
-            if self.animate && window.parent_offset.is_none() {
+            // A parked native frame may be on the opposite edge from its viewport frame.
+            if self.animate
+                && window.parent_offset.is_none()
+                && !self
+                    .bound
+                    .is_some_and(|bounds| bounds.is_parked_at_only_free_edge(window.frame))
+            {
                 let base = self.presentation.frame_at_offset(
                     window.to,
                     window.fixed,
@@ -2481,6 +2487,29 @@ mod tests {
             store: WindowTxStore::new(),
             cadence: FrameCadence::DisplayLinked,
             bound: None,
+        }
+    }
+
+    #[test]
+    fn retarget_does_not_animate_a_parked_window_across_the_viewport() {
+        let (handle, _rx) = AppThreadHandle::channel();
+        let screen = rect(0., 0., 1000., 800.);
+        let parked = rect(999., 0., 400., 800.);
+        let mut camera = motion_camera(&handle, parked, rect(-400., 0., 400., 800.));
+        camera.bound = super::super::managers::ScrollingDisplayBounds::for_screen(screen, &[
+            screen,
+            rect(-1000., 0., 1000., 800.),
+        ]);
+        camera.replace(None);
+        camera.begin();
+
+        let started = camera.geometry_started;
+        for elapsed in [0, 40, 80, 150, 300] {
+            camera.sample(started + Duration::from_millis(elapsed));
+            assert_eq!(
+                camera.windows[0].frame, parked,
+                "parked window became visible {elapsed}ms after retarget"
+            );
         }
     }
 

@@ -18,7 +18,7 @@ impl HideCorner {
 }
 
 /// Physical scrolling constraint, prepared once from the display topology.
-/// Free edges retain one point; edges facing another display contain the window.
+/// A free edge can park a window with one point still visible.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScrollingDisplayBounds {
     screen: CGRect,
@@ -63,6 +63,27 @@ impl ScrollingDisplayBounds {
         self
     }
 
+    fn is_parked_left(self, frame: CGRect) -> bool {
+        let reveal_edge = self.screen.origin.x + HiddenWindowPlacement::REVEAL_PX;
+        // Native layout may round the edge of a one-point reveal to whole points.
+        frame.origin.x < self.screen.origin.x
+            && frame.max().x <= reveal_edge.max(reveal_edge.round())
+    }
+
+    fn is_parked_right(self, frame: CGRect) -> bool {
+        let screen_right = self.screen.max().x;
+        let reveal_edge = screen_right - HiddenWindowPlacement::REVEAL_PX;
+        frame.max().x > screen_right && frame.origin.x >= reveal_edge.min(reveal_edge.round())
+    }
+
+    pub(crate) fn is_parked_at_only_free_edge(self, frame: CGRect) -> bool {
+        match (self.left, self.right) {
+            (true, false) => self.is_parked_right(frame),
+            (false, true) => self.is_parked_left(frame),
+            _ => false,
+        }
+    }
+
     pub(crate) fn apply(self, mut frame: CGRect) -> CGRect {
         let left = if self.left {
             self.screen.origin.x
@@ -74,7 +95,11 @@ impl ScrollingDisplayBounds {
         } else {
             self.screen.max().x - HiddenWindowPlacement::REVEAL_PX
         };
-        frame.origin.x = frame.origin.x.clamp(left.min(right), right);
+        frame.origin.x = match (self.left, self.right) {
+            (true, false) if self.is_parked_left(frame) => right,
+            (false, true) if self.is_parked_right(frame) => left,
+            _ => frame.origin.x.clamp(left.min(right), right),
+        };
         frame.origin.y = frame.origin.y.clamp(
             self.screen.origin.y,
             (self.screen.max().y - frame.size.height).max(self.screen.origin.y),
@@ -194,6 +219,55 @@ mod tests {
                     assert!(HiddenWindowPlacement::intersection_area(neighbor, frame) <= own);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn scrolling_keeps_offscreen_tiles_parked_when_their_edge_faces_another_display() {
+        let screen = rect(1000., -800., 1000., 800.);
+        for (neighbor, parked_x, opposite_x, partial_x, clamped_x, dialog_x) in [
+            (rect(0., -800., 1000., 800.), 601., 1999., 650., 1000., 1999.),
+            (rect(2000., -800., 1000., 800.), 1999., 601., 1950., 1600., 801.),
+        ] {
+            let bounds = ScrollingDisplayBounds::for_screen(screen, &[screen, neighbor]).unwrap();
+            let requested = rect(parked_x, -800., 400., 800.);
+            let parked = bounds.apply(requested);
+
+            assert_eq!(parked, rect(opposite_x, -800., 400., 800.));
+            assert_eq!(bounds.apply(parked), parked);
+            assert!(bounds.is_parked_at_only_free_edge(parked));
+            assert!(!bounds.is_parked_at_only_free_edge(requested));
+            assert_eq!(bounds.dialog_x(parked, 200., 100.), dialog_x);
+            assert_eq!(
+                bounds.apply(rect(partial_x, -800., 400., 800.)),
+                rect(clamped_x, -800., 400., 800.)
+            );
+            let single_display = ScrollingDisplayBounds::for_screen(screen, &[screen]).unwrap();
+            assert_eq!(single_display.apply(requested), requested);
+        }
+    }
+
+    #[test]
+    fn scrolling_recognizes_parking_rounded_outward_on_fractional_displays() {
+        use crate::sys::geometry::Round;
+
+        for (screen, neighbor, requested, opposite) in [
+            (
+                rect(1000.5, -800., 1000., 800.),
+                rect(0.5, -800., 1000., 800.),
+                rect(601.5, -800., 400., 800.),
+                rect(1999.5, -800., 400., 800.),
+            ),
+            (
+                rect(-2000.5, -800., 1000., 800.),
+                rect(-1000.5, -800., 1000., 800.),
+                rect(-1001.5, -800., 400., 800.),
+                rect(-2399.5, -800., 400., 800.),
+            ),
+        ] {
+            let bounds = ScrollingDisplayBounds::for_screen(screen, &[screen, neighbor]).unwrap();
+            assert_eq!(bounds.apply(requested.round()), opposite);
+            assert!(bounds.is_parked_at_only_free_edge(opposite.round()));
         }
     }
 
