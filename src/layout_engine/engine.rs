@@ -3092,6 +3092,7 @@ impl LayoutEngine {
             changed: true,
             raise_windows: vec![window_id],
             focus_window: Some(window_id),
+            workspace_space: Some(target_space),
             boundary_hit: None,
             ..EventResponse::default()
         }
