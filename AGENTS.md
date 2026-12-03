@@ -30,5 +30,6 @@
 - Configuration watcher tests must use temporary paths and observe actual filesystem notifications and `ConfigUpdated` events. Do not use the user's configuration or start a daemon for these tests.
 - If a configuration watcher test times out waiting for `ConfigUpdated` in a sandbox, rerun the same test with access to macOS filesystem notifications before diagnosing a regression.
 - Use the [desktop checks](docs/verification.md#desktop-checks) after changing native menus, borders, close behavior, focus and hover, dialog following, drags, or resize and width behavior. Follow the listed commands, permissions, and pass criteria for the changed behavior.
+- For display transfers, move a disposable window from the built-in display to the external display and back. On each leg, check the native window frame and `wm query workspaces --display UUID` for both displays. Issue a layout command immediately after the move to check which display receives it.
 - When temporarily replacing a running daemon for a live test, follow the [replacement and restoration procedure](docs/verification.md#temporarily-replace-a-running-daemon).
 - If a desktop test uses windows that were open before the daemon restarted, wait for `wm query workspaces --display UUID` to report their window IDs and PIDs before running the test.
