@@ -15,6 +15,7 @@
 - Release binaries target Apple silicon only. Preserve the legacy `wm-universal-macos-VERSION.tar.gz` asset name for existing installers.
 - Keep archive and signature failures from replacing installed binaries.
 - Stop a running service with its matching installed `wm` before replacing the binary. The CLI and daemon must agree on the checkpoint request that saves the layout before shutdown.
+- If the installed binary changed after the daemon started, compare the executable inode in `lsof -a -p PID -d txt` with `stat -f '%i' /path/to/wm`. Identify the running build before choosing a client to checkpoint it. `wm --version` reports the client on disk.
 - `wm close-window` presses the native close button. `wm execute window close` retains Command-W behavior.
 
 ## Verification
