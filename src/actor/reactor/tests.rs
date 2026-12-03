@@ -6437,8 +6437,8 @@ fn display_move_retries_the_same_hop_until_native_arrival() {
 }
 
 #[test]
-fn display_move_retry_keeps_a_resized_destination_tile() {
-    for explicit in [false, true] {
+fn display_move_retries_and_arrival_keep_a_resized_destination_tile() {
+    for (explicit, arrived) in [(false, false), (true, false), (false, true)] {
         let (mut apps, mut reactor, left, right) = two_displays(Default::default());
         let window = WindowId::new(1, 1);
         let wsid = reactor.test_window_server_id(window);
@@ -6462,6 +6462,9 @@ fn display_move_retry_keeps_a_resized_destination_tile() {
             "{before:?} -> {resized:?}"
         );
         apps.requests();
+        if arrived {
+            apps.windows.get_mut(&window).unwrap().frame = CGRect::new(resized.origin, before.size);
+        }
         if explicit {
             reactor.handle_event(move_right());
         } else {
@@ -6470,11 +6473,16 @@ fn display_move_retry_keeps_a_resized_destination_tile() {
                 vec![Some(left), Some(right)],
                 |state| {
                     state.membership_complete = true;
-                    state.active_window_spaces.insert(wsid, left);
+                    state.active_window_spaces.insert(wsid, if arrived { right } else { left });
                 },
             ));
         }
         window_server::set_window_spaces_override(wsid, None);
+        if arrived {
+            apps.simulate_until_quiet(&mut reactor);
+            assert_eq!(apps.windows[&window].frame, resized);
+            continue;
+        }
         let writes: Vec<_> = apps
             .requests()
             .into_iter()
@@ -6487,7 +6495,7 @@ fn display_move_retry_keeps_a_resized_destination_tile() {
             .collect();
         assert!(
             !writes.is_empty() && writes.iter().all(|frame| *frame == resized),
-            "explicit={explicit}, expected {resized:?}, got {writes:?}"
+            "explicit={explicit}, arrived={arrived}, expected {resized:?}, got {writes:?}"
         );
     }
 }

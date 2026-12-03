@@ -99,7 +99,9 @@ use crate::model::broadcast::{
 };
 use crate::model::space_activation::{SpaceActivationConfig, SpaceActivationPolicy};
 use crate::model::tx_store::WindowTxStore;
-use crate::model::window_store::{NativeFullscreenTransition, WindowVisibility};
+use crate::model::window_store::{
+    NativeFullscreenTransition, PendingWindowTransfer, WindowVisibility,
+};
 use crate::sys::event::MouseState;
 use crate::sys::executor::Executor;
 use crate::sys::geometry::{CGPointDef, CGRectDef, CGRectExt, SameAs};
@@ -1003,14 +1005,9 @@ impl Reactor {
                 && let Some(operation) =
                     self.state.windows.record(window).and_then(|record| record.pending_transfer())
                 && self.space_state.membership_complete
-                && Some(operation.requested_space) == observed
+                && let Some(placement) = self.finish_window_transfer(window, operation, observed)
             {
-                self.state.windows.confirm_transfer(
-                    window,
-                    operation.generation,
-                    self.space_state.revision,
-                    observed,
-                );
+                self.apply_event_outcome(placement);
             }
         }
         let native: Vec<_> = active_windows
@@ -4873,6 +4870,33 @@ impl Reactor {
             .find_map(|(wid, frame)| (wid == window).then_some(frame))
     }
 
+    fn finish_window_transfer(
+        &mut self,
+        window: WindowId,
+        operation: PendingWindowTransfer,
+        observed: Option<SpaceId>,
+    ) -> Option<EventOutcome> {
+        if !self.state.windows.confirm_transfer(
+            window,
+            operation.generation,
+            self.space_state.revision,
+            observed,
+        ) || operation.last_revision.is_none()
+            || self.drag_owns_window(window)
+            || !self.is_space_active(operation.requested_space)
+        {
+            return None;
+        }
+        // AppKit may clamp every resize issued before the window joins the destination Space.
+        // The current tile also includes resize commands issued while it was moving.
+        let frame = self.destination_tile_frame(window, operation.requested_space)?;
+        Some(EventOutcome::no_change().with_pre_layout_window_frame_write(
+            window,
+            frame,
+            FrameMode::Full,
+        ))
+    }
+
     fn advance_workspace_transfers(&mut self) -> EventOutcome {
         let mut outcome = EventOutcome::no_change();
         if self.refreshes_blocked() {
@@ -4901,12 +4925,11 @@ impl Reactor {
                 let was_unavailable =
                     operation.status == crate::model::window_store::TransferStatus::Unavailable;
                 if observed == Some(target) {
-                    self.state.windows.confirm_transfer(
-                        window,
-                        operation.generation,
-                        self.space_state.revision,
-                        observed,
-                    );
+                    if let Some(placement) =
+                        self.finish_window_transfer(window, operation, observed)
+                    {
+                        outcome.absorb(placement);
+                    }
                 } else if !self.drag_owns_window(window)
                     && let Some(operation) = self.state.windows.advance_transfer(
                         window,
