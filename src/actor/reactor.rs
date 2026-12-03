@@ -7262,9 +7262,11 @@ impl Reactor {
                 self.screen_for_direction_from_point(origin, *direction, None)
             }
             DisplaySelector::Index(index) => self.screens_in_physical_order().get(*index).copied(),
-            DisplaySelector::Uuid(uuid) => {
-                self.space_state.screens.iter().find(|screen| screen.display_uuid == *uuid)
-            }
+            DisplaySelector::Uuid(uuid) => self
+                .space_state
+                .screens
+                .iter()
+                .find(|screen| screen.display_uuid.eq_ignore_ascii_case(uuid)),
         }
     }
 

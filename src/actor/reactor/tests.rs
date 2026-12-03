@@ -6287,10 +6287,10 @@ fn display_index_selector_uses_physical_left_to_right_order() {
 #[test]
 fn display_uuid_selector_accepts_mixed_case() {
     let mut reactor = test_reactor();
-    let mut screens = make_screen_snapshots(
-        vec![shared_left(), shared_right()],
-        vec![Some(SpaceId::new(1)), Some(SpaceId::new(2))],
-    );
+    let mut screens = make_screen_snapshots(vec![shared_left(), shared_right()], vec![
+        Some(SpaceId::new(1)),
+        Some(SpaceId::new(2)),
+    ]);
     screens[1].display_uuid = "8AAE443C-A326-4EA4-A803-CF710B709E10".into();
     reactor.handle_event(space_state_event_from_screens(screens));
     let selector = DisplaySelector::Uuid("8aae443c-a326-4ea4-a803-cf710b709e10".into());

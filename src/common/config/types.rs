@@ -1293,9 +1293,17 @@ impl LayoutSettings {
     }
 }
 
+fn display_override<'a, T>(overrides: &'a HashMap<String, T>, uuid: &str) -> Option<&'a T> {
+    overrides.get(uuid).or_else(|| {
+        let mut matches = overrides.iter().filter(|(key, _)| key.eq_ignore_ascii_case(uuid));
+        let (_, value) = matches.next()?;
+        matches.next().is_none().then_some(value)
+    })
+}
+
 impl ScrollingLayoutSettings {
     pub fn widths_for_display(&self, display_uuid: Option<&str>) -> (f64, f64, f64) {
-        let override_ = display_uuid.and_then(|uuid| self.per_display.get(uuid));
+        let override_ = display_uuid.and_then(|uuid| display_override(&self.per_display, uuid));
         (
             override_.and_then(|o| o.column_width_ratio).unwrap_or(self.column_width_ratio),
             override_
@@ -1398,14 +1406,14 @@ impl GapSettings {
             inner: self.inner.clone(),
             per_display: HashMap::default(),
         };
-        if let Some(uuid) = display_uuid {
-            if let Some(overrides) = self.per_display.get(uuid) {
-                if let Some(outer_override) = &overrides.outer {
-                    resolved.outer = outer_override.clone();
-                }
-                if let Some(inner_override) = &overrides.inner {
-                    resolved.inner = inner_override.clone();
-                }
+        if let Some(overrides) =
+            display_uuid.and_then(|uuid| display_override(&self.per_display, uuid))
+        {
+            if let Some(outer_override) = &overrides.outer {
+                resolved.outer = outer_override.clone();
+            }
+            if let Some(inner_override) = &overrides.inner {
+                resolved.inner = inner_override.clone();
             }
         }
         resolved

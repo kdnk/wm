@@ -237,6 +237,17 @@ fn per_display_layout_overrides_accept_mixed_case_uuids() {
     let layout = config.settings.layout;
     assert_eq!(layout.scrolling.widths_for_display(Some(uuid)).0, 0.37);
     assert_eq!(layout.gaps.effective_for_display(Some(uuid)).outer.left, 13.0);
+
+    let mixed = "8aAE443C-A326-4EA4-A803-CF710B709E10";
+    let text = format!("{text}\n[settings.layout.gaps.per_display.'{mixed}'.outer]\nleft = 8.0\n");
+    let (_, config) = ConfigDocument::load(&text).unwrap();
+    let gaps = config.settings.layout.gaps;
+    assert_eq!(gaps.effective_for_display(Some(&lower)).outer.left, 13.0);
+    assert_eq!(gaps.effective_for_display(Some(mixed)).outer.left, 8.0);
+    assert_eq!(
+        gaps.effective_for_display(Some(uuid)).outer.left,
+        gaps.outer.left
+    );
 }
 
 #[test]

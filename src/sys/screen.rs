@@ -108,7 +108,10 @@ pub fn resolve_display_preference<'a>(
                 && match preference.as_str() {
                     "builtin" => screen.is_builtin,
                     "left" | "right" | "top" | "bottom" => true,
-                    value => screen.display_uuid == value || screen.name.as_deref() == Some(value),
+                    value => {
+                        screen.display_uuid.eq_ignore_ascii_case(value)
+                            || screen.name.as_deref() == Some(value)
+                    }
                 }
         });
         let compare = |a: &&ScreenInfo, b: &&ScreenInfo| {
@@ -855,7 +858,10 @@ mod test {
         };
         let external_uuid = "8AAE443C-A326-4EA4-A803-CF710B709E10";
         let mut screens = vec![
-            make(external_uuid, 100., 0., false),
+            ScreenInfo {
+                name: Some("External".into()),
+                ..make(external_uuid, 100., 0., false)
+            },
             make("b", 0., -100., true),
             make("a", -100., 0., false),
             make("d", -100., 0., false),
@@ -863,7 +869,10 @@ mod test {
         for _ in 0..screens.len() {
             for (preferences, expected) in [
                 (vec!["builtin", "right"], Some("b")),
-                (vec!["8aae443c-a326-4ea4-a803-cf710b709e10", "builtin"], Some(external_uuid)),
+                (
+                    vec!["8aae443c-a326-4ea4-a803-cf710b709e10", "builtin"],
+                    Some(external_uuid),
+                ),
                 (vec!["missing", "right"], Some(external_uuid)),
                 (vec!["left"], Some("a")),
                 (vec!["right"], Some(external_uuid)),
