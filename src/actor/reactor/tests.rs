@@ -6414,7 +6414,6 @@ fn display_move_retry_keeps_a_resized_destination_tile() {
         let frame =
             |reactor: &mut Reactor| laid_out_frame(reactor, right, shared_right(), window).unwrap();
         let before = frame(&mut reactor);
-        reactor.space_state.command_space = Some(right);
         window_server::set_cursor_location_override(Some(shared_right().mid()));
         reactor.handle_test_layout_command(LayoutCommand::ResizeWindowBy { amount: 0.2 });
         window_server::set_cursor_location_override(None);
