@@ -655,6 +655,7 @@ pub enum Request {
 pub enum FrameMode {
     Full,
     Position,
+    DisplayTransfer,
 }
 
 impl Request {
@@ -875,7 +876,7 @@ impl FrameWrites {
     fn between(current: CGRect, target: CGRect, mode: FrameMode) -> Self {
         Self {
             position: !current.origin.same_as(target.origin),
-            size: mode == FrameMode::Full && !current.size.same_as(target.size),
+            size: mode != FrameMode::Position && !current.size.same_as(target.size),
         }
     }
 
@@ -2989,6 +2990,7 @@ mod frame_tests {
         frame: Cell<CGRect>,
         min_size: CGSize,
         size_step: f64,
+        first_max_width: Cell<Option<f64>>,
         placements: RefCell<Vec<CGRect>>,
         // Like WindowServer, keeps the bottom edge on this display by moving
         // the window up, but never above the display's top.
@@ -3030,7 +3032,8 @@ mod frame_tests {
                 } else {
                     size.width
                 }
-                .max(self.min_size.width),
+                .max(self.min_size.width)
+                .min(self.first_max_width.take().unwrap_or(f64::INFINITY)),
                 size.height.max(self.min_size.height),
             );
             self.place(CGRect::new(self.frame.get().origin, size));
@@ -3064,6 +3067,22 @@ mod frame_tests {
             window.scrolling_bounds(),
             |_| {},
         )
+    }
+
+    #[test]
+    fn display_transfer_grows_to_the_destination_width_after_a_native_clamp() {
+        let source = rect(416., 1480., 440., 1129.);
+        let target = rect(0., 31., 2560., 1409.);
+        let window = FakeWindow {
+            frame: Cell::new(source),
+            first_max_width: Cell::new(Some(2216.)),
+            ..Default::default()
+        };
+        let accepted =
+            reconcile_frame(&window, source, target, FrameMode::DisplayTransfer, None, |_| {})
+                .unwrap();
+        assert_eq!(accepted, target);
+        assert_eq!(window.frame.get(), target);
     }
 
     #[test]
