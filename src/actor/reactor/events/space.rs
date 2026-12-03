@@ -12,7 +12,7 @@ use crate::model::WmState;
 use crate::model::space_activation::{SpaceActivationConfig, SpaceActivationPolicy};
 use crate::sys::app::AppInfo;
 use crate::sys::screen::SpaceId;
-use crate::sys::window_server::WindowServerId;
+use crate::sys::window_server::{WindowServerId, WindowServerInfo};
 
 #[derive(Debug)]
 pub(crate) struct SpaceSnapshotAnalysis {
@@ -178,6 +178,10 @@ pub fn handle_window_server_destroyed(
     Ok(outcome)
 }
 
+pub(crate) fn is_app_discovery_candidate(info: &WindowServerInfo) -> bool {
+    info.layer == 0 && info.frame.size.width >= 50.0 && info.frame.size.height >= 50.0
+}
+
 pub fn handle_window_server_appeared(
     state: &mut WmState,
     payload: WindowServerLifecyclePayload,
@@ -271,28 +275,13 @@ pub fn handle_window_server_appeared(
     // TODO: figure out why this is happening, we should really know about this app,
     // why dont we get notifications that its being launched?
     if let Some(window_server_info) = window_server_info {
-        if window_server_info.layer != 0 {
+        if !is_app_discovery_candidate(&window_server_info) {
             state.windows.clear_window_server_observed(wsid);
             trace!(
                 ?wsid,
                 layer = window_server_info.layer,
-                "Ignoring non-normal window"
-            );
-            return Ok(outcome);
-        }
-
-        // Filter out very small windows (likely tooltips or similar UI elements)
-        // that shouldn't be managed by the window manager
-        const MIN_MANAGEABLE_WINDOW_SIZE: f64 = 50.0;
-        if window_server_info.frame.size.width < MIN_MANAGEABLE_WINDOW_SIZE
-            || window_server_info.frame.size.height < MIN_MANAGEABLE_WINDOW_SIZE
-        {
-            state.windows.clear_window_server_observed(wsid);
-            trace!(
-                ?wsid,
-                "Ignoring tiny window ({}x{}) - likely tooltip",
-                window_server_info.frame.size.width,
-                window_server_info.frame.size.height
+                size = ?window_server_info.frame.size,
+                "Ignoring small or non-normal window"
             );
             return Ok(outcome);
         }

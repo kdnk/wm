@@ -4549,6 +4549,22 @@ impl Reactor {
             outcome = outcome.with_layout_event(LayoutEvent::SpaceExposed(space, size));
         }
         let active_windows = self.authoritative_active_space_windows();
+        if membership_complete {
+            let untracked: Vec<_> = active_windows
+                .iter()
+                .map(|&(wsid, _)| wsid)
+                .filter(|&wsid| self.state.windows.tracked_window_id(wsid).is_none())
+                .collect();
+            let mut owners = HashSet::default();
+            for window in window_server::get_windows(&untracked) {
+                if topology_workflow::is_app_discovery_candidate(&window)
+                    && !self.app_manager.apps.contains_key(&window.pid)
+                    && owners.insert(window.pid)
+                {
+                    outcome.wm_events.push(WmEvent::DiscoverWindowOwner(window.pid));
+                }
+            }
+        }
         self.finalize_space_change(
             &spaces,
             active_windows,
