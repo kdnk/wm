@@ -271,12 +271,8 @@ pub fn handle_window_server_appeared(
         return Ok(outcome);
     }
 
-    state.windows.mark_window_server_observed(wsid);
-    // TODO: figure out why this is happening, we should really know about this app,
-    // why dont we get notifications that its being launched?
     if let Some(window_server_info) = window_server_info {
         if !is_app_discovery_candidate(&window_server_info) {
-            state.windows.clear_window_server_observed(wsid);
             trace!(
                 ?wsid,
                 layer = window_server_info.layer,
@@ -286,6 +282,7 @@ pub fn handle_window_server_appeared(
             return Ok(outcome);
         }
 
+        state.windows.mark_window_server_observed(wsid);
         if matches!(kind, SpaceEventKind::Fullscreen) {
             state.windows.observe_native_fullscreen(
                 wsid,
