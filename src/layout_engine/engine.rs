@@ -1509,7 +1509,15 @@ impl LayoutEngine {
                 }
                 .normalized()
             });
-        constraints.locked_width = window.frame_monotonic.size.width;
+        constraints.locked_width = windows
+            .workspace_for_window(wid)
+            .and_then(|id| self.workspaces.workspaces.get(id))
+            .filter(|_| constraints.resizable_for_axis(true))
+            .and_then(|workspace| {
+                let LayoutSystemKind::Scrolling(system) = &workspace.layout_system;
+                system.width_before_expansion(workspace.active_layout()?, wid)
+            })
+            .unwrap_or(window.frame_monotonic.size.width);
         Some(constraints)
     }
 
@@ -2353,14 +2361,10 @@ impl LayoutEngine {
                             .layout_system
                             .visible_windows_under_selection(layout);
                         for wid in windows {
-                            self.workspaces[workspace_id].layout_system.remove_window(wid);
-                            if matches!(
-                                self.workspaces[new_ws_id].layout_system,
-                                LayoutSystemKind::Scrolling(_)
-                            ) && self.layout_settings.scrolling.preserve_window_sizes
-                            {
+                            if self.layout_settings.scrolling.preserve_window_sizes {
                                 self.preserve_scrolling_window_width(window_store, wid);
                             }
+                            self.workspaces[workspace_id].layout_system.remove_window(wid);
                             self.workspaces[new_ws_id]
                                 .layout_system
                                 .add_window_from_direction(new_layout, wid, direction);
@@ -3255,6 +3259,9 @@ impl LayoutEngine {
         if was_floating {
             self.floating.remove_active_for_window(window_id);
         } else {
+            if self.layout_settings.scrolling.preserve_window_sizes {
+                self.preserve_scrolling_window_width(window_store, window_id);
+            }
             self.workspaces[source_workspace_id].layout_system.remove_window(window_id);
         }
         if !self.workspaces.assign_window_to_workspace(
@@ -3281,13 +3288,6 @@ impl LayoutEngine {
         } else if let Some(target_layout) =
             self.workspaces.active_layout(target_space, target_workspace_id)
         {
-            if matches!(
-                self.workspaces[target_workspace_id].layout_system,
-                LayoutSystemKind::Scrolling(_)
-            ) && self.layout_settings.scrolling.preserve_window_sizes
-            {
-                self.preserve_scrolling_window_width(window_store, window_id);
-            }
             self.workspaces[target_workspace_id]
                 .layout_system
                 .add_window_after_selection(target_layout, window_id);

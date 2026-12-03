@@ -1378,6 +1378,25 @@ impl ScrollingLayoutSystem {
         )
     }
 
+    pub(crate) fn width_before_expansion(&self, layout: LayoutId, window: WindowId) -> Option<f64> {
+        let state = self.layouts.get(layout)?;
+        let geometry = state.geometry.as_ref()?;
+        if !self.settings.expand_single_column || geometry.columns.len() != 1 {
+            return None;
+        }
+        let (index, _) = state.locate(window)?;
+        let column = &state.columns[index];
+        (column.id == geometry.columns[0].id).then(|| {
+            column.resolved_width(
+                geometry.tiling.size.width,
+                geometry.gaps.inner.horizontal,
+                &self.settings,
+                &geometry.constraints,
+                &self.inactive,
+            )
+        })
+    }
+
     fn insert(&mut self, layout: LayoutId, wid: WindowId) {
         let Some(state) = self.layouts.get_mut(layout) else {
             return;

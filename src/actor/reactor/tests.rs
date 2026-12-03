@@ -2155,7 +2155,10 @@ fn moving_an_expanded_column_between_displays_preserves_its_stored_width() {
         scrolling.preserve_window_sizes = true;
         scrolling.min_column_width_ratio = 0.1;
         scrolling.max_column_width_ratio = 1.0;
-        reactor.layout_manager.layout_engine.set_layout_settings(&reactor.config.settings.layout);
+        reactor
+            .layout_manager
+            .layout_engine
+            .set_layout_settings(&reactor.config.settings.layout);
         reactor.handle_event(space_state_event(screens.to_vec(), spaces.to_vec()));
 
         let mut windows = make_windows(2);
