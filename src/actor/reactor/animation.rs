@@ -2514,6 +2514,44 @@ mod tests {
     }
 
     #[test]
+    fn settled_viewport_parks_tiles_that_would_overlap_at_a_shared_edge() {
+        let screen = rect(0., 0., 1000., 800.);
+        for (neighbor_x, crossing_x, visible_x, parked_x) in
+            [(-1000., -500., 500., 999.), (1000., 500., 0., -999.)]
+        {
+            let (handle, mut rx) = AppThreadHandle::channel();
+            let crossing = rect(crossing_x, 0., 1000., 800.);
+            let visible = rect(visible_x, 0., 500., 800.);
+            let mut camera = motion_camera(&handle, screen, crossing);
+            let mut neighbor = motion_camera(&handle, visible, visible).windows.pop().unwrap();
+            neighbor.wid = WindowId::new(1, 2);
+            camera.windows.push(neighbor);
+            camera.bound = super::super::managers::ScrollingDisplayBounds::for_screen(screen, &[
+                screen,
+                rect(neighbor_x, 0., 1000., 800.),
+            ]);
+
+            let mut frames = FrameBatch::default();
+            camera.settle(Instant::now(), &mut frames);
+            frames.flush();
+            let written = collect_requests(&mut rx);
+            assert_eq!(written.len(), 2);
+            assert_animation_pos(&written[0], WindowId::new(1, 1), CGPoint::new(parked_x, 0.));
+            assert_animation_pos(&written[1], WindowId::new(1, 2), visible.origin);
+
+            let parked = rect(parked_x, 0., 1000., 800.);
+            let mut returning = motion_camera(&handle, parked, screen);
+            returning.bound = camera.bound;
+            returning.replace(None);
+            returning.begin();
+            collect_requests(&mut rx);
+            returning.sample(returning.geometry_started);
+            let written = collect_requests(&mut rx);
+            assert_animation_pos(&written[0], WindowId::new(1, 1), screen.origin);
+        }
+    }
+
+    #[test]
     fn viewport_vertical_settlement_starts_at_the_dragged_frame() {
         for direction in [-1., 1.] {
             let (handle, mut rx) = AppThreadHandle::channel();
