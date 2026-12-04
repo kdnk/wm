@@ -3589,6 +3589,38 @@ mod frame_tests {
     }
 
     #[test]
+    fn shared_edge_swipe_keeps_the_visible_part_of_a_wide_tile() {
+        let screen = rect(913., 0., 1087., 771.);
+        for (neighbor_x, target_x) in [(-174., 556.), (2000., 1457.)] {
+            let bounds =
+                ScrollingDisplayBounds::for_screen(screen, &[rect(neighbor_x, 0., 1087., 771.)])
+                    .unwrap();
+            let requested = rect(target_x, 0., 900., 771.);
+            for starting_width in [900., 850.] {
+                let window = FakeWindow {
+                    frame: Cell::new(rect(913., 0., starting_width, 771.)),
+                    ..Default::default()
+                };
+                let authority = FrameAuthority(None, Some(bounds));
+                let target = AuthorizedFrameTarget {
+                    target: &window,
+                    authority: &authority,
+                };
+                let mut accepted = window.frame.get();
+                write_interactive_frame(
+                    &target,
+                    &mut accepted,
+                    bounds.place_tile(requested),
+                    starting_width != requested.size.width,
+                    FrameSource::Viewport,
+                    || {},
+                );
+                assert_eq!(window.frame.get(), requested);
+            }
+        }
+    }
+
+    #[test]
     fn macos_motion_resizes_stay_off_the_neighbor_display() {
         let screen = rect(0., 0., 1000., 800.);
         let neighbor = rect(1000., 0., 1000., 800.);
