@@ -34,5 +34,6 @@
 - For display transfers, move a disposable window from the built-in display to the external display and back. On each leg, check the native window frame and `wm query workspaces --display UUID` for both displays. Issue a layout command immediately after the move to check which display receives it.
 - To check tile width preservation, start with a width that only fits the source display's configured column limits. Check that the destination clamps the width and that moving back restores the original width before issuing a resize.
 - For shared-edge scrolling, sample pixels on both displays before and after the window's center crosses the seam, then reverse the swipe. Check the visible slice and click target. Native frame coordinates alone cannot show which display macOS paints.
+- To check pointer visibility during a drag, have the focused fixture hide and show the pointer to confirm the visibility reading. Sample visibility, button state, and position together through the display crossing and release.
 - When temporarily replacing a running daemon for a live test, follow the [replacement and restoration procedure](docs/verification.md#temporarily-replace-a-running-daemon).
 - If a desktop test uses windows that were open before the daemon restarted, wait for `wm query workspaces --display UUID` to report their window IDs and PIDs before running the test.
