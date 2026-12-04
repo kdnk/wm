@@ -2674,12 +2674,17 @@ fn native_drag_across_stacked_displays_commits_only_on_release() {
             assert_eq!(reactor.drag_manager.actor.transfer_preview_space(), None);
         }
 
+        reactor.handle_event(Event::ActiveDisplayChanged {
+            menu_bar_space: Some(source),
+            command_space: Some(source),
+        });
         window_server::set_window_under_cursor_override(Some(None));
         reactor.handle_event(Event::MouseReleased {
             button: MouseButton::Left,
             point: release,
         });
         window_server::set_window_under_cursor_override(None);
+        assert_eq!(reactor.workspace_command_space(), Some(expected));
         reactor.handle_event(snapshot(observed));
         assert_eq!(
             reactor.assigned_space_for_window_id(window),
@@ -2873,6 +2878,12 @@ fn modifier_cross_display_drop_follows_the_pointer_across_the_edge() {
     assert!(apps.requests().iter().any(|request| matches!(
         request, Request::SetWindowFrames(frames, ..) if frames.iter().any(|&(window, frame)| window == wid && frame.same_as(target))
     )));
+    reactor.handle_test_layout_command(LayoutCommand::ResizeWindowBy { amount: 0.2 });
+    let resized = laid_out_frame(&mut reactor, right, shared_right(), wid).unwrap();
+    assert!(
+        resized.size.width > target.size.width,
+        "the first resize after the drop must resize the destination tile: {target:?} -> {resized:?}"
+    );
     assert_eq!(reactor.state.windows.native_space(wid), Some(left));
     reactor.reconcile_authoritative_active_window_snapshot(vec![(wsid, Some(left))], false, &[]);
     window_server::set_window_spaces_override(wsid, None);
