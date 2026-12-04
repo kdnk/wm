@@ -745,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn scrolling_a_tile_across_a_shared_edge_preserves_native_width() {
+    fn scrolling_beside_another_display_tracks_the_swipe_at_fixed_widths() {
         let (mut apps, mut reactor) = test_context();
         let space = SpaceId::new(1);
         let screen = |x| CGRect::new(CGPoint::new(x, 0.), CGSize::new(1000., 1000.));
@@ -755,6 +755,7 @@ mod tests {
         ]));
         apps.make_app_and_settle(&mut reactor, 1, make_windows(4));
         let first = WindowId::new(1, 1);
+        let second = WindowId::new(1, 2);
         reactor.send_layout_event(crate::layout_engine::LayoutEvent::WindowFocused(space, first));
         apps.simulate_until_quiet(&mut reactor);
         let frame =
@@ -766,19 +767,27 @@ mod tests {
             })
             .collect();
         assert_eq!(frame(&reactor, first).origin.x, 0.);
+        let second_start = frame(&reactor, second).origin.x;
 
         let mut config = Config::default();
         config.settings.layout.scrolling.gestures.enabled = true;
         config.settings.layout.scrolling.animate = Some(false);
         let (_, _, motion) = begin(&mut reactor, &config, space);
-        motion.publish(sample(1, 200., 20));
-        reactor.gesture_tick();
-        for &(wid, width) in &windows {
+        for (distance, time) in [(50., 10), (150., 20)] {
+            motion.publish(sample(1, distance, time));
+            reactor.gesture_tick();
             assert_eq!(
-                frame(&reactor, wid).size.width,
-                width,
-                "tile {wid:?} during swipe"
+                frame(&reactor, second).origin.x,
+                second_start - distance,
+                "visible tiles must move before the swipe ends"
             );
+            for &(wid, width) in &windows {
+                assert_eq!(
+                    frame(&reactor, wid).size.width,
+                    width,
+                    "tile {wid:?} during swipe"
+                );
+            }
         }
 
         reactor.gesture_event(Lifecycle::End {

@@ -2919,7 +2919,7 @@ mod tests {
     }
 
     #[test]
-    fn swipe_keeps_tiles_at_a_shared_edge_until_the_snap_is_committed() {
+    fn shared_edge_swipes_move_visible_tiles_and_settle_at_the_projected_snap() {
         use crate::common::config::{ScrollingAlignment, ScrollingLayoutSettings};
         use crate::layout_engine::systems::ScrollingLayoutSystem;
 
@@ -2973,21 +2973,18 @@ mod tests {
             camera.presentation = prepare(&system);
             camera.sample(Instant::now());
             let written = collect_requests(&mut rx);
-            assert_animation_pos(&written[0], first, screen.origin);
-            assert_animation_pos(&written[1], second, CGPoint::new(2747., -1859.));
+            assert_animation_pos(&written[0], first, CGPoint::new(4426., -1859.));
+            assert_animation_pos(&written[1], second, CGPoint::new(2747. - delta, -1859.));
 
             let release = system.end_viewport_gesture(layout, time, true).unwrap();
             assert_eq!(release.offset, snapped_offset);
             camera.presentation = prepare(&system);
             let released = camera.presentation.snapshot(Instant::now()).timestamp;
-            for elapsed in [0, 20, 60, 2000] {
-                camera.sample(released + Duration::from_millis(elapsed));
-                if snapped_offset == 0. {
-                    assert_eq!(camera.windows[0].frame.origin, screen.origin);
-                    assert_eq!(camera.windows[1].frame.origin.x, 2747.);
-                }
-            }
-            if snapped_offset != 0. {
+            camera.sample(released + Duration::from_secs(2));
+            if snapped_offset == 0. {
+                assert_eq!(camera.windows[0].frame.origin, screen.origin);
+                assert_eq!(camera.windows[1].frame.origin.x, 2747.);
+            } else {
                 assert_eq!(camera.windows[0].frame.origin.x, 4426.);
                 assert_eq!(camera.windows[1].frame.origin.x, 1067.);
             }

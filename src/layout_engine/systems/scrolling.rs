@@ -361,20 +361,10 @@ impl ViewportPresentation {
             )
         };
         let (lower, upper) = self.bounds;
-        let start = self.motion.lock().start_offset;
-        // Keep the visible tiles clear of neighboring displays until the swipe commits.
-        let lower = (start - clearance(Direction::Right, start))
-            .max(lower - clearance(Direction::Right, lower))
-            .min(start);
-        let upper = (start + clearance(Direction::Left, start))
-            .min(upper + clearance(Direction::Left, upper))
-            .max(start);
-        self.gesture_bounds = if self.gesturing() {
-            Some((lower, upper))
-        } else {
-            let target = self.target();
-            Some((lower.min(target), upper.max(target)))
-        };
+        self.gesture_bounds = Some((
+            lower - clearance(Direction::Right, lower),
+            upper + clearance(Direction::Left, upper),
+        ));
     }
 
     pub fn constrain_native_motion(&self, offset: f64, velocity: f64) -> (f64, f64) {
@@ -686,10 +676,9 @@ impl Geometry {
     }
 }
 
-/// Recent camera deltas and the viewport position at the start of the gesture.
+/// Recent camera deltas in pixels, independent of viewport rebasing.
 #[derive(Clone, Debug, Default)]
 struct MotionHistory {
-    start_offset: f64,
     samples: VecDeque<(Duration, f64)>,
     visual_samples: VecDeque<(Duration, f64)>,
     raw_overscroll: f64,
@@ -698,7 +687,6 @@ struct MotionHistory {
 }
 impl MotionHistory {
     fn begin(&mut self, offset: &mut f64, bounds: (f64, f64), width: f64) {
-        self.start_offset = *offset;
         self.samples.clear();
         self.samples.reserve(64);
         self.visual_samples.clear();
@@ -1030,11 +1018,6 @@ impl LayoutState {
         self.columns.iter().flat_map(|c| c.windows.iter().copied()).collect()
     }
 
-    fn rebase_viewport(&mut self, delta: f64) {
-        self.viewport.rebase(delta);
-        self.motion.start_offset += delta;
-    }
-
     fn activate(&mut self, wid: WindowId) -> bool {
         let Some((col, row)) = self.locate(wid) else {
             return false;
@@ -1103,7 +1086,7 @@ impl LayoutState {
             && let Some(column) = self.geometry.as_ref().unwrap().column(bookmark.column)
         {
             let old = self.viewport.offset();
-            self.rebase_viewport(column.world_x + bookmark.relative_offset - old);
+            self.viewport.rebase(column.world_x + bookmark.relative_offset - old);
         }
         self.reconcile_camera_bounds();
         self.reconcile_restored_view(settings);
@@ -1168,9 +1151,8 @@ impl LayoutState {
             && column.is_some_and(|col| col.id == bookmark.column)
             && let Some(column) = g.column(bookmark.column)
         {
-            self.rebase_viewport(
-                column.world_x + bookmark.relative_offset - self.viewport.offset(),
-            );
+            self.viewport
+                .rebase(column.world_x + bookmark.relative_offset - self.viewport.offset());
         }
     }
 
@@ -1280,7 +1262,7 @@ impl LayoutState {
             if let (Some(old_x), Some(new)) =
                 (old_x, anchor.and_then(|id| self.geometry.as_ref()?.column(id)))
             {
-                self.rebase_viewport(new.world_x - old_x);
+                self.viewport.rebase(new.world_x - old_x);
             }
             self.reconcile_restored_view(settings);
         }
