@@ -278,7 +278,7 @@ pub(crate) struct ViewportPresentation {
     viewport: Viewport,
     motion: Arc<Mutex<MotionHistory>>,
     bounds: (f64, f64),
-    overscroll_limits: Option<(f64, f64)>,
+    gesture_bounds: Option<(f64, f64)>,
     width: f64,
     tiling: CGRect,
     screen: CGRect,
@@ -345,31 +345,40 @@ impl ViewportPresentation {
         }
     }
 
-    pub fn constrain_overscroll(
+    pub fn prepare_gesture_bounds(
         &mut self,
         bounds: ScrollingDisplayBounds,
         frames: impl Iterator<Item = CGRect> + Clone,
         scale: f64,
     ) {
-        // Moving the camera past a resting edge moves the tiles toward the opposite edge.
+        let clearance = |direction, offset| {
+            bounds.overscroll_clearance(
+                direction,
+                frames
+                    .clone()
+                    .map(|frame| translate_frame(frame, offset, self.tiling, self.screen, true)),
+                scale,
+            )
+        };
         let (lower, upper) = self.bounds;
-        let right = bounds.overscroll_clearance(
-            Direction::Right,
-            frames
-                .clone()
-                .map(|frame| translate_frame(frame, lower, self.tiling, self.screen, true)),
-            scale,
-        );
-        let left = bounds.overscroll_clearance(
-            Direction::Left,
-            frames.map(|frame| translate_frame(frame, upper, self.tiling, self.screen, true)),
-            scale,
-        );
-        self.overscroll_limits = Some((lower - right, upper + left));
+        let start = self.motion.lock().start_offset;
+        // Keep the visible tiles clear of neighboring displays until the swipe commits.
+        let lower = (start - clearance(Direction::Right, start))
+            .max(lower - clearance(Direction::Right, lower))
+            .min(start);
+        let upper = (start + clearance(Direction::Left, start))
+            .min(upper + clearance(Direction::Left, upper))
+            .max(start);
+        self.gesture_bounds = if self.gesturing() {
+            Some((lower, upper))
+        } else {
+            let target = self.target();
+            Some((lower.min(target), upper.max(target)))
+        };
     }
 
-    pub fn constrain_overscroll_motion(&self, offset: f64, velocity: f64) -> (f64, f64) {
-        if let Some((lower, upper)) = self.overscroll_limits {
+    pub fn constrain_native_motion(&self, offset: f64, velocity: f64) -> (f64, f64) {
+        if let Some((lower, upper)) = self.gesture_bounds {
             let bounded = offset.clamp(lower, upper);
             if bounded != offset
                 || (offset == lower && velocity < 0.0)
@@ -394,13 +403,16 @@ impl ViewportPresentation {
     }
 
     pub fn snapshot(&self, now: Instant) -> PresentedViewport {
+        let velocity = match &self.viewport {
+            Viewport::Animation(s) => s.current_velocity,
+            _ => 0.0,
+        };
+        let (rendered_offset, velocity) =
+            self.constrain_native_motion(self.rendered_offset(), velocity);
         PresentedViewport {
             offset: self.offset(),
-            rendered_offset: self.rendered_offset(),
-            velocity: match &self.viewport {
-                Viewport::Animation(s) => s.current_velocity,
-                _ => 0.0,
-            },
+            rendered_offset,
+            velocity,
             target: self.target(),
             gesturing: self.gesturing(),
             timestamp: now,
@@ -674,9 +686,10 @@ impl Geometry {
     }
 }
 
-/// Recent camera deltas in pixels, independent of viewport rebasing.
+/// Recent camera deltas and the viewport position at the start of the gesture.
 #[derive(Clone, Debug, Default)]
 struct MotionHistory {
+    start_offset: f64,
     samples: VecDeque<(Duration, f64)>,
     visual_samples: VecDeque<(Duration, f64)>,
     raw_overscroll: f64,
@@ -685,6 +698,7 @@ struct MotionHistory {
 }
 impl MotionHistory {
     fn begin(&mut self, offset: &mut f64, bounds: (f64, f64), width: f64) {
+        self.start_offset = *offset;
         self.samples.clear();
         self.samples.reserve(64);
         self.visual_samples.clear();
@@ -1016,6 +1030,11 @@ impl LayoutState {
         self.columns.iter().flat_map(|c| c.windows.iter().copied()).collect()
     }
 
+    fn rebase_viewport(&mut self, delta: f64) {
+        self.viewport.rebase(delta);
+        self.motion.start_offset += delta;
+    }
+
     fn activate(&mut self, wid: WindowId) -> bool {
         let Some((col, row)) = self.locate(wid) else {
             return false;
@@ -1084,7 +1103,7 @@ impl LayoutState {
             && let Some(column) = self.geometry.as_ref().unwrap().column(bookmark.column)
         {
             let old = self.viewport.offset();
-            self.viewport.rebase(column.world_x + bookmark.relative_offset - old);
+            self.rebase_viewport(column.world_x + bookmark.relative_offset - old);
         }
         self.reconcile_camera_bounds();
         self.reconcile_restored_view(settings);
@@ -1149,8 +1168,9 @@ impl LayoutState {
             && column.is_some_and(|col| col.id == bookmark.column)
             && let Some(column) = g.column(bookmark.column)
         {
-            self.viewport
-                .rebase(column.world_x + bookmark.relative_offset - self.viewport.offset());
+            self.rebase_viewport(
+                column.world_x + bookmark.relative_offset - self.viewport.offset(),
+            );
         }
     }
 
@@ -1260,7 +1280,7 @@ impl LayoutState {
             if let (Some(old_x), Some(new)) =
                 (old_x, anchor.and_then(|id| self.geometry.as_ref()?.column(id)))
             {
-                self.viewport.rebase(new.world_x - old_x);
+                self.rebase_viewport(new.world_x - old_x);
             }
             self.reconcile_restored_view(settings);
         }
@@ -1554,7 +1574,7 @@ impl ScrollingLayoutSystem {
             viewport: state.viewport.clone(),
             motion: Arc::new(Mutex::new(motion)),
             bounds: g.bounds,
-            overscroll_limits: None,
+            gesture_bounds: None,
             width: g.tiling.size.width,
             tiling: g.tiling,
             screen: g.screen,

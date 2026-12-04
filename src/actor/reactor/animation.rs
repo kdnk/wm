@@ -436,7 +436,7 @@ fn stage_windows(windows: &mut [PresentedWindow], sample: Sample<'_>, frames: &m
 
 impl CameraAnimation {
     fn native_viewport_motion(&self, now: Instant) -> (f64, f64) {
-        self.presentation.constrain_overscroll_motion(
+        self.presentation.constrain_native_motion(
             self.presentation.rendered_offset(),
             self.presentation.position_velocity(now).1,
         )
@@ -540,7 +540,7 @@ impl CameraAnimation {
         if self.animate && self.gesture.is_none() && !self.presentation.animated() {
             let (from, velocity) = if let Some(old) = &previous {
                 let (from, velocity) = old.presentation.position_velocity(now);
-                let (from, velocity) = old.presentation.constrain_overscroll_motion(from, velocity);
+                let (from, velocity) = old.presentation.constrain_native_motion(from, velocity);
                 // Continue in the semantic viewport's rebased coordinates.
                 (
                     from + self.presentation.offset() - old.presentation.offset(),
@@ -916,7 +916,7 @@ impl Reactor {
                     && (presentation.gesturing() || (session.released && presentation.animated()))
             })
         {
-            presentation.constrain_overscroll(
+            presentation.prepare_gesture_bounds(
                 bounds,
                 windows.iter().filter(|window| !window.fixed).map(|window| window.to),
                 scale,
@@ -2884,7 +2884,7 @@ mod tests {
             let scale = camera.scale;
             let prepare = |system: &ScrollingLayoutSystem| {
                 let (mut presentation, frames) = system.presentation(layout).unwrap();
-                presentation.constrain_overscroll(
+                presentation.prepare_gesture_bounds(
                     bounds,
                     frames.into_iter().map(|(_, frame, _)| frame),
                     scale,
@@ -2915,6 +2915,82 @@ mod tests {
             }
             assert_eq!(camera.windows[0].frame, rest);
             assert!(!camera.active);
+        }
+    }
+
+    #[test]
+    fn swipe_keeps_tiles_at_a_shared_edge_until_the_snap_is_committed() {
+        use crate::common::config::{ScrollingAlignment, ScrollingLayoutSettings};
+        use crate::layout_engine::systems::ScrollingLayoutSystem;
+
+        let screen = rect(1067., -1859., 3360., 1859.);
+        let bounds = super::super::managers::ScrollingDisplayBounds::for_screen(screen, &[
+            screen,
+            rect(-2293., -1859., 3360., 1859.),
+        ])
+        .unwrap();
+        let first = WindowId::new(1, 1);
+        let second = WindowId::new(1, 2);
+        for (delta, snapped_offset) in [(298., 0.), (1250., 1680.)] {
+            let (handle, mut rx) = AppThreadHandle::channel();
+            let mut system = ScrollingLayoutSystem::new(&ScrollingLayoutSettings {
+                alignment: ScrollingAlignment::Left,
+                column_width_ratio: 0.5,
+                preserve_window_sizes: false,
+                ..Default::default()
+            });
+            let layout = system.create_layout();
+            for index in 1..=3 {
+                system.add_window_after_selection(layout, WindowId::new(1, index));
+            }
+            system.select_window(layout, first);
+            system.prepare_layout(layout, screen, &Default::default(), &Default::default());
+            let (presentation, world) = system.presentation(layout).unwrap();
+            let mut camera = motion_camera(&handle, screen, screen);
+            camera.bound = Some(bounds);
+            camera.windows = world
+                .iter()
+                .map(|&(wid, frame, fixed)| {
+                    let rest = bounds.place_tile(presentation.target_frame(frame, fixed, 1.));
+                    let mut window = motion_camera(&handle, rest, frame).windows.pop().unwrap();
+                    window.wid = wid;
+                    window
+                })
+                .collect();
+            let scale = camera.scale;
+            let prepare = |system: &ScrollingLayoutSystem| {
+                let (mut presentation, _) = system.presentation(layout).unwrap();
+                presentation.prepare_gesture_bounds(
+                    bounds,
+                    world.iter().map(|(_, frame, _)| *frame),
+                    scale,
+                );
+                presentation
+            };
+            let time = Duration::from_millis(20);
+            assert!(system.begin_viewport_gesture(layout, Instant::now()));
+            system.update_viewport_gesture(layout, delta, time);
+            camera.presentation = prepare(&system);
+            camera.sample(Instant::now());
+            let written = collect_requests(&mut rx);
+            assert_animation_pos(&written[0], first, screen.origin);
+            assert_animation_pos(&written[1], second, CGPoint::new(2747., -1859.));
+
+            let release = system.end_viewport_gesture(layout, time, true).unwrap();
+            assert_eq!(release.offset, snapped_offset);
+            camera.presentation = prepare(&system);
+            let released = camera.presentation.snapshot(Instant::now()).timestamp;
+            for elapsed in [0, 20, 60, 2000] {
+                camera.sample(released + Duration::from_millis(elapsed));
+                if snapped_offset == 0. {
+                    assert_eq!(camera.windows[0].frame.origin, screen.origin);
+                    assert_eq!(camera.windows[1].frame.origin.x, 2747.);
+                }
+            }
+            if snapped_offset != 0. {
+                assert_eq!(camera.windows[0].frame.origin.x, 4426.);
+                assert_eq!(camera.windows[1].frame.origin.x, 1067.);
+            }
         }
     }
 
