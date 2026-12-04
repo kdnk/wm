@@ -6380,6 +6380,28 @@ fn animated_layout_handles_windows_without_server_ids() {
 }
 
 #[test]
+fn moving_a_window_right_chooses_the_display_beside_it() {
+    let (_apps, mut reactor, source, right) = two_displays(Default::default());
+    let above = SpaceId::new(3);
+    reactor.handle_event(space_state_event(
+        vec![
+            shared_left(),
+            shared_right(),
+            CGRect::new(CGPoint::new(800., -900.), CGSize::new(1000., 900.)),
+        ],
+        vec![Some(source), Some(right), Some(above)],
+    ));
+    let moved = WindowId::new(1, 1);
+    reactor.handle_event(Event::Command(Command::Reactor(
+        ReactorCommand::MoveWindowToDisplay {
+            selector: DisplaySelector::Direction(Direction::Right),
+            window_id: None,
+        },
+    )));
+    assert_eq!(reactor.assigned_space_for_window_id(moved), Some(right));
+}
+
+#[test]
 fn display_index_selector_uses_physical_left_to_right_order() {
     let mut reactor = test_reactor();
     let right = CGRect::new(CGPoint::new(200000., 0.), CGSize::new(1000., 1000.));
