@@ -71,6 +71,11 @@ as its parent, preserving their offset.
 
 Stop other window managers and grant wm Accessibility access.
 
+To keep a window visible as it scrolls past an edge shared with another display,
+grant wm Screen Recording access in System Settings. When macOS can no longer
+show the real window on its display, wm draws a live preview of the remaining
+portion. Click the preview to bring the real window back into view.
+
 ```sh
 wm service install
 wm service start

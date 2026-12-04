@@ -140,6 +140,33 @@ fn active_menu_windows(_mode: LayoutMode, animated: bool) -> (Apps, Reactor, Spa
 }
 
 #[test]
+fn clicking_an_already_selected_window_reveals_it_after_scrolling() {
+    let (mut apps, mut reactor, space) = active_menu_windows(LayoutMode::Scrolling, false);
+    let engine = &reactor.layout_manager.layout_engine;
+    let (workspace, layout) = engine.workspaces().active_layout_for_space(space).unwrap();
+    let target = engine.workspaces()[workspace].layout_system.all_windows_in_layout(layout)[0];
+    reactor.handle_event(Event::RevealWindow(target));
+    apps.simulate_until_quiet(&mut reactor);
+    let frame = |reactor: &mut Reactor| {
+        LayoutManager::calculate_layout(reactor, Some(space))[0]
+            .1
+            .iter()
+            .find(|(wid, _)| *wid == target)
+            .unwrap()
+            .1
+    };
+    reactor.handle_event(Event::MenuBarLayoutCommand {
+        space,
+        command: layout::LayoutCommand::ScrollStrip { delta: 0.75 },
+    });
+    let scrolled = frame(&mut reactor);
+    assert!(scrolled.origin.x < 0., "{scrolled:?}");
+    reactor.handle_event(Event::RevealWindow(target));
+    let revealed = frame(&mut reactor);
+    assert!(revealed.origin.x >= 0. && revealed.max().x <= 1000.);
+}
+
+#[test]
 fn menu_column_icon_click_warps_to_revealed_window_and_repeated_click_still_warps() {
     for mode in [LayoutMode::Scrolling] {
         for animated in [false, true] {
@@ -157,7 +184,7 @@ fn menu_column_icon_click_warps_to_revealed_window_and_repeated_click_still_warp
                 let (raise_tx, mut raise_rx) = crate::actor::channel();
                 reactor.communication_manager.raise_manager_tx = raise_tx;
                 for _ in 0..2 {
-                    reactor.handle_event(Event::MenuBarFocusWindow(target));
+                    reactor.handle_event(Event::RevealWindow(target));
                     let warps: Vec<_> = std::iter::from_fn(|| input_rx.try_recv().ok())
                         .filter_map(|(_, request)| match request {
                             input::Request::Warp(point) => Some(point),
@@ -198,7 +225,7 @@ fn explicit_focus_transition_ignores_passing_windows_until_motion_finishes() {
     let target = WindowId::new(1, 1);
     for mouse_follows_focus in [true, false] {
         for (request, destination) in [
-            (Event::MenuBarFocusWindow(target), target),
+            (Event::RevealWindow(target), target),
             (
                 Event::Command(Command::Reactor(ReactorCommand::FocusWindow {
                     window_id: target.into(),
@@ -284,7 +311,7 @@ fn menu_focus_transition_rejects_motion_queued_before_completion() {
     reactor.communication_manager.input_tx = Some(input_tx);
     let (raise_tx, mut raise_rx) = crate::actor::channel();
     reactor.communication_manager.raise_manager_tx = raise_tx;
-    reactor.handle_event(Event::MenuBarFocusWindow(target));
+    reactor.handle_event(Event::RevealWindow(target));
     let mut camera = animation_rx
         .commands
         .try_iter()
@@ -345,7 +372,7 @@ fn menu_focus_transition_survives_retarget_and_releases_on_cancellation() {
     let (raise_tx, mut raise_rx) = crate::actor::channel();
     reactor.communication_manager.raise_manager_tx = raise_tx;
     let old_hover = reactor.mouse_raise_token.clone();
-    reactor.handle_event(Event::MenuBarFocusWindow(target));
+    reactor.handle_event(Event::RevealWindow(target));
     assert!(
         old_hover.is_cancelled(),
         "focus travel must revoke older hover work"
@@ -358,7 +385,7 @@ fn menu_focus_transition_survives_retarget_and_releases_on_cancellation() {
             _ => None,
         })
         .unwrap();
-    reactor.handle_event(Event::MenuBarFocusWindow(retarget));
+    reactor.handle_event(Event::RevealWindow(retarget));
     old_camera.sample(Instant::now() + Duration::from_secs(1));
     reactor.handle_loop_event(Event::CameraFinished);
     while raise_rx.try_recv().is_ok() {}
@@ -406,7 +433,7 @@ fn menu_focus_transition_has_no_cooldown_when_animation_is_disabled() {
         reactor.animation_tx = Some(animation_tx);
         let (input_tx, _input_rx) = crate::actor::channel();
         reactor.communication_manager.input_tx = Some(input_tx);
-        reactor.handle_event(Event::MenuBarFocusWindow(target));
+        reactor.handle_event(Event::RevealWindow(target));
         let mut camera = animation_rx
             .commands
             .try_iter()
@@ -460,7 +487,7 @@ fn menu_column_stale_icon_click_does_not_focus_or_warp() {
         reactor.communication_manager.input_tx = Some(input_tx);
         let (raise_tx, mut raise_rx) = crate::actor::channel();
         reactor.communication_manager.raise_manager_tx = raise_tx;
-        reactor.handle_event(Event::MenuBarFocusWindow(target));
+        reactor.handle_event(Event::RevealWindow(target));
         assert!(input_rx.try_recv().is_err());
         assert!(raise_rx.try_recv().is_err());
         assert_eq!(reactor.layout_manager.layout_engine.focused_window(), focus);

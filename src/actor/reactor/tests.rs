@@ -14280,7 +14280,7 @@ fn explicit_focus_after_hover_follows_the_pointer() {
             raise_manager::Event::MouseRaiseRequest(..)
         ));
         if menu {
-            reactor.handle_event(Event::MenuBarFocusWindow(target));
+            reactor.handle_event(Event::RevealWindow(target));
         } else {
             reactor.handle_event(Event::Command(Command::Reactor(ReactorCommand::FocusWindow {
                 window_id: target.into(),

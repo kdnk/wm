@@ -333,7 +333,7 @@ impl Menu {
                 .reactor_tx
                 .send(reactor::Event::MenuBarRestoreLayout { space, path, scope, source }),
             MenuAction::FocusWindow(window) => {
-                self.reactor_tx.send(reactor::Event::MenuBarFocusWindow(window));
+                self.reactor_tx.send(reactor::Event::RevealWindow(window));
             }
             MenuAction::NextWorkspace => {
                 self.send_layout_command(LayoutCommand::NextWorkspace(None));

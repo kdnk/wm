@@ -2,6 +2,8 @@
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use wm_protocol::Direction;
 
+use crate::sys::geometry::CGRectExt;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HideCorner {
     BottomLeft,
@@ -25,6 +27,11 @@ pub(crate) struct ScrollingDisplayBounds {
     screen: CGRect,
     left: bool,
     right: bool,
+}
+
+pub(crate) enum TilePreview {
+    Warm,
+    Visible(CGRect),
 }
 
 impl ScrollingDisplayBounds {
@@ -82,6 +89,37 @@ impl ScrollingDisplayBounds {
             (true, false) => self.is_parked_right(frame),
             (false, true) => self.is_parked_left(frame),
             _ => false,
+        }
+    }
+
+    pub(crate) fn tile_preview(self, logical: CGRect, in_motion: bool) -> Option<TilePreview> {
+        let (at_seam, offscreen_distance) = match (self.left, self.right) {
+            (true, false) => (
+                logical.min().x <= self.screen.min().x,
+                self.screen.min().x - logical.max().x,
+            ),
+            (false, true) => (
+                logical.max().x >= self.screen.max().x,
+                logical.min().x - self.screen.max().x,
+            ),
+            _ => return None,
+        };
+        if !at_seam
+            || logical.max().y <= self.screen.min().y
+            || logical.min().y >= self.screen.max().y
+        {
+            return None;
+        }
+        let clip = self.screen.intersection(&logical);
+        if clip.is_empty() {
+            // Start a parked window's stream just before the first pixel enters.
+            let lead = (logical.size.width / 2.).min(64.);
+            return (in_motion && offscreen_distance <= lead).then_some(TilePreview::Warm);
+        }
+        if self.is_parked_at_only_free_edge(self.place_tile(logical)) {
+            Some(TilePreview::Visible(clip))
+        } else {
+            in_motion.then_some(TilePreview::Warm)
         }
     }
 

@@ -571,6 +571,13 @@ impl LayoutManager {
                     reactor, space, &layout, is_resize, skip_wid, true,
                 );
             }
+            if force_frames
+                || instant
+                || switch_dispatched
+                || reactor.workspace_switch_manager.active_workspace_switch.is_some()
+            {
+                reactor.publish_static_previews(space, skip_wid);
+            }
             if let Some(window) = reactor.workspace_switch_manager.pending_focus_mouse_warp
                 && reactor.workspace_switch_manager.pending_display_warp.is_none()
                 && reactor.layout_manager.layout_engine.active_layout_mode_at(space)

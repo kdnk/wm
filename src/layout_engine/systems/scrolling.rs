@@ -432,16 +432,27 @@ impl ViewportPresentation {
         self.frame_at_offset(frame, fixed, scale, self.target())
     }
 
-    pub fn frame_at_offset(
-        &self,
-        mut frame: CGRect,
-        fixed: bool,
-        scale: f64,
-        offset: f64,
-    ) -> CGRect {
-        if !fixed {
-            frame = translate_frame(frame, offset, self.tiling, self.screen, true);
-        }
+    pub fn frame_at_offset(&self, frame: CGRect, fixed: bool, scale: f64, offset: f64) -> CGRect {
+        let frame = if fixed {
+            frame
+        } else {
+            translate_frame(frame, offset, self.tiling, self.screen, true)
+        };
+        Self::round_origin(frame, scale)
+    }
+
+    pub(crate) fn logical_frame_at_offset(&self, frame: CGRect, scale: f64, offset: f64) -> CGRect {
+        Self::round_origin(
+            translate_frame(frame, offset, self.tiling, self.screen, false),
+            scale,
+        )
+    }
+
+    pub(crate) fn logical_layout_frame(&self, frame: CGRect) -> CGRect {
+        self.logical_frame_at_offset(frame, 1., self.viewport.offset())
+    }
+
+    fn round_origin(mut frame: CGRect, scale: f64) -> CGRect {
         frame.origin.x = (frame.origin.x * scale).round() / scale;
         frame.origin.y = (frame.origin.y * scale).round() / scale;
         frame
@@ -1793,6 +1804,15 @@ impl ScrollingLayoutSystem {
     pub fn snap_to_nearest_column(&mut self, layout: LayoutId) -> Option<WindowId> {
         let offset = self.layouts.get(layout)?.viewport.offset();
         self.settle(layout, offset, 0.0, false).map(|release| release.window)
+    }
+
+    pub(crate) fn reveal_selected_column(&mut self, layout: LayoutId) -> bool {
+        let Some(state) = self.layouts.get_mut(layout) else {
+            return false;
+        };
+        let previous = state.viewport.target_offset();
+        state.reveal(&self.settings);
+        state.viewport.target_offset() != previous
     }
 
     pub fn center_selected_column(&mut self, layout: LayoutId) {

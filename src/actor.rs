@@ -16,6 +16,7 @@ pub mod notification_center;
 pub mod process;
 pub mod raise_manager;
 pub mod reactor;
+pub mod scrolling_preview;
 pub mod spaces;
 pub mod stack_line;
 pub mod window_borders;

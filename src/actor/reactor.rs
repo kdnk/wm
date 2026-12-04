@@ -263,7 +263,7 @@ pub struct OverviewTarget {
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Event {
     #[serde(skip)]
-    MenuBarFocusWindow(WindowId),
+    RevealWindow(WindowId),
     #[serde(skip)]
     MenuBarReorderColumn(crate::layout_engine::ColumnReorderRequest),
     #[serde(skip)]
@@ -544,6 +544,7 @@ pub struct Reactor {
     active_spaces: HashSet<SpaceId>,
     startup_ready: Option<oneshot::Sender<()>>,
     borders_tx: Option<actor::window_borders::Publisher>,
+    preview_tx: Option<actor::scrolling_preview::Publisher>,
     pub animation_tx: Option<AnimationSender>,
     viewport_gesture: Option<gesture::ViewportSession>,
     presentations: HashMap<SpaceId, animation::ViewportHandle>,
@@ -569,6 +570,7 @@ impl Reactor {
         menu_tx: menu_bar::Sender,
         stack_line_tx: stack_line::Sender,
         borders_tx: actor::window_borders::Publisher,
+        preview_tx: actor::scrolling_preview::Publisher,
         window_notify: Option<(crate::actor::window_notify::Sender, WindowTxStore)>,
         one_space: bool,
         native_motion_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -586,6 +588,7 @@ impl Reactor {
         );
         reactor.startup_ready = Some(ready_tx);
         reactor.borders_tx = Some(borders_tx);
+        reactor.preview_tx = Some(preview_tx);
         reactor.drag_manager.native_motion_active = native_motion_active;
         reactor.communication_manager.input_tx = Some(input_tx);
         reactor.menu_manager.menu_tx = Some(menu_tx);
@@ -700,6 +703,7 @@ impl Reactor {
             active_spaces: HashSet::default(),
             startup_ready: None,
             borders_tx: None,
+            preview_tx: None,
             animation_tx: None,
             viewport_gesture: None,
             presentations: HashMap::default(),
@@ -1786,7 +1790,7 @@ impl Reactor {
 
         if matches!(
             &event,
-            Event::Command(_) | Event::KeyboardInput | Event::MenuBarFocusWindow(_)
+            Event::Command(_) | Event::KeyboardInput | Event::RevealWindow(_)
         ) {
             self.pointer_focus_intent = None;
             self.hover_focus_intents.clear();
@@ -1807,7 +1811,7 @@ impl Reactor {
         }
 
         match event {
-            Event::MenuBarFocusWindow(window) => {
+            Event::RevealWindow(window) => {
                 let Some(space) = self.best_space_for_window_id(window) else {
                     return Ok(EventOutcome::no_change());
                 };
@@ -1824,7 +1828,10 @@ impl Reactor {
                 }
                 self.suppress_auto_workspace_switch_until_input = false;
                 self.workspace_switch_manager.pending_focus_mouse_warp = Some(window);
-                return command_workflow::handle_command_reactor_focus_window(
+                if self.viewport_gesture.as_ref().is_some_and(|s| s.context.space == space) {
+                    self.gesture_event(actor::gesture::Lifecycle::Reset);
+                }
+                let mut outcome = command_workflow::handle_command_reactor_focus_window(
                     &self.state,
                     &self.app_manager,
                     command_workflow::FocusWindowPayload {
@@ -1833,7 +1840,19 @@ impl Reactor {
                         resolved_space: Some(space),
                         space_is_active: true,
                     },
-                );
+                )?;
+                let engine = &mut self.layout_manager.layout_engine;
+                if engine.selected_window(space) == Some(window)
+                    && let Some((workspace, layout)) =
+                        engine.workspaces().active_layout_for_space(space)
+                    && let layout::LayoutSystemKind::Scrolling(system) =
+                        &mut engine.workspaces_mut()[workspace].layout_system
+                    && system.reveal_selected_column(layout)
+                {
+                    outcome.arrange.passes = 1;
+                    outcome.arrange.space_scope = Some(space);
+                }
+                return Ok(outcome);
             }
             Event::MenuBarReorderColumn(request) => {
                 let space = request.space;
