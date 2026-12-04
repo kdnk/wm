@@ -7378,8 +7378,7 @@ impl Reactor {
         CGRect::new(origin, frame.size)
     }
 
-    /// macOS moves its active display with the key window only later; until then the
-    /// next command would act on the display move-node just carried the window off.
+    /// macOS can still report the previous active display when the next command arrives.
     fn follow_focused_window_to_its_display(&mut self, previous_space: Option<SpaceId>) {
         let Some(space) = self
             .layout_manager

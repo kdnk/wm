@@ -182,6 +182,9 @@ pub fn handle_mouse_up(
             reactor.request_window_transfer(window, space, None)
         };
         outcome.absorb(placement);
+        if source.is_some_and(|source| source != space) {
+            reactor.follow_focused_window_to_its_display(source);
+        }
         reactor.request_space_snapshot();
         return Ok(outcome.with_arrange_passes(1));
     }
