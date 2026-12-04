@@ -102,15 +102,11 @@ impl Observer {
                     if let Some(target) = scene.windows.get(&id)
                         && window.alpha() > 0.0
                     {
-                        let visible = border_on_screen(target.screen, frame);
-                        if !visible && target.dialog_parent.is_none() {
-                            continue;
-                        }
                         targets.push(BorderTarget {
                             window: id,
                             frame,
                             dialog_parent: target.dialog_parent,
-                            visible,
+                            visible: border_on_screen(target.screen, frame),
                         });
                     }
                 }

@@ -279,6 +279,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("PASS native hit testing through the outline and its center");
 
+    let space = wm::sys::window_server::window_space(first_id).ok_or("missing tile space")?;
+    let tile_border = |tile: CGRect| {
+        let ids = wm::sys::window_server::space_window_list_for_connection(
+            &[space.get()],
+            cgs::compositor::main_connection() as u32,
+            false,
+        );
+        let ids: Vec<_> = ids.into_iter().map(WindowServerId).collect();
+        let query = WindowIterator::new(&ids)?;
+        while let Some(window) = query.advance() {
+            if window.pid() == std::process::id() as i32
+                && window.bounds().origin.x == tile.origin.x - settings.width
+                && window.alpha() > 0.
+            {
+                return Some(window.window_id());
+            }
+        }
+        None
+    };
+    let mut border_ids = std::collections::BTreeSet::from([
+        tile_border(left()).ok_or("missing visible tile border")?
+    ]);
+    for _ in 0..5 {
+        targets[0].visible = false;
+        borders.sync(&targets, Some(second_id), &settings, true);
+        check_screen("the parked tile outline is hidden", &[(127, BLACK)])?;
+        targets[0].visible = true;
+        borders.sync(&targets, Some(second_id), &settings, false);
+        check_screen("the returning tile has its inactive color", &[(127, INACTIVE)])?;
+        border_ids.insert(tile_border(left()).ok_or("missing returning tile border")?);
+    }
+    assert_eq!(
+        border_ids.len(),
+        1,
+        "five swipe reversals used border IDs {border_ids:?}"
+    );
+    println!("PASS five tile reversals reused one native border window");
+
+    let right_border = tile_border(right()).ok_or("missing right tile border")?;
+    targets[1].visible = false;
+    borders.sync(&targets, Some(first_id), &settings, false);
+    targets[0].visible = false;
+    borders.sync(&targets, Some(first_id), &settings, false);
+    targets[0].visible = true;
+    targets[1].visible = true;
+    borders.sync(&targets, Some(first_id), &settings, false);
+    assert!(border_ids.contains(&tile_border(left()).ok_or("missing left tile border")?));
+    assert_ne!(
+        tile_border(right()).ok_or("missing right tile border")?,
+        right_border
+    );
+    println!("PASS only the most recently parked tile retained its outline");
+
     command("overlap")?;
     targets[1].frame =
         observed_frame(&mut events, second_id, KnownCGSEvent::WindowMoved, overlap())?;

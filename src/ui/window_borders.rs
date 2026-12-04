@@ -47,6 +47,7 @@ impl WindowBorders {
             Vec::new()
         };
         let mut retained = HashSet::default();
+        let mut parked_tile = None;
         for &BorderTarget {
             window: target,
             frame,
@@ -55,11 +56,16 @@ impl WindowBorders {
         } in targets
         {
             if !visible {
-                if dialog_parent.is_some()
-                    && let Some(border) = self.borders.get_mut(&target)
-                    && border.hide().is_ok()
-                {
-                    retained.insert(target);
+                let Some(border) = self.borders.get_mut(&target) else {
+                    continue;
+                };
+                let just_parked = border.shown;
+                if border.hide().is_ok() {
+                    if dialog_parent.is_some() {
+                        retained.insert(target);
+                    } else if just_parked || parked_tile.is_none() {
+                        parked_tile = Some(target);
+                    }
                 }
                 continue;
             }
@@ -88,7 +94,8 @@ impl WindowBorders {
                 retained.insert(target);
             }
         }
-        self.borders.retain(|target, _| retained.contains(target));
+        self.borders
+            .retain(|target, _| Some(*target) == parked_tile || retained.contains(target));
     }
 
     fn can_raise_dialog_border(
@@ -244,7 +251,8 @@ impl Border {
         style: BorderStyle,
         reorder: bool,
     ) -> Result<(), CgsWindowError> {
-        if !self.shown || style.frame != self.style.frame {
+        let revealing = !self.shown;
+        if revealing || style.frame != self.style.frame {
             let tx = WindowTransaction::new()?;
             if style.frame.size == self.style.frame.size {
                 tx.move_window(&self.window, style.frame.origin);
@@ -255,7 +263,7 @@ impl Border {
                 with_disabled_actions(|| self.layer.setBounds(bounds));
                 self.surface.flush();
             }
-            if !self.shown {
+            if revealing {
                 tx.set_alpha(&self.window, 1.0);
             }
             tx.commit();
@@ -267,7 +275,7 @@ impl Border {
         }
         let raised_changed = self.style.raised != style.raised;
         self.style = style;
-        if reorder || raised_changed {
+        if reorder || raised_changed || revealing {
             self.order_above(target)?;
         }
         Ok(())
