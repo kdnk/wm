@@ -348,29 +348,26 @@ impl ViewportPresentation {
     pub fn prepare_gesture_bounds(
         &mut self,
         bounds: ScrollingDisplayBounds,
-        frames: impl Iterator<Item = (CGRect, bool)> + Clone,
+        frames: impl Iterator<Item = CGRect> + Clone,
         scale: f64,
     ) {
-        let clearance = |direction, offset, rigid_only: bool| {
+        let clearance = |direction, offset| {
             bounds.overscroll_clearance(
                 direction,
                 frames
                     .clone()
-                    .filter(|&(_, can_resize_at_edge)| !rigid_only || !can_resize_at_edge)
-                    .map(|(frame, _)| {
-                        translate_frame(frame, offset, self.tiling, self.screen, true)
-                    }),
+                    .map(|frame| translate_frame(frame, offset, self.tiling, self.screen, true)),
                 scale,
             )
         };
         let (lower, upper) = self.bounds;
         let start = self.motion.lock().start_offset;
-        // A tile that cannot resize still needs room for its full width during a swipe.
-        let lower = (start - clearance(Direction::Right, start, true))
-            .max(lower - clearance(Direction::Right, lower, false))
+        // Keep the visible tiles clear of neighboring displays until the swipe commits.
+        let lower = (start - clearance(Direction::Right, start))
+            .max(lower - clearance(Direction::Right, lower))
             .min(start);
-        let upper = (start + clearance(Direction::Left, start, true))
-            .min(upper + clearance(Direction::Left, upper, false))
+        let upper = (start + clearance(Direction::Left, start))
+            .min(upper + clearance(Direction::Left, upper))
             .max(start);
         self.gesture_bounds = if self.gesturing() {
             Some((lower, upper))
@@ -1455,26 +1452,6 @@ impl ScrollingLayoutSystem {
                 &self.inactive,
             )
         })
-    }
-
-    pub(crate) fn width_before_edge_fit(
-        &self,
-        layout: LayoutId,
-        window: WindowId,
-        native_width: f64,
-    ) -> Option<f64> {
-        let state = self.layouts.get(layout)?;
-        let g = state.geometry.as_ref()?;
-        let &(_, world) = g.frames.iter().find(|(id, _)| *id == window)?;
-        let logical = translate_frame(world, state.viewport.offset(), g.tiling, g.screen, false);
-        let left = g.screen.origin.x;
-        let right = g.screen.max().x;
-        let narrowed = native_width + 1.0 < logical.size.width;
-        let fitted_from_left = logical.origin.x < left - 1.0
-            && logical.max().x > left + HiddenWindowPlacement::REVEAL_PX;
-        let fitted_from_right = logical.max().x > right + 1.0
-            && logical.origin.x < right - HiddenWindowPlacement::REVEAL_PX;
-        (narrowed && (fitted_from_left || fitted_from_right)).then_some(logical.size.width)
     }
 
     fn insert(&mut self, layout: LayoutId, wid: WindowId) {

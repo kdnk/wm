@@ -743,6 +743,59 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn scrolling_a_tile_across_a_shared_edge_preserves_native_width() {
+        let (mut apps, mut reactor) = test_context();
+        let space = SpaceId::new(1);
+        let screen = |x| CGRect::new(CGPoint::new(x, 0.), CGSize::new(1000., 1000.));
+        reactor.handle_loop_event(space_state_event(vec![screen(0.), screen(-1000.)], vec![
+            Some(space),
+            Some(SpaceId::new(2)),
+        ]));
+        apps.make_app_and_settle(&mut reactor, 1, make_windows(4));
+        let first = WindowId::new(1, 1);
+        reactor.send_layout_event(crate::layout_engine::LayoutEvent::WindowFocused(space, first));
+        apps.simulate_until_quiet(&mut reactor);
+        let frame =
+            |reactor: &Reactor, wid| reactor.state.windows.window(wid).unwrap().frame_monotonic;
+        let windows: Vec<_> = (1..=4)
+            .map(|index| {
+                let wid = WindowId::new(1, index);
+                (wid, frame(&reactor, wid).size.width)
+            })
+            .collect();
+        assert_eq!(frame(&reactor, first).origin.x, 0.);
+
+        let mut config = Config::default();
+        config.settings.layout.scrolling.gestures.enabled = true;
+        config.settings.layout.scrolling.animate = Some(false);
+        let (_, _, motion) = begin(&mut reactor, &config, space);
+        motion.publish(sample(1, 200., 20));
+        reactor.gesture_tick();
+        for &(wid, width) in &windows {
+            assert_eq!(
+                frame(&reactor, wid).size.width,
+                width,
+                "tile {wid:?} during swipe"
+            );
+        }
+
+        reactor.gesture_event(Lifecycle::End {
+            sample: sample(1, 760., 200),
+            cancelled: false,
+        });
+        apps.simulate_until_quiet(&mut reactor);
+        assert_ne!(
+            frame(&reactor, first).origin.x,
+            0.,
+            "the swipe must still advance"
+        );
+        for (wid, width) in windows {
+            assert_eq!(frame(&reactor, wid).size.width, width, "tile {wid:?} after snap");
+        }
+    }
+
     #[test]
     fn gesture_flushes_final_sample_and_ignores_stale_motion() {
         let (mut r, ctx, _, m) = setup_options_threshold(false, false, false, 0.25);

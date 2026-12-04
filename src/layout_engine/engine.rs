@@ -1515,10 +1515,7 @@ impl LayoutEngine {
             .filter(|_| constraints.resizable_for_axis(true))
             .and_then(|workspace| {
                 let LayoutSystemKind::Scrolling(system) = &workspace.layout_system;
-                let layout = workspace.active_layout()?;
-                system.width_before_expansion(layout, wid).or_else(|| {
-                    system.width_before_edge_fit(layout, wid, window.frame_monotonic.size.width)
-                })
+                system.width_before_expansion(workspace.active_layout()?, wid)
             })
             .unwrap_or(window.frame_monotonic.size.width);
         Some(constraints)

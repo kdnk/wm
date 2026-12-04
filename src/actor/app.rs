@@ -26,7 +26,6 @@ use crate::actor::reactor::transaction_manager::TransactionId;
 use crate::actor::reactor::{self, Event, Requested};
 use crate::actor::wm_controller::{self, WmEvent};
 use crate::common::collections::{HashMap, HashSet};
-use crate::layout_engine::Direction;
 use crate::model::hidden_window_placement::ScrollingDisplayBounds;
 use crate::model::tx_store::WindowTxStore;
 pub use crate::sys::app::{AppInfo, WindowInfo, pid_t};
@@ -334,41 +333,11 @@ pub(crate) enum FrameSource {
     Ordinary,
     Drag,
     Viewport,
-    ViewportClip(Direction),
     DialogPosition,
 }
 
 impl FrameSource {
-    fn from_viewport(self) -> bool {
-        matches!(
-            self,
-            Self::Viewport | Self::ViewportClip(_) | Self::DialogPosition
-        )
-    }
-
-    fn reconcile_mode(self) -> FrameMode {
-        match self {
-            Self::ViewportClip(edge) => FrameMode::ScrollingClip(edge),
-            Self::DialogPosition => FrameMode::Position,
-            _ => FrameMode::Full,
-        }
-    }
-
-    fn needs_reconcile(
-        self,
-        requested: CGRect,
-        observed: CGRect,
-        bounds: Option<ScrollingDisplayBounds>,
-    ) -> bool {
-        if let Self::ViewportClip(edge) = self
-            && let Some(bounds) = bounds
-            && observed
-                .same_as(bounds.park_clipped(CGRect::new(requested.origin, observed.size), edge))
-        {
-            return false;
-        }
-        !observed.same_as(self.target(requested, observed))
-    }
+    fn from_viewport(self) -> bool { matches!(self, Self::Viewport | Self::DialogPosition) }
 
     fn target(self, requested: CGRect, current: CGRect) -> CGRect {
         if self == Self::DialogPosition {
@@ -687,7 +656,6 @@ pub enum FrameMode {
     Full,
     Position,
     DisplayTransfer,
-    ScrollingClip(Direction),
 }
 
 impl Request {
@@ -998,15 +966,6 @@ fn reconcile_frame(
     bounds: Option<ScrollingDisplayBounds>,
     mut before_write: impl FnMut(FrameWrites),
 ) -> Result<CGRect, AxError> {
-    if let FrameMode::ScrollingClip(edge) = mode {
-        return reconcile_scrolling_clip(
-            elem,
-            target,
-            bounds.ok_or(AxError::Ax(AXError::Failure))?,
-            edge,
-            before_write,
-        );
-    }
     let constrain = |frame| bounds.map_or(frame, |bounds| bounds.apply(frame));
     let mut target = constrain(target);
     if mode == FrameMode::Position {
@@ -1071,48 +1030,6 @@ fn reconcile_frame(
     Ok(frame)
 }
 
-fn reconcile_scrolling_clip(
-    elem: &impl FrameTarget,
-    target: CGRect,
-    bounds: ScrollingDisplayBounds,
-    edge: Direction,
-    mut before_write: impl FnMut(FrameWrites),
-) -> Result<CGRect, AxError> {
-    let target = bounds.apply(target);
-    let mut frame = elem.frame()?;
-    if !frame.size.same_as(target.size) {
-        before_write(FrameWrites { size: true, position: false });
-        if let Err(err @ AxError::Ax(AXError::CannotComplete)) = elem.set_size(target.size) {
-            let parked = bounds.park_clipped(frame, edge);
-            if frame.size.width > target.size.width + 0.5 && !frame.origin.same_as(parked.origin) {
-                before_write(FrameWrites { position: true, size: false });
-                let _ = elem.set_position(parked.origin);
-            }
-            return Err(err);
-        }
-        frame = elem.frame()?;
-    }
-
-    let mut move_to = |frame: CGRect, origin: CGPoint| -> Result<CGRect, AxError> {
-        if frame.origin.same_as(origin) {
-            return Ok(frame);
-        }
-        before_write(FrameWrites { size: false, position: true });
-        elem.set_position(origin)?;
-        elem.frame()
-    };
-    // A clamped AX resize must not move the larger window over its neighbor.
-    if frame.size.width <= target.size.width + 0.5 {
-        let origin = bounds.apply(CGRect::new(target.origin, frame.size)).origin;
-        frame = move_to(frame, origin)?;
-        if frame.origin.x >= target.origin.x - 0.5 && frame.max().x <= target.max().x + 0.5 {
-            return Ok(frame);
-        }
-    }
-    let parked = bounds.park_clipped(CGRect::new(target.origin, frame.size), edge);
-    move_to(frame, parked.origin)
-}
-
 /// Bounded resizes read the accepted size because apps can quantize it and
 /// otherwise lose their display intersection.
 fn write_interactive_frame(
@@ -1137,17 +1054,17 @@ fn write_interactive_frame(
         return;
     }
     let bounds = elem.scrolling_bounds().map(|bounds| bounds.for_motion(*hint));
-    if (set_size && bounds.is_some()) || matches!(source, FrameSource::ViewportClip(_)) {
-        if let Ok(accepted) =
-            reconcile_frame(elem, *hint, frame, source.reconcile_mode(), bounds, |_| {
-                before_write();
-            })
-        {
-            *hint = accepted;
-        }
-        return;
-    }
     if let Some(bounds) = bounds {
+        if set_size {
+            if let Ok(accepted) =
+                reconcile_frame(elem, *hint, frame, FrameMode::Full, Some(bounds), |_| {
+                    before_write();
+                })
+            {
+                *hint = accepted;
+            }
+            return;
+        }
         frame = bounds.apply(CGRect::new(frame.origin, hint.size));
     }
     before_write();
@@ -1815,10 +1732,14 @@ impl State {
                 // only a hint: repair against observed geometry once motion ends.
                 if let Some((requested, authority, source)) = last_animation_frame
                     && authority.is_current()
-                    && source.needs_reconcile(requested, frame, authority.1)
+                    && !frame.same_as(source.target(requested, frame))
                 {
                     let target = source.target(requested, frame);
-                    let mode = source.reconcile_mode();
+                    let mode = if source == FrameSource::DialogPosition {
+                        FrameMode::Position
+                    } else {
+                        FrameMode::Full
+                    };
                     let result = trace("set_frame", &elem, || {
                         reconcile_frame(
                             &AuthorizedFrameTarget {
@@ -3086,7 +3007,6 @@ mod frame_tests {
         // the window up, but never above the display's top.
         display: Option<CGRect>,
         rejects_position: bool,
-        resize_times_out: bool,
         unresponsive: bool,
         calls: RefCell<Vec<&'static str>>,
     }
@@ -3114,7 +3034,7 @@ mod frame_tests {
 
         fn set_size(&self, size: CGSize) -> Result<(), AxError> {
             self.calls.borrow_mut().push("size");
-            if self.unresponsive || self.resize_times_out {
+            if self.unresponsive {
                 return Err(AxError::Ax(AXError::CannotComplete));
             }
             let size = CGSize::new(
@@ -3158,100 +3078,6 @@ mod frame_tests {
             window.scrolling_bounds(),
             |_| {},
         )
-    }
-
-    #[test]
-    fn scrolling_clip_checks_native_width_before_entering_the_reserved_interval() {
-        let screen = rect(1000., 0., 1000., 800.);
-        let bounds =
-            ScrollingDisplayBounds::for_screen(screen, &[screen, rect(0., 0., 1000., 800.)])
-                .unwrap();
-        let target = rect(1000., 40., 350., 700.);
-        let parked = rect(1999., 40., 800., 700.);
-        let authority = FrameAuthority(None, Some(bounds));
-        let source = FrameSource::ViewportClip(Direction::Left);
-
-        for (minimum, expected) in [(300., target), (550., rect(1999., 40., 550., 700.))] {
-            let window = FakeWindow {
-                frame: Cell::new(parked),
-                min_size: CGSize::new(minimum, 0.),
-                ..Default::default()
-            };
-            let mut hint = parked;
-            write_interactive_frame(
-                &AuthorizedFrameTarget {
-                    target: &window,
-                    authority: &authority,
-                },
-                &mut hint,
-                target,
-                true,
-                source,
-                || {},
-            );
-
-            assert_eq!(hint, expected);
-            assert_eq!(window.frame.get(), expected);
-            assert!(
-                window.placements.borrow().iter().all(|frame| {
-                    frame.origin.x == parked.origin.x
-                        || (frame.origin.x == target.origin.x && frame.max().x <= target.max().x)
-                }),
-                "a clamped native width must never cover the neighboring tile"
-            );
-            assert!(!source.needs_reconcile(target, expected, Some(bounds)));
-        }
-    }
-
-    #[test]
-    fn scrolling_clip_queues_parking_when_the_resize_times_out() {
-        let screen = rect(1000., 0., 1000., 800.);
-        let bounds =
-            ScrollingDisplayBounds::for_screen(screen, &[screen, rect(0., 0., 1000., 800.)]);
-        let current = rect(1000., 40., 800., 700.);
-        let window = FakeWindow {
-            frame: Cell::new(current),
-            resize_times_out: true,
-            ..Default::default()
-        };
-        let result = reconcile_frame(
-            &window,
-            current,
-            rect(1000., 40., 350., 700.),
-            FrameMode::ScrollingClip(Direction::Left),
-            bounds,
-            |_| {},
-        );
-        assert!(matches!(result, Err(AxError::Ax(AXError::CannotComplete))));
-        assert_eq!(window.frame.get(), rect(1999., 40., 800., 700.));
-        assert_eq!(*window.calls.borrow(), ["frame", "size", "position"]);
-    }
-
-    #[test]
-    fn scrolling_clip_uses_the_accepted_width_when_parking_left() {
-        let screen = rect(0., 0., 1000., 800.);
-        let right_display = rect(1000., 0., 1000., 800.);
-        let bounds = ScrollingDisplayBounds::for_screen(screen, &[screen, right_display]);
-        let target = rect(650., 40., 350., 700.);
-        let parked = rect(-799., 40., 800., 700.);
-        let window = FakeWindow {
-            frame: Cell::new(parked),
-            min_size: CGSize::new(550., 0.),
-            ..Default::default()
-        };
-
-        let accepted = reconcile_frame(
-            &window,
-            parked,
-            target,
-            FrameMode::ScrollingClip(Direction::Right),
-            bounds,
-            |_| {},
-        )
-        .unwrap();
-        assert_eq!(accepted, rect(-549., 40., 550., 700.));
-        assert_eq!(window.frame.get(), accepted);
-        assert!(window.placements.borrow().iter().all(|frame| frame.max().x <= 1.));
     }
 
     #[test]

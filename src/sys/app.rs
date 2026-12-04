@@ -450,12 +450,6 @@ impl NativeWindowIdentity {
 }
 
 impl WindowInfo {
-    pub(crate) fn scrolling_min_width(&self) -> Option<f64> {
-        let min = self.min_size.map_or(0., |size| size.width.max(0.));
-        let max = self.max_size.map_or(0., |size| size.width.max(0.));
-        (self.is_resizable && (min == 0. || max == 0. || max > min)).then_some(min)
-    }
-
     pub fn from_ax_element(
         element: &AXUIElement,
         server_info_hint: Option<WindowServerInfo>,

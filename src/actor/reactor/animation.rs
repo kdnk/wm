@@ -8,15 +8,12 @@ use parking_lot::Mutex;
 use tracing::{debug, trace};
 
 use super::TransactionId;
-use super::managers::EdgeClip;
 use crate::actor::app::{AppThreadHandle, FrameMode, FrameSource, Request, WindowId, pid_t};
 use crate::actor::gesture::{Context, Control};
 use crate::actor::reactor::Reactor;
 use crate::common::collections::{HashMap, HashSet};
 use crate::layout_engine::systems::scrolling::{PresentedViewport, ViewportPresentation};
-use crate::layout_engine::{
-    Direction, LayoutId, LayoutSystem, LayoutSystemKind, VirtualWorkspaceId,
-};
+use crate::layout_engine::{LayoutId, LayoutSystem, LayoutSystemKind, VirtualWorkspaceId};
 use crate::model::tx_store::WindowTxStore;
 use crate::sys::display_link::DisplayLink;
 use crate::sys::geometry::{Round, SameAs};
@@ -286,8 +283,6 @@ struct PresentedWindow {
     velocity: FrameVelocity,
     txid: TransactionId,
     fixed: bool,
-    minimum_width: Option<f64>,
-    clipped_edge: Option<Direction>,
     leased: bool,
     announced: bool,
 }
@@ -371,29 +366,20 @@ impl PresentedWindow {
                     }
                 }
                 let frame = positive_size(frame, &mut velocity);
-                let (constrained, clipped_edge) = bound.map_or((frame, None), |bounds| {
-                    let tile = bounds
-                        .for_motion(self.frame)
-                        .place_resizable_tile(frame, self.minimum_width);
-                    (tile.frame, tile.clipped_edge)
-                });
+                let constrained =
+                    bound.map_or(frame, |bounds| bounds.for_motion(self.frame).place_tile(frame));
                 if constrained.origin.x != frame.origin.x {
                     velocity.origin.x = 0.0;
                 }
                 if constrained.origin.y != frame.origin.y {
                     velocity.origin.y = 0.0;
                 }
-                if clipped_edge.is_some() {
-                    velocity.size.width = 0.0;
-                }
                 self.velocity = velocity;
-                let source_changed = self.clipped_edge != clipped_edge;
-                self.clipped_edge = clipped_edge;
                 (
                     constrained,
-                    constrained.size != self.frame.size || source_changed,
-                    clipped_edge.map_or(FrameSource::Viewport, FrameSource::ViewportClip),
-                    !self.announced || source_changed || progress == 1.0 && had_motion,
+                    constrained.size != self.frame.size,
+                    FrameSource::Viewport,
+                    !self.announced || progress == 1.0 && had_motion,
                 )
             }
         };
@@ -572,7 +558,6 @@ impl CameraAnimation {
                 if let Some(old) = old.windows.iter().find(|old| old.wid == window.wid) {
                     window.frame = old.frame;
                     window.velocity = old.velocity;
-                    window.clipped_edge = old.clipped_edge;
                     window.leased = old.leased;
                 }
             }
@@ -598,21 +583,7 @@ impl CameraAnimation {
                 if !window.fixed {
                     velocity.origin.x += camera_velocity;
                 }
-                let mut residual = subtract_frame(window.frame, base);
-                if window.clipped_edge.is_some()
-                    || self.bound.is_some_and(|bounds| {
-                        bounds
-                            .place_resizable_tile(base, window.minimum_width)
-                            .clipped_edge
-                            .is_some()
-                    })
-                {
-                    // A cropped native width is not a change to the scrolling strip.
-                    residual.origin.x = 0.0;
-                    residual.size.width = 0.0;
-                    velocity.origin.x = 0.0;
-                    velocity.size.width = 0.0;
-                }
+                let residual = subtract_frame(window.frame, base);
                 if !residual.same_as(CGRect::ZERO) || !velocity.is_zero() {
                     window.motion = Some(FrameSpring::new(residual, CGRect::ZERO, velocity));
                 }
@@ -631,9 +602,7 @@ impl CameraAnimation {
                     && !self.presentation.gesturing()
                 {
                     let frame = self.presentation.target_frame(window.to, window.fixed, self.scale);
-                    let frame = self.bound.map_or(frame, |bounds| {
-                        bounds.place_resizable_tile(frame, window.minimum_width).frame
-                    });
+                    let frame = self.bound.map_or(frame, |bounds| bounds.place_tile(frame));
                     self.store.insert(wsid, txid, frame);
                 }
                 txid
@@ -930,12 +899,6 @@ impl Reactor {
                     from: window.frame_monotonic,
                     to: base_frame,
                     fixed,
-                    minimum_width: if fixed {
-                        None
-                    } else {
-                        window.info.scrolling_min_width()
-                    },
-                    clipped_edge: None,
                     announced: false,
                     leased: false,
                     frame,
@@ -955,11 +918,7 @@ impl Reactor {
         {
             presentation.prepare_gesture_bounds(
                 bounds,
-                windows.iter().filter(|window| !window.fixed).map(|window| {
-                    let can_narrow =
-                        window.minimum_width.is_some_and(|min| min < window.to.size.width);
-                    (window.to, can_narrow)
-                }),
+                windows.iter().filter(|window| !window.fixed).map(|window| window.to),
                 scale,
             );
         }
@@ -984,8 +943,6 @@ impl Reactor {
                 from: frame,
                 to: frame,
                 fixed: true,
-                minimum_width: None,
-                clipped_edge: None,
                 announced: false,
                 leased: false,
                 frame,
@@ -1051,7 +1008,7 @@ impl Reactor {
     }
 }
 
-pub(super) fn scrolling_bounds(
+fn scrolling_bounds(
     reactor: &Reactor,
     space: SpaceId,
 ) -> Option<super::managers::ScrollingDisplayBounds> {
@@ -1334,31 +1291,10 @@ impl AnimationManager {
         delay
     }
 
-    #[cfg(test)]
     pub fn animate_layout(
         reactor: &mut Reactor,
         space: SpaceId,
         layout: &[(WindowId, CGRect)],
-        is_resize: bool,
-        skip_wid: Option<WindowId>,
-        allow_animation: bool,
-    ) -> bool {
-        Self::animate_projected_layout(
-            reactor,
-            space,
-            layout,
-            &HashMap::default(),
-            is_resize,
-            skip_wid,
-            allow_animation,
-        )
-    }
-
-    pub(super) fn animate_projected_layout(
-        reactor: &mut Reactor,
-        space: SpaceId,
-        layout: &[(WindowId, CGRect)],
-        clips: &HashMap<WindowId, EdgeClip>,
         is_resize: bool,
         skip_wid: Option<WindowId>,
         allow_animation: bool,
@@ -1412,12 +1348,7 @@ impl AnimationManager {
                 continue;
             }
 
-            let clip = clips.get(&wid);
-            let target_frame = if clip.is_some() {
-                target_frame
-            } else {
-                target_frame.round()
-            };
+            let target_frame = target_frame.round();
             let Some(window) = reactor.state.windows.window(wid) else {
                 continue;
             };
@@ -1446,20 +1377,7 @@ impl AnimationManager {
             if let Some(wsid) = window_server_id {
                 reactor.transaction_manager.update_txid_entries([(wsid, txid, target_frame)]);
             }
-            if let Some(clip) = clip {
-                anim.mark_handled(wid);
-                let handle = app_state.handle.with_scrolling_bounds(bounds);
-                if let Err(e) = handle.send(Request::SetWindowFrames(
-                    vec![(wid, target_frame)],
-                    txid,
-                    FrameMode::ScrollingClip(clip.edge),
-                    true,
-                    Default::default(),
-                )) {
-                    debug!(?wid, ?e, "Failed to send clipped tile frame");
-                    continue;
-                }
-            } else if is_active {
+            if is_active {
                 trace!(?wid, ?current_frame, ?target_frame, "Animating visible window");
                 let handle = app_state.handle.with_scrolling_bounds(
                     bounds
@@ -1513,22 +1431,13 @@ impl AnimationManager {
         any_frame_changed
     }
 
-    #[cfg(test)]
     pub fn instant_layout(
         reactor: &mut Reactor,
         space: SpaceId,
         layout: &[(WindowId, CGRect)],
         skip_wid: Option<WindowId>,
     ) -> bool {
-        Self::apply_static_layout(
-            reactor,
-            space,
-            layout,
-            &HashMap::default(),
-            skip_wid,
-            false,
-            false,
-        )
+        Self::instant_layout_inner(reactor, space, layout, skip_wid, false, false)
     }
 
     /// Apply the position-only layout used while switching virtual workspaces.
@@ -1536,29 +1445,29 @@ impl AnimationManager {
     /// Keep this entry point separate from `instant_layout`: layouts merely suppressed
     /// while a switch is in progress may still change window sizes and must use the
     /// full-frame request.
-    #[cfg(test)]
     pub fn workspace_switch_layout(
         reactor: &mut Reactor,
         space: SpaceId,
         layout: &[(WindowId, CGRect)],
         skip_wid: Option<WindowId>,
     ) -> bool {
-        Self::apply_static_layout(
-            reactor,
-            space,
-            layout,
-            &HashMap::default(),
-            skip_wid,
-            true,
-            false,
-        )
+        Self::instant_layout_inner(reactor, space, layout, skip_wid, true, false)
     }
 
-    pub(super) fn apply_static_layout(
+    /// Restore native geometry after a display change invalidated cached frames.
+    pub fn reapply_layout(
         reactor: &mut Reactor,
         space: SpaceId,
         layout: &[(WindowId, CGRect)],
-        clips: &HashMap<WindowId, EdgeClip>,
+        skip_wid: Option<WindowId>,
+    ) -> bool {
+        Self::instant_layout_inner(reactor, space, layout, skip_wid, false, true)
+    }
+
+    fn instant_layout_inner(
+        reactor: &mut Reactor,
+        space: SpaceId,
+        layout: &[(WindowId, CGRect)],
         skip_wid: Option<WindowId>,
         position_only: bool,
         force_frames: bool,
@@ -1566,9 +1475,7 @@ impl AnimationManager {
         reactor.cancel_window_presentations(layout.iter().map(|(wid, _)| *wid).collect());
         let bounds = scrolling_bounds(reactor, space);
         let active = reactor.layout_manager.layout_engine.workspaces().active_workspace(space);
-        type FramesByMode = Vec<(FrameMode, Vec<(WindowId, CGRect)>)>;
-        let mut per_app: HashMap<(pid_t, bool), (FramesByMode, Option<WindowServerId>)> =
-            HashMap::default();
+        let mut per_app: HashMap<(pid_t, bool), _> = HashMap::default();
         let mut any_frame_changed = false;
         let dialogs: Vec<_> = reactor
             .dialog_parents
@@ -1610,12 +1517,7 @@ impl AnimationManager {
                 debug!(?wid, "Skipping layout - window no longer exists");
                 continue;
             };
-            let clip = clips.get(&wid);
-            let target_frame = if clip.is_some() {
-                target_frame
-            } else {
-                target_frame.round()
-            };
+            let target_frame = target_frame.round();
             let target_frame = bounds
                 .filter(|_| constrained)
                 .map_or(target_frame, |bounds| bounds.apply(target_frame));
@@ -1643,23 +1545,18 @@ impl AnimationManager {
 
             let size_unchanged = !force_frames && current_frame.size.same_as(target_frame.size);
             window.frame_monotonic = target_frame;
-            let (groups, first_wsid) = per_app.entry((wid.pid, constrained)).or_default();
+            let (frames, positions, first_wsid) = per_app
+                .entry((wid.pid, constrained))
+                .or_insert_with(|| (Vec::new(), Vec::new(), None));
             *first_wsid = first_wsid.or(window.info.sys_id);
-            let mode = if let Some(clip) = clip {
-                FrameMode::ScrollingClip(clip.edge)
-            } else if position_only && size_unchanged {
-                FrameMode::Position
+            if position_only && size_unchanged {
+                positions.push((wid, target_frame));
             } else {
-                FrameMode::Full
-            };
-            if let Some((_, frames)) = groups.iter_mut().find(|(group, _)| *group == mode) {
                 frames.push((wid, target_frame));
-            } else {
-                groups.push((mode, vec![(wid, target_frame)]));
             }
         }
 
-        for ((pid, constrained), (mut groups, first_wsid)) in per_app {
+        for ((pid, constrained), (frames, positions, first_wsid)) in per_app {
             let Some(app_state) = reactor.app_manager.apps.get(&pid) else {
                 debug!(?pid, "Skipping layout update for app - app no longer exists");
                 continue;
@@ -1670,17 +1567,35 @@ impl AnimationManager {
             let txid = first_wsid
                 .map(|wsid| reactor.transaction_manager.generate_next_txid(wsid))
                 .unwrap_or_default();
-            for wid in groups.iter().flat_map(|(_, frames)| frames.iter()).map(|(wid, _)| wid) {
+            for wid in frames.iter().map(|(wid, _)| wid).chain(positions.iter().map(|(wid, _)| wid))
+            {
                 if let Some(window) = reactor.state.windows.window(*wid)
                     && let Some(wsid) = window.info.sys_id
                 {
                     reactor.transaction_manager.store_txid(wsid, txid, window.frame_monotonic);
                 }
             }
-            groups.sort_by_key(|(mode, _)| *mode != FrameMode::Position);
-            for (mode, frames) in groups {
-                let request =
-                    Request::SetWindowFrames(frames, txid, mode, true, Default::default());
+            let requests = [
+                (!positions.is_empty()).then(|| {
+                    Request::SetWindowFrames(
+                        positions,
+                        txid,
+                        FrameMode::Position,
+                        true,
+                        Default::default(),
+                    )
+                }),
+                (!frames.is_empty()).then(|| {
+                    Request::SetWindowFrames(
+                        frames,
+                        txid,
+                        FrameMode::Full,
+                        true,
+                        Default::default(),
+                    )
+                }),
+            ];
+            for request in requests.into_iter().flatten() {
                 if let Err(e) = handle.send(request) {
                     debug!(
                         ?pid,
@@ -1944,8 +1859,6 @@ impl Animation {
             from: start,
             to: finish,
             fixed: false,
-            minimum_width: None,
-            clipped_edge: None,
             announced: false,
             frame: start,
             motion: None,
@@ -2571,8 +2484,6 @@ mod tests {
                 velocity: FrameVelocity::default(),
                 txid: TransactionId::default(),
                 fixed: false,
-                minimum_width: None,
-                clipped_edge: None,
                 leased: false,
                 announced: false,
             }],
@@ -2975,7 +2886,7 @@ mod tests {
                 let (mut presentation, frames) = system.presentation(layout).unwrap();
                 presentation.prepare_gesture_bounds(
                     bounds,
-                    frames.into_iter().map(|(_, frame, _)| (frame, false)),
+                    frames.into_iter().map(|(_, frame, _)| frame),
                     scale,
                 );
                 presentation
@@ -3051,7 +2962,7 @@ mod tests {
                 let (mut presentation, _) = system.presentation(layout).unwrap();
                 presentation.prepare_gesture_bounds(
                     bounds,
-                    world.iter().map(|(_, frame, _)| (*frame, false)),
+                    world.iter().map(|(_, frame, _)| *frame),
                     scale,
                 );
                 presentation
@@ -3081,91 +2992,6 @@ mod tests {
                 assert_eq!(camera.windows[1].frame.origin.x, 1067.);
             }
         }
-    }
-
-    #[test]
-    fn shared_edge_swipes_fit_the_visible_part_and_restore_the_logical_width() {
-        use crate::common::config::{ScrollingAlignment, ScrollingLayoutSettings};
-        use crate::layout_engine::HorizontalResizeAnchor;
-        use crate::layout_engine::systems::ScrollingLayoutSystem;
-
-        let screen = rect(1067., -1859., 3360., 1859.);
-        let bounds = super::super::managers::ScrollingDisplayBounds::for_screen(screen, &[
-            screen,
-            rect(-2293., -1859., 3360., 1859.),
-        ])
-        .unwrap();
-        let (handle, mut rx) = AppThreadHandle::channel();
-        let first = WindowId::new(1, 1);
-        let second = WindowId::new(1, 2);
-        let third = WindowId::new(1, 3);
-        let mut system = ScrollingLayoutSystem::new(&ScrollingLayoutSettings {
-            alignment: ScrollingAlignment::Left,
-            column_width_ratio: 0.5,
-            max_column_width_ratio: 1.,
-            preset_column_widths: vec![1.],
-            preserve_window_sizes: false,
-            ..Default::default()
-        });
-        let layout = system.create_layout();
-        for wid in [first, second, third] {
-            system.add_window_after_selection(layout, wid);
-        }
-        system.prepare_layout(layout, screen, &Default::default(), &Default::default());
-        system.select_window(layout, second);
-        assert!(system.switch_preset_column_width(layout, false, HorizontalResizeAnchor::Left));
-        system.select_window(layout, first);
-        let (presentation, world) = system.presentation(layout).unwrap();
-        let mut camera = motion_camera(&handle, screen, screen);
-        camera.bound = Some(bounds);
-        camera.windows = world
-            .iter()
-            .map(|&(wid, logical, fixed)| {
-                let rest = bounds.place_tile(presentation.target_frame(logical, fixed, 1.));
-                let mut window = motion_camera(&handle, rest, logical).windows.pop().unwrap();
-                window.wid = wid;
-                window.minimum_width = Some(500.);
-                window
-            })
-            .collect();
-        let prepare = |system: &ScrollingLayoutSystem| {
-            let mut presentation = system.presentation(layout).unwrap().0;
-            presentation.prepare_gesture_bounds(
-                bounds,
-                world.iter().map(|(_, frame, _)| (*frame, true)),
-                1.,
-            );
-            presentation
-        };
-        assert!(system.begin_viewport_gesture(layout, Instant::now()));
-        system.update_viewport_gesture(layout, 298., Duration::from_millis(20));
-        camera.presentation = prepare(&system);
-        camera.sample(Instant::now());
-        let fitted_first = rect(1067., -1859., 1382., 1859.);
-        let written = collect_requests(&mut rx);
-        assert_animation_frame(&written[0], first, fitted_first);
-        assert_eq!(camera.windows[0].frame.max().x, camera.windows[1].frame.origin.x);
-
-        let time = Duration::from_millis(400);
-        system.update_viewport_gesture(layout, 2552., time);
-        let release = system.end_viewport_gesture(layout, time, true).unwrap();
-        assert_eq!(release.offset, 3360.);
-        camera.presentation = prepare(&system);
-        camera.sample(Instant::now() + Duration::from_secs(2));
-        let fitted_second = rect(1067., -1859., 1680., 1859.);
-        assert_eq!(camera.windows[1].frame, fitted_second);
-        assert_eq!(camera.windows[2].frame, rect(2747., -1859., 1680., 1859.));
-        assert_eq!(
-            system.width_before_edge_fit(layout, second, fitted_second.size.width),
-            Some(3360.)
-        );
-
-        system.select_window(layout, first);
-        camera.presentation = system.presentation(layout).unwrap().0;
-        camera.active = true;
-        camera.sample(Instant::now());
-        assert_eq!(camera.windows[0].frame, rect(1067., -1859., 1680., 1859.));
-        assert_eq!(camera.windows[1].frame, rect(2747., -1859., 3360., 1859.));
     }
 
     #[test]
@@ -3729,8 +3555,6 @@ mod tests {
                             from: frame,
                             to: world,
                             fixed,
-                            minimum_width: None,
-                            clipped_edge: None,
                             announced: false,
                             leased: false,
                             frame,
@@ -3964,8 +3788,6 @@ mod tests {
                 from: rect(0.0, 0.0, 10.0, 10.0),
                 to: system.presentation(layout).unwrap().1[0].1,
                 fixed: false,
-                minimum_width: None,
-                clipped_edge: None,
                 announced: false,
                 leased: false,
                 frame: rect(0.0, 0.0, 10.0, 10.0),
@@ -4077,8 +3899,6 @@ mod tests {
                 from: dragged,
                 to: base_frame,
                 fixed: false,
-                minimum_width: None,
-                clipped_edge: None,
                 announced: false,
                 leased: false,
                 frame: dragged,
