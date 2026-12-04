@@ -1471,6 +1471,7 @@ unsafe extern "C-unwind" fn event_tap_invalidated(user_info: *mut std::ffi::c_vo
 
 impl State {
     fn hide_mouse(&mut self) {
+        #[cfg(not(test))]
         if let Err(e) = event::hide_mouse() {
             warn!("Failed to hide mouse: {e:?}");
         }
@@ -1479,6 +1480,7 @@ impl State {
 
     fn show_mouse(&mut self) {
         while self.hide_count > 0 {
+            #[cfg(not(test))]
             if let Err(e) = event::show_mouse() {
                 warn!("Failed to show mouse: {e:?}");
             }
@@ -1779,6 +1781,39 @@ mod tests {
                 .warp_point(Some(CGPoint::ZERO), Some(window)),
             Some(visible.mid())
         );
+    }
+
+    #[test]
+    fn focus_requests_leave_the_cursor_visible_and_in_place_during_a_drag() {
+        let (input, _, _) = input();
+        let (recovery, _) = tokio::sync::mpsc::unbounded_channel();
+        let cursor = CGPoint::new(150., 250.);
+        let target = CGPoint::new(800., 600.);
+        let visible = CGRect::new(target, objc2_core_foundation::CGSize::new(200., 200.));
+        input.mouse_location.set(cursor);
+        input.state.borrow_mut().mouse_hides_on_focus = true;
+        window_server::set_cursor_location_override(Some(cursor));
+
+        event::TEST_MOUSE_STATE.set(event::MouseState::Down);
+        for request in [
+            Request::HideOnFocus,
+            Request::Warp(target),
+            Request::WarpRelative { from: None, to: visible },
+            Request::FocusPointer(FocusPointer { window: None, visible, retain: visible }),
+            Request::EnforceHidden,
+        ] {
+            if matches!(request, Request::EnforceHidden) {
+                input.state.borrow_mut().hide_count = 1;
+            }
+            input.on_request(request, &recovery);
+            assert_eq!(input.state.borrow().hide_count, 0);
+            assert_eq!(input.mouse_location.get(), cursor);
+        }
+        event::TEST_MOUSE_STATE.set(event::MouseState::Up);
+        input.on_request(Request::Warp(target), &recovery);
+        assert_eq!(input.state.borrow().hide_count, 1);
+        assert_eq!(input.mouse_location.get(), target);
+        window_server::set_cursor_location_override(None);
     }
 
     #[test]

@@ -45,7 +45,12 @@ impl TryFrom<u8> for MouseState {
 }
 
 #[cfg(test)]
-pub fn get_mouse_state() -> Option<MouseState> { Some(MouseState::Up) }
+thread_local! {
+    pub(crate) static TEST_MOUSE_STATE: std::cell::Cell<MouseState> = const { std::cell::Cell::new(MouseState::Up) };
+}
+
+#[cfg(test)]
+pub fn get_mouse_state() -> Option<MouseState> { Some(TEST_MOUSE_STATE.get()) }
 
 #[cfg(not(test))]
 pub fn get_mouse_state() -> Option<MouseState> {
