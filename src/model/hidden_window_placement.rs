@@ -27,6 +27,12 @@ pub(crate) struct ScrollingDisplayBounds {
     right: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScrollingTileFrame {
+    pub frame: CGRect,
+    pub clipped_edge: Option<Direction>,
+}
+
 impl ScrollingDisplayBounds {
     pub(crate) fn for_screen(screen: CGRect, screens: &[CGRect]) -> Option<Self> {
         let mut bounds = Self {
@@ -115,20 +121,66 @@ impl ScrollingDisplayBounds {
             .max(0.0)
     }
 
-    pub(crate) fn place_tile(self, mut frame: CGRect) -> CGRect {
+    pub(crate) fn place_tile(self, frame: CGRect) -> CGRect {
+        if let Some(edge) = self.crossed_shared_edge(frame) {
+            return self.park_clipped(frame, edge);
+        }
+        self.apply(frame)
+    }
+
+    pub(crate) fn place_resizable_tile(
+        self,
+        frame: CGRect,
+        minimum_width: Option<f64>,
+    ) -> ScrollingTileFrame {
+        if let Some(edge) = self.crossed_shared_edge(frame)
+            && let Some(minimum_width) = minimum_width
+        {
+            let mut visible = frame;
+            if edge == Direction::Left {
+                visible.origin.x = self.screen.origin.x;
+                visible.size.width = frame.max().x - visible.origin.x;
+            } else {
+                visible.size.width = self.screen.max().x - frame.origin.x;
+            }
+            if visible.size.width > HiddenWindowPlacement::REVEAL_PX
+                && visible.size.width >= minimum_width
+            {
+                return ScrollingTileFrame {
+                    frame: self.apply(visible),
+                    clipped_edge: Some(edge),
+                };
+            }
+        }
+        ScrollingTileFrame {
+            frame: self.place_tile(frame),
+            clipped_edge: None,
+        }
+    }
+
+    fn crossed_shared_edge(self, frame: CGRect) -> Option<Direction> {
         let left = self.screen.origin.x;
         let right = self.screen.max().x;
         let reveal = HiddenWindowPlacement::REVEAL_PX;
         // Fitting a clipped tile against a shared edge shifts it over its neighbor.
         // Allow for rounding at both edges of a full-width tile.
-        frame.origin.x = match (self.left, self.right) {
+        match (self.left, self.right) {
             (true, false) if frame.origin.x < left - reveal && frame.max().x < right - reveal => {
-                right - reveal
+                Some(Direction::Left)
             }
             (false, true) if frame.max().x > right + reveal && frame.origin.x > left + reveal => {
-                left - frame.size.width + reveal
+                Some(Direction::Right)
             }
-            _ => frame.origin.x,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn park_clipped(self, mut frame: CGRect, edge: Direction) -> CGRect {
+        let reveal = HiddenWindowPlacement::REVEAL_PX;
+        frame.origin.x = match edge {
+            Direction::Left => self.screen.max().x - reveal,
+            Direction::Right => self.screen.origin.x - frame.size.width + reveal,
+            _ => unreachable!("a scrolling tile can only cross a horizontal edge"),
         };
         self.apply(frame)
     }
@@ -317,6 +369,31 @@ mod tests {
             let bounds = ScrollingDisplayBounds::for_screen(screen, &[screen, neighbor]).unwrap();
             assert_eq!(bounds.apply(requested.round()), opposite);
             assert!(bounds.is_parked_at_only_free_edge(opposite.round()));
+        }
+    }
+
+    #[test]
+    fn shared_edge_fits_resizable_tiles_and_parks_if_the_width_cannot_fit() {
+        let screen = rect(0., 0., 1000., 800.);
+        for (neighbor_x, logical_x, fitted_x, parked_x, edge) in [
+            (-1000., -160., 0., 999., Direction::Left),
+            (1000., 560., 560., -599., Direction::Right),
+        ] {
+            let bounds = ScrollingDisplayBounds::for_screen(screen, &[
+                screen,
+                rect(neighbor_x, 0., 1000., 800.),
+            ])
+            .unwrap();
+            let logical = rect(logical_x, 0., 600., 800.);
+            let fitted = bounds.place_resizable_tile(logical, Some(400.));
+            assert_eq!(fitted.clipped_edge, Some(edge));
+            assert_eq!(fitted.frame, rect(fitted_x, 0., 440., 800.));
+
+            for minimum in [None, Some(441.)] {
+                let parked = bounds.place_resizable_tile(logical, minimum);
+                assert_eq!(parked.clipped_edge, None);
+                assert_eq!(parked.frame, rect(parked_x, 0., 600., 800.));
+            }
         }
     }
 

@@ -70,7 +70,7 @@ use events::{
     system as system_workflow, window as window_workflow,
 };
 use main_window::MainWindowTracker;
-use managers::LayoutManager;
+use managers::{EdgeClip, LayoutManager};
 use objc2_core_foundation::{CGPoint, CGRect};
 pub use replay::{Record, replay};
 use serde::{Deserialize, Serialize};
@@ -3574,14 +3574,24 @@ impl Reactor {
                         transaction,
                         crate::actor::app::FrameSource::Drag,
                     );
-                } else if let Err(error) = app.handle.send(Request::SetWindowFrames(
-                    vec![(write.window, write.frame)],
-                    transaction,
-                    write.mode,
-                    true,
-                    Default::default(),
-                )) {
-                    warn!(window = ?write.window, %error, "failed to write requested window frame");
+                } else {
+                    let handle = if matches!(write.mode, FrameMode::ScrollingClip(_)) {
+                        let bounds = self
+                            .assigned_space_for_window_id(write.window)
+                            .and_then(|space| animation::scrolling_bounds(self, space));
+                        app.handle.with_scrolling_bounds(bounds)
+                    } else {
+                        app.handle.clone()
+                    };
+                    if let Err(error) = handle.send(Request::SetWindowFrames(
+                        vec![(write.window, write.frame)],
+                        transaction,
+                        write.mode,
+                        true,
+                        Default::default(),
+                    )) {
+                        warn!(window = ?write.window, %error, "failed to write requested window frame");
+                    }
                 }
             }
         }
@@ -4854,6 +4864,15 @@ impl Reactor {
     }
 
     fn destination_tile_frame(&mut self, window: WindowId, target: SpaceId) -> Option<CGRect> {
+        self.destination_tile_placement(window, target)
+            .map(|(frame, clip)| clip.map_or(frame, |clip| clip.parked_frame))
+    }
+
+    fn destination_tile_placement(
+        &mut self,
+        window: WindowId,
+        target: SpaceId,
+    ) -> Option<(CGRect, Option<EdgeClip>)> {
         let engine = &self.layout_manager.layout_engine;
         if engine.is_window_floating(window)
             || !engine.workspaces().is_window_in_active_workspace(
@@ -4866,8 +4885,13 @@ impl Reactor {
         }
         LayoutManager::calculate_layout(self, Some(target))
             .into_iter()
-            .flat_map(|(_, layout)| layout)
-            .find_map(|(wid, frame)| (wid == window).then_some(frame))
+            .find_map(|(_, layout)| {
+                let frame = layout
+                    .frames
+                    .into_iter()
+                    .find_map(|(wid, frame)| (wid == window).then_some(frame))?;
+                Some((frame, layout.clips.get(&window).copied()))
+            })
     }
 
     fn finish_window_transfer(
@@ -4889,12 +4913,9 @@ impl Reactor {
         }
         // AppKit may clamp every resize issued before the window joins the destination Space.
         // The current tile also includes resize commands issued while it was moving.
-        let frame = self.destination_tile_frame(window, operation.requested_space)?;
-        Some(EventOutcome::no_change().with_pre_layout_window_frame_write(
-            window,
-            frame,
-            FrameMode::Full,
-        ))
+        let (frame, clip) = self.destination_tile_placement(window, operation.requested_space)?;
+        let mode = clip.map_or(FrameMode::Full, |clip| FrameMode::ScrollingClip(clip.edge));
+        Some(EventOutcome::no_change().with_pre_layout_window_frame_write(window, frame, mode))
     }
 
     fn advance_workspace_transfers(&mut self) -> EventOutcome {

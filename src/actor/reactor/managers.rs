@@ -16,7 +16,7 @@ use crate::actor::spaces::ForwardedSpaceState;
 use crate::actor::{input, menu_bar, raise_manager, stack_line, window_notify, wm_controller};
 use crate::common::collections::{HashMap, HashSet};
 use crate::common::config::{DragDropSettings, LayoutMode};
-use crate::layout_engine::LayoutEngine;
+use crate::layout_engine::{Direction, LayoutEngine};
 use crate::model::broadcast::{BroadcastEvent, BroadcastSender, protocol_workspace_id};
 use crate::sys::screen::SpaceId;
 
@@ -228,23 +228,47 @@ pub struct LayoutManager {
     pub layout_engine: LayoutEngine,
 }
 
-pub type LayoutResult = Vec<(SpaceId, Vec<(WindowId, CGRect)>)>;
+pub(super) type LayoutResult = Vec<(SpaceId, PositionedLayout)>;
+
+#[derive(Clone, Copy)]
+pub(super) struct EdgeClip {
+    pub edge: Direction,
+    pub parked_frame: CGRect,
+}
+
+#[derive(Default)]
+pub(super) struct PositionedLayout {
+    pub frames: Vec<(WindowId, CGRect)>,
+    pub clips: HashMap<WindowId, EdgeClip>,
+}
 
 pub(super) use crate::model::hidden_window_placement::ScrollingDisplayBounds;
 
 fn bound_scrolling_tiled_frames_to_screen(
     reactor: &Reactor,
-    layout: &mut Vec<(WindowId, CGRect)>,
+    layout: &mut PositionedLayout,
     bounds: ScrollingDisplayBounds,
     active_workspace_windows: &HashSet<WindowId>,
 ) {
-    for (wid, frame) in layout.iter_mut() {
+    for (wid, frame) in &mut layout.frames {
         if !active_workspace_windows.contains(wid)
             || reactor.layout_manager.layout_engine.is_window_floating(*wid)
         {
             continue;
         }
-        *frame = bounds.place_tile(*frame);
+        let minimum_width = reactor
+            .state
+            .windows
+            .window(*wid)
+            .and_then(|window| window.info.scrolling_min_width());
+        let tile = bounds.place_resizable_tile(*frame, minimum_width);
+        if let Some(edge) = tile.clipped_edge {
+            layout.clips.insert(*wid, EdgeClip {
+                edge,
+                parked_frame: bounds.place_tile(*frame),
+            });
+        }
+        *frame = tile.frame;
     }
 }
 
@@ -411,7 +435,7 @@ impl LayoutManager {
                 .layout_manager
                 .layout_engine
                 .update_space_display(space, display_uuid_opt.clone());
-            let mut layout =
+            let frames =
                 reactor.layout_manager.layout_engine.calculate_layout_with_virtual_workspaces(
                     &reactor.state.windows,
                     space,
@@ -421,6 +445,7 @@ impl LayoutManager {
                     |wid| reactor.state.windows.window(wid).map(|w| w.frame_monotonic),
                     &all_screen_frames,
                 );
+            let mut layout = PositionedLayout { frames, ..Default::default() };
             if reactor.layout_manager.layout_engine.active_layout_mode_at(space)
                 == LayoutMode::Scrolling
                 && let Some(bounds) = ScrollingDisplayBounds::for_screen(frame, &all_screen_frames)
@@ -464,8 +489,15 @@ impl LayoutManager {
             // IPC events. App actors can perform AX work while we publish the UI.
             let switch_dispatched = is_workspace_switch && !instant && !force_frames;
             if switch_dispatched {
-                any_frame_changed |=
-                    AnimationManager::workspace_switch_layout(reactor, space, &layout, skip_wid);
+                any_frame_changed |= AnimationManager::apply_static_layout(
+                    reactor,
+                    space,
+                    &layout.frames,
+                    &layout.clips,
+                    skip_wid,
+                    true,
+                    false,
+                );
             }
             if let Some(screen) = reactor.space_state.screen_by_space(space) {
                 let screen_frame = screen.frame;
@@ -555,27 +587,44 @@ impl LayoutManager {
                 }
             }
 
-            if force_frames {
-                any_frame_changed |=
-                    AnimationManager::reapply_layout(reactor, space, &layout, skip_wid);
-            } else if instant {
-                any_frame_changed |=
-                    AnimationManager::instant_layout(reactor, space, &layout, skip_wid);
+            if force_frames || instant {
+                any_frame_changed |= AnimationManager::apply_static_layout(
+                    reactor,
+                    space,
+                    &layout.frames,
+                    &layout.clips,
+                    skip_wid,
+                    false,
+                    force_frames,
+                );
             } else if switch_dispatched {
                 // Already submitted before UI publication above.
             } else if reactor.workspace_switch_manager.active_workspace_switch.is_some() {
-                any_frame_changed |=
-                    AnimationManager::instant_layout(reactor, space, &layout, skip_wid);
+                any_frame_changed |= AnimationManager::apply_static_layout(
+                    reactor,
+                    space,
+                    &layout.frames,
+                    &layout.clips,
+                    skip_wid,
+                    false,
+                    false,
+                );
             } else {
-                any_frame_changed |= AnimationManager::animate_layout(
-                    reactor, space, &layout, is_resize, skip_wid, true,
+                any_frame_changed |= AnimationManager::animate_projected_layout(
+                    reactor,
+                    space,
+                    &layout.frames,
+                    &layout.clips,
+                    is_resize,
+                    skip_wid,
+                    true,
                 );
             }
             if let Some(window) = reactor.workspace_switch_manager.pending_focus_mouse_warp
                 && reactor.workspace_switch_manager.pending_display_warp.is_none()
                 && reactor.layout_manager.layout_engine.active_layout_mode_at(space)
                     == LayoutMode::Scrolling
-                && layout.iter().any(|(wid, _)| *wid == window)
+                && layout.frames.iter().any(|(wid, _)| *wid == window)
             {
                 reactor.workspace_switch_manager.pending_focus_mouse_warp = None;
                 reactor.warp_mouse_for_focus(window);
@@ -583,6 +632,69 @@ impl LayoutManager {
         }
 
         Ok(any_frame_changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_core_foundation::{CGPoint, CGSize};
+
+    use super::*;
+    use crate::actor::app::{FrameMode, Request};
+    use crate::actor::reactor::testing::{Apps, make_windows, space_state_event, test_reactor};
+
+    #[test]
+    fn workspace_switch_keeps_strict_width_for_clipped_tiles() {
+        let rect = |x, width| CGRect::new(CGPoint::new(x, 0.), CGSize::new(width, 800.));
+        let (screen, neighbor) = (rect(0., 1000.), rect(-1000., 1000.));
+        let space = SpaceId::new(1);
+        let mut reactor = test_reactor();
+        reactor.handle_event(space_state_event(vec![screen, neighbor], vec![
+            Some(space),
+            Some(SpaceId::new(2)),
+        ]));
+        let mut apps = Apps::new();
+        apps.make_app_and_settle(&mut reactor, 1, make_windows(2));
+        apps.requests();
+        let (left, right) = (WindowId::new(1, 1), WindowId::new(1, 2));
+        reactor.state.windows.window_mut(left).unwrap().frame_monotonic = rect(20., 250.);
+        reactor.state.windows.window_mut(right).unwrap().frame_monotonic = rect(270., 500.);
+
+        let mut layout = PositionedLayout {
+            frames: vec![(left, rect(-250., 500.)), (right, rect(250., 500.))],
+            ..Default::default()
+        };
+        bound_scrolling_tiled_frames_to_screen(
+            &reactor,
+            &mut layout,
+            ScrollingDisplayBounds::for_screen(screen, &[screen, neighbor]).unwrap(),
+            &[left, right].into_iter().collect(),
+        );
+        assert!(
+            LayoutManager::apply_layout(
+                &mut reactor,
+                vec![(space, layout)],
+                false,
+                true,
+                false,
+                false,
+            )
+            .unwrap()
+        );
+        let writes = apps.requests();
+        for (wid, target, mode) in [
+            (left, rect(0., 250.), FrameMode::ScrollingClip(Direction::Left)),
+            (right, rect(250., 500.), FrameMode::Position),
+        ] {
+            assert!(
+                writes.iter().any(|request| matches!(
+                    request,
+                    Request::SetWindowFrames(frames, _, requested, true, _)
+                        if *requested == mode && frames == &[(wid, target)]
+                )),
+                "missing {mode:?} write for {wid:?}: {writes:?}"
+            );
+        }
     }
 }
 
