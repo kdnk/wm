@@ -53,10 +53,6 @@ impl DropPreview {
     }
 }
 
-fn interval_gap(a_min: f64, a_max: f64, b_min: f64, b_max: f64) -> f64 {
-    (b_min - a_max).max(a_min - b_max).max(0.0)
-}
-
 #[derive(Debug, Clone)]
 pub struct GroupContainerInfo {
     pub node_id: crate::model::tree::NodeId,
@@ -1068,63 +1064,14 @@ impl LayoutEngine {
         space_frames: &HashMap<SpaceId, CGRect>,
     ) -> Option<SpaceId> {
         let current = *space_frames.get(&current_space)?;
-        let mut best: Option<(f64, f64, SpaceId)> = None;
-        for &space in visible_spaces {
-            if space == current_space {
-                continue;
-            }
-            let Some(candidate) = space_frames.get(&space) else {
-                continue;
-            };
-            let (primary_gap, orth_gap) = match direction {
-                Direction::Left => (
-                    current.min().x - candidate.max().x,
-                    interval_gap(
-                        current.min().y,
-                        current.max().y,
-                        candidate.min().y,
-                        candidate.max().y,
-                    ),
-                ),
-                Direction::Right => (
-                    candidate.min().x - current.max().x,
-                    interval_gap(
-                        current.min().y,
-                        current.max().y,
-                        candidate.min().y,
-                        candidate.max().y,
-                    ),
-                ),
-                Direction::Up => (
-                    current.min().y - candidate.max().y,
-                    interval_gap(
-                        current.min().x,
-                        current.max().x,
-                        candidate.min().x,
-                        candidate.max().x,
-                    ),
-                ),
-                Direction::Down => (
-                    candidate.min().y - current.max().y,
-                    interval_gap(
-                        current.min().x,
-                        current.max().x,
-                        candidate.min().x,
-                        candidate.max().x,
-                    ),
-                ),
-            };
-            if primary_gap < 0.0 {
-                continue;
-            }
-            // Prefer aligned displays, then the nearest edge in the requested direction.
-            if best.as_ref().is_none_or(|&(orth, primary, _)| {
-                orth_gap < orth || (orth_gap == orth && primary_gap < primary)
-            }) {
-                best = Some((orth_gap, primary_gap, space));
-            }
-        }
-        best.map(|(_, _, space)| space)
+        crate::sys::screen::display_in_direction(
+            current,
+            direction,
+            visible_spaces.iter().copied().filter_map(|space| {
+                (space != current_space).then_some((space, *space_frames.get(&space)?))
+            }),
+            false,
+        )
     }
 
     // Explicit placement edits revoke recovery even when logical membership is unchanged.

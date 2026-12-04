@@ -6412,7 +6412,7 @@ fn display_index_selector_uses_physical_left_to_right_order() {
     ]));
 
     let selected = reactor
-        .screen_for_selector(&DisplaySelector::Index(0), None)
+        .screen_for_selector(&DisplaySelector::Index(0), None, false)
         .expect("expected display index 0 to resolve");
 
     assert_eq!(selected.frame, left);
@@ -6429,7 +6429,9 @@ fn display_uuid_selector_accepts_mixed_case() {
     reactor.handle_event(space_state_event_from_screens(screens));
     let selector = DisplaySelector::Uuid("8aae443c-a326-4ea4-a803-cf710b709e10".into());
     assert_eq!(
-        reactor.screen_for_selector(&selector, None).and_then(|screen| screen.space),
+        reactor
+            .screen_for_selector(&selector, None, false)
+            .and_then(|screen| screen.space),
         Some(SpaceId::new(2))
     );
 }

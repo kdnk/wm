@@ -78,7 +78,6 @@ use serde_with::serde_as;
 use tokio::sync::oneshot;
 use tracing::{debug, instrument, trace, warn};
 use transaction_manager::TransactionId;
-use wm_protocol::DirectionalDistance;
 
 use super::input;
 use crate::actor::app::{
@@ -3129,7 +3128,7 @@ impl Reactor {
                 );
             }
             Event::Command(Command::Reactor(ReactorCommand::MoveMouseToDisplay(selector))) => {
-                let screen = self.screen_for_selector(&selector, None).cloned();
+                let screen = self.screen_for_selector(&selector, None, false).cloned();
                 let focus_window = screen.as_ref().and_then(|screen| {
                     let space = screen.space?;
                     self.last_focused_window_in_space(space).or_else(|| {
@@ -3156,7 +3155,7 @@ impl Reactor {
                 );
             }
             Event::Command(Command::Reactor(ReactorCommand::FocusDisplay(selector))) => {
-                let screen = self.screen_for_selector(&selector, None).cloned();
+                let screen = self.screen_for_selector(&selector, None, false).cloned();
                 let focus_window = screen.as_ref().and_then(|screen| {
                     let space = screen.space?;
                     self.last_focused_window_in_space(space).or_else(|| {
@@ -3260,12 +3259,8 @@ impl Reactor {
                         FrameMode::DisplayTransfer,
                     ));
                 }
-                let origin = self
-                    .space_state
-                    .screen_by_space(source_space)
-                    .map(|screen| screen.frame.mid())
-                    .or_else(|| self.current_screen_center());
-                let Some(target_screen) = self.screen_for_selector(&selector, origin).cloned()
+                let Some(target_screen) =
+                    self.screen_for_selector(&selector, Some(source_space), false).cloned()
                 else {
                     warn!(
                         ?selector,
@@ -3302,17 +3297,9 @@ impl Reactor {
                     warn!("Move workspace to display ignored: source space unavailable");
                     return Ok(EventOutcome::no_change());
                 };
-                let origin = self
-                    .space_state
-                    .screen_by_space(source_space)
-                    .map(|screen| screen.frame.mid())
-                    .or_else(|| self.current_screen_center());
-                let target_screen = if wrap_around {
-                    self.screen_for_selector_wrapping(&selector, origin)
-                } else {
-                    self.screen_for_selector(&selector, origin)
-                };
-                let Some(target_screen) = target_screen.cloned() else {
+                let Some(target_screen) =
+                    self.screen_for_selector(&selector, Some(source_space), wrap_around).cloned()
+                else {
                     warn!(
                         ?selector,
                         "Move workspace to display ignored: target display not found"
@@ -7239,91 +7226,31 @@ impl Reactor {
             .filter(|&space| self.is_space_active(space))
     }
 
-    fn current_screen_center(&self) -> Option<CGPoint> {
-        if let Some(space) = self.raw_command_space() {
-            if let Some(screen) = self.space_state.screen_by_space(space) {
-                return Some(screen.frame.mid());
-            }
-        }
-
-        self.space_state.screens.first().map(|screen| screen.frame.mid())
-    }
-
-    fn screen_for_direction_from_point(
-        &self,
-        origin: CGPoint,
-        direction: Direction,
-        excluded_origin: Option<CGPoint>,
-    ) -> Option<&ScreenInfo> {
-        fn interval_gap(a_min: f64, a_max: f64, b_min: f64, b_max: f64) -> f64 {
-            if a_max < b_min {
-                b_min - a_max
-            } else if b_max < a_min {
-                a_min - b_max
-            } else {
-                0.0
-            }
-        }
-
-        let mut best: Option<(f64, f64, &ScreenInfo)> = None;
-
-        for screen in &self.space_state.screens {
-            let frame = screen.frame;
-
-            if frame.contains(origin) || excluded_origin.is_some_and(|point| frame.contains(point))
-            {
-                continue;
-            }
-
-            let min = frame.min();
-            let max = frame.max();
-
-            let (edge, orth_gap) = match direction {
-                Direction::Left => (
-                    CGPoint::new(max.x, origin.y),
-                    interval_gap(min.y, max.y, origin.y, origin.y),
-                ),
-                Direction::Right => (
-                    CGPoint::new(min.x, origin.y),
-                    interval_gap(min.y, max.y, origin.y, origin.y),
-                ),
-                Direction::Up => (
-                    CGPoint::new(origin.x, max.y),
-                    interval_gap(min.x, max.x, origin.x, origin.x),
-                ),
-                Direction::Down => (
-                    CGPoint::new(origin.x, min.y),
-                    interval_gap(min.x, max.x, origin.x, origin.x),
-                ),
-            };
-            let Some(primary_dist) =
-                (origin.x, origin.y).distance_in_direction((edge.x, edge.y), direction)
-            else {
-                continue;
-            };
-
-            let should_replace = best.as_ref().map_or(true, |(best_primary, best_orth, _)| {
-                primary_dist < *best_primary
-                    || (primary_dist == *best_primary && orth_gap < *best_orth)
-            });
-
-            if should_replace {
-                best = Some((primary_dist, orth_gap, screen));
-            }
-        }
-
-        best.map(|(_, _, screen)| screen)
-    }
-
     fn screen_for_selector(
         &self,
         selector: &DisplaySelector,
-        origin_override: Option<CGPoint>,
+        source_space: Option<SpaceId>,
+        wrap_around: bool,
     ) -> Option<&ScreenInfo> {
         match selector {
             DisplaySelector::Direction(direction) => {
-                let origin = origin_override.or_else(|| self.current_screen_center())?;
-                self.screen_for_direction_from_point(origin, *direction, None)
+                let screens = &self.space_state.screens;
+                let source = source_space
+                    .and_then(|space| self.space_state.screen_by_space(space))
+                    .or_else(|| {
+                        self.raw_command_space()
+                            .and_then(|space| self.space_state.screen_by_space(space))
+                    })
+                    .or_else(|| screens.first())?;
+                crate::sys::screen::display_in_direction(
+                    source.frame,
+                    *direction,
+                    screens
+                        .iter()
+                        .filter(|screen| screen.id != source.id)
+                        .map(|screen| (screen, screen.frame)),
+                    wrap_around,
+                )
             }
             DisplaySelector::Index(index) => self.screens_in_physical_order().get(*index).copied(),
             DisplaySelector::Uuid(uuid) => self
@@ -7332,59 +7259,6 @@ impl Reactor {
                 .iter()
                 .find(|screen| screen.display_uuid.eq_ignore_ascii_case(uuid)),
         }
-    }
-
-    fn screen_for_selector_wrapping(
-        &self,
-        selector: &DisplaySelector,
-        origin_override: Option<CGPoint>,
-    ) -> Option<&ScreenInfo> {
-        if let Some(screen) = self.screen_for_selector(selector, origin_override) {
-            return Some(screen);
-        }
-        let DisplaySelector::Direction(direction) = selector else {
-            return None;
-        };
-        let origin = origin_override.or_else(|| self.current_screen_center())?;
-        let screens = &self.space_state.screens;
-        let wrapped_origin = match direction {
-            Direction::Right => CGPoint::new(
-                screens
-                    .iter()
-                    .map(|screen| screen.frame.min().x)
-                    .min_by(|a, b| a.total_cmp(b))?
-                    - 1.0,
-                origin.y,
-            ),
-            Direction::Left => CGPoint::new(
-                screens
-                    .iter()
-                    .map(|screen| screen.frame.max().x)
-                    .max_by(|a, b| a.total_cmp(b))?
-                    + 1.0,
-                origin.y,
-            ),
-            Direction::Down => CGPoint::new(
-                origin.x,
-                screens
-                    .iter()
-                    .map(|screen| screen.frame.min().y)
-                    .min_by(|a, b| a.total_cmp(b))?
-                    - 1.0,
-            ),
-            Direction::Up => CGPoint::new(
-                origin.x,
-                screens
-                    .iter()
-                    .map(|screen| screen.frame.max().y)
-                    .max_by(|a, b| a.total_cmp(b))?
-                    + 1.0,
-            ),
-        };
-        // The source can be the outermost display on both edges when displays
-        // overlap along this axis (for example, vertically stacked displays).
-        // Wrapping must still choose another display.
-        self.screen_for_direction_from_point(wrapped_origin, *direction, Some(origin))
     }
 
     fn frame_on_display(
@@ -7463,8 +7337,7 @@ impl Reactor {
         if native == assigned {
             return None;
         }
-        let origin = self.space_state.screen_by_space(native)?.frame.mid();
-        let target = self.screen_for_selector(selector, Some(origin))?.space?;
+        let target = self.screen_for_selector(selector, Some(native), false)?.space?;
         if target != assigned {
             return None;
         }

@@ -14,6 +14,7 @@ use objc2_core_graphics::{CGDisplayBounds, CGError, CGGetActiveDisplayList, CGMa
 use objc2_foundation::{MainThreadMarker, NSArray, NSNumber, ns_string};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
+use wm_protocol::Direction;
 
 #[cfg(not(test))]
 use super::skylight::SLSGetSpaceManagementMode;
@@ -89,6 +90,52 @@ impl ScreenInfo {
     pub fn display_uuid_owned(&self) -> Option<String> {
         self.display_uuid_opt().map(|uuid| uuid.to_string())
     }
+}
+
+pub(crate) fn display_in_direction<T>(
+    source: CGRect,
+    direction: Direction,
+    candidates: impl Iterator<Item = (T, CGRect)>,
+    wrap_around: bool,
+) -> Option<T> {
+    fn interval_gap(a_min: f64, a_max: f64, b_min: f64, b_max: f64) -> f64 {
+        (b_min - a_max).max(a_min - b_max).max(0.0)
+    }
+    candidates
+        .filter_map(|(display, frame)| {
+            let (primary, perpendicular) = match direction {
+                Direction::Left | Direction::Right => (
+                    if direction == Direction::Left {
+                        source.min().x - frame.max().x
+                    } else {
+                        frame.min().x - source.max().x
+                    },
+                    interval_gap(source.min().y, source.max().y, frame.min().y, frame.max().y),
+                ),
+                Direction::Up | Direction::Down => (
+                    if direction == Direction::Up {
+                        source.min().y - frame.max().y
+                    } else {
+                        frame.min().y - source.max().y
+                    },
+                    interval_gap(source.min().x, source.max().x, frame.min().x, frame.max().x),
+                ),
+            };
+            if primary >= 0.0 {
+                Some((false, perpendicular, primary, display))
+            } else if wrap_around {
+                // The most negative gap is the opposite outer edge.
+                Some((true, primary, perpendicular, display))
+            } else {
+                None
+            }
+        })
+        .min_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+        })
+        .map(|(_, _, _, display)| display)
 }
 
 /// Resolve ordered intent against the caller's accepted managed user desktops.
