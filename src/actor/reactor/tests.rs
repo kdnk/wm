@@ -2193,11 +2193,14 @@ fn moving_a_tile_back_restores_width_after_destination_limits() {
         scrolling.preserve_window_sizes = true;
         scrolling.min_column_width_ratio = 0.25;
         scrolling.max_column_width_ratio = 1.0;
-        reactor.layout_manager.layout_engine.set_layout_settings(&reactor.config.settings.layout);
-        reactor.handle_event(space_state_event(
-            screens.to_vec(),
-            vec![Some(SpaceId::new(1)), Some(SpaceId::new(2))],
-        ));
+        reactor
+            .layout_manager
+            .layout_engine
+            .set_layout_settings(&reactor.config.settings.layout);
+        reactor.handle_event(space_state_event(screens.to_vec(), vec![
+            Some(SpaceId::new(1)),
+            Some(SpaceId::new(2)),
+        ]));
         let mut windows = make_windows(1);
         windows[0].frame = CGRect::new(screens[home].origin, CGSize::new(width, 400.));
         apps.make_app_and_settle(&mut reactor, 1, windows);

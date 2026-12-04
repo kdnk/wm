@@ -45,6 +45,24 @@ struct Column {
 }
 
 impl Column {
+    fn preserved_width(
+        &self,
+        constraints: &HashMap<WindowId, WindowLayoutConstraints>,
+        inactive: &HashSet<WindowId>,
+    ) -> Option<f64> {
+        match self.width {
+            ColumnWidth::Fixed(width) => Some(width),
+            ColumnWidth::Default => self
+                .windows
+                .iter()
+                .find(|wid| !inactive.contains(*wid))
+                .and_then(|wid| constraints.get(wid))
+                .map(|c| c.locked_width)
+                .filter(|w| w.is_finite() && *w > 0.0),
+            ColumnWidth::Proportion(_) => None,
+        }
+    }
+
     fn resolved_width(
         &self,
         view: f64,
@@ -54,16 +72,12 @@ impl Column {
         inactive: &HashSet<WindowId>,
     ) -> f64 {
         let ratio = match self.width {
-            ColumnWidth::Fixed(width) => return width.max(1.0),
+            ColumnWidth::Fixed(width) => width_ratio(view, gap, width),
             ColumnWidth::Proportion(ratio) => ratio,
-            ColumnWidth::Default => self
-                .windows
-                .iter()
-                .find(|wid| !inactive.contains(*wid))
-                .and_then(|wid| constraints.get(wid))
-                .map(|c| c.locked_width)
-                .filter(|w| settings.preserve_window_sizes && w.is_finite() && *w > 0.0)
+            ColumnWidth::Default if settings.preserve_window_sizes => self
+                .preserved_width(constraints, inactive)
                 .map_or(settings.column_width_ratio, |w| width_ratio(view, gap, w)),
+            ColumnWidth::Default => settings.column_width_ratio,
         };
         proportional_width(view, gap, clamp_ratio(ratio, settings))
     }
@@ -1054,23 +1068,12 @@ impl LayoutState {
         let bookmark = self.bookmark();
         let initial = matches!(self.viewport, Viewport::Uninitialized);
         if settings.preserve_window_sizes {
-            let tiling = compute_tiling_area(screen, gaps);
             for column in &mut self.columns {
                 if matches!(column.width, ColumnWidth::Default)
                     && column.windows.len() == 1
-                    && !inactive.contains(&column.windows[0])
-                    && constraints
-                        .get(&column.windows[0])
-                        .map(|c| c.locked_width)
-                        .is_some_and(|w| w.is_finite() && w > 0.0)
+                    && let Some(width) = column.preserved_width(constraints, inactive)
                 {
-                    column.width = ColumnWidth::Fixed(column.resolved_width(
-                        tiling.size.width,
-                        gaps.inner.horizontal,
-                        settings,
-                        constraints,
-                        inactive,
-                    ));
+                    column.width = ColumnWidth::Fixed(width);
                 }
             }
         }
@@ -1417,14 +1420,19 @@ impl ScrollingLayoutSystem {
         )
     }
 
-    pub(crate) fn width_before_expansion(&self, layout: LayoutId, window: WindowId) -> Option<f64> {
+    pub(crate) fn preserved_window_width(&self, layout: LayoutId, window: WindowId) -> Option<f64> {
         let state = self.layouts.get(layout)?;
+        let (index, _) = state.locate(window)?;
+        let column = &state.columns[index];
         let geometry = state.geometry.as_ref()?;
+        if column.windows.len() == 1
+            && let Some(width) = column.preserved_width(&geometry.constraints, &self.inactive)
+        {
+            return Some(width);
+        }
         if !self.settings.expand_single_column || geometry.columns.len() != 1 {
             return None;
         }
-        let (index, _) = state.locate(window)?;
-        let column = &state.columns[index];
         (column.id == geometry.columns[0].id).then(|| {
             column.resolved_width(
                 geometry.tiling.size.width,
