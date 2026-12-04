@@ -3232,18 +3232,14 @@ impl Reactor {
                     warn!("Move window to display ignored because no target window was resolved");
                     return Ok(EventOutcome::no_change());
                 };
-                let Some(window_state) = self.state.windows.window(window) else {
+                if !self.state.windows.contains_window(window) {
                     warn!(?window, "Move window to display ignored: unknown window");
                     return Ok(EventOutcome::no_change());
-                };
-                let window_server_id = window_state.info.sys_id;
-                let window_frame = window_state.frame_monotonic;
+                }
                 let source_space = self
                     .assigned_space_for_window_id(window)
-                    .or_else(|| self.best_space_for_window_id(window))
-                    .or_else(|| self.best_space_for_window(&window_frame, window_server_id));
-                let Some(source_space) = source_space.filter(|space| self.is_space_active(*space))
-                else {
+                    .filter(|space| self.is_space_active(*space));
+                let Some(source_space) = source_space else {
                     warn!(
                         ?window,
                         "Move window to display ignored: source space unavailable"
