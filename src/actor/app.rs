@@ -966,7 +966,7 @@ fn reconcile_frame(
     bounds: Option<ScrollingDisplayBounds>,
     mut before_write: impl FnMut(FrameWrites),
 ) -> Result<CGRect, AxError> {
-    let constrain = |frame| bounds.map_or(frame, |bounds| bounds.apply(frame));
+    let constrain = |frame| bounds.map_or(frame, |bounds| bounds.place_tile(frame));
     let mut target = constrain(target);
     if mode == FrameMode::Position {
         target.origin = constrain(CGRect::new(target.origin, hint.size)).origin;
@@ -1065,7 +1065,7 @@ fn write_interactive_frame(
             }
             return;
         }
-        frame = bounds.apply(CGRect::new(frame.origin, hint.size));
+        frame = bounds.place_tile(CGRect::new(frame.origin, hint.size));
     }
     before_write();
     if set_size || (source != FrameSource::Drag && !hint.size.same_as(frame.size)) {
@@ -3621,38 +3621,39 @@ mod frame_tests {
     }
 
     #[test]
-    fn macos_motion_resizes_stay_off_the_neighbor_display() {
+    fn shared_edge_resizes_use_the_accepted_width_to_keep_display_ownership() {
         let screen = rect(0., 0., 1000., 800.);
         let neighbor = rect(1000., 0., 1000., 800.);
         let from = rect(700., 0., 400., 600.);
-        let window = FakeWindow {
-            frame: Cell::new(from),
-            min_size: CGSize::new(600., 200.),
-            ..Default::default()
-        };
         let authority = FrameAuthority(
             None,
             ScrollingDisplayBounds::for_screen(screen, &[screen, neighbor]),
         );
-        let target = AuthorizedFrameTarget {
-            target: &window,
-            authority: &authority,
-        };
-        let mut accepted = from;
-        write_interactive_frame(
-            &target,
-            &mut accepted,
-            rect(690., 0., 420., 600.),
-            true,
-            FrameSource::Viewport,
-            || {},
-        );
-        assert_eq!(accepted, rect(400., 0., 600., 600.));
-        let placements = window.placements.borrow();
-        assert!(
-            placements.iter().all(|frame| frame.origin.x >= 0. && frame.max().x <= 1000.),
-            "resize crossed into the neighboring display: {placements:?}"
-        );
+        for (width, x) in [(600., 690.), (620., -619.), (640., -639.)] {
+            let window = FakeWindow {
+                frame: Cell::new(from),
+                min_size: CGSize::new(width, 200.),
+                ..Default::default()
+            };
+            let target = AuthorizedFrameTarget {
+                target: &window,
+                authority: &authority,
+            };
+            let mut accepted = from;
+            write_interactive_frame(
+                &target,
+                &mut accepted,
+                rect(690., 0., 420., 600.),
+                true,
+                FrameSource::Viewport,
+                || {},
+            );
+            assert_eq!(accepted, rect(x, 0., width, 600.));
+            let placements = window.placements.borrow();
+            let (last, interim) = placements.split_last().unwrap();
+            assert_eq!(*last, accepted);
+            assert!(interim.iter().all(|frame| frame.origin.x >= 0. && frame.max().x <= 1000.));
+        }
     }
 
     #[test]

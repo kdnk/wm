@@ -1492,7 +1492,7 @@ impl AnimationManager {
                 let (_, target) = layout.iter().find(|(wid, _)| *wid == owner)?;
                 let owner = reactor.state.windows.window(owner)?.frame_monotonic;
                 let target = target.round();
-                let target = bounds.map_or(target, |bounds| bounds.apply(target));
+                let target = bounds.map_or(target, |bounds| bounds.place_tile(target));
                 if target.origin.x == owner.origin.x {
                     return None;
                 }
@@ -1520,7 +1520,7 @@ impl AnimationManager {
             let target_frame = target_frame.round();
             let target_frame = bounds
                 .filter(|_| constrained)
-                .map_or(target_frame, |bounds| bounds.apply(target_frame));
+                .map_or(target_frame, |bounds| bounds.place_tile(target_frame));
             let current_frame = window.frame_monotonic;
             if !force_frames && target_frame.same_as(current_frame) {
                 continue;
@@ -2931,7 +2931,7 @@ mod tests {
         .unwrap();
         let first = WindowId::new(1, 1);
         let second = WindowId::new(1, 2);
-        for (delta, snapped_offset) in [(298., 0.), (1250., 1680.)] {
+        for (delta, swiping_x, snapped_offset) in [(298., 769., 0.), (1250., 4426., 1680.)] {
             let (handle, mut rx) = AppThreadHandle::channel();
             let mut system = ScrollingLayoutSystem::new(&ScrollingLayoutSettings {
                 alignment: ScrollingAlignment::Left,
@@ -2973,7 +2973,7 @@ mod tests {
             camera.presentation = prepare(&system);
             camera.sample(Instant::now());
             let written = collect_requests(&mut rx);
-            assert_animation_pos(&written[0], first, CGPoint::new(4426., -1859.));
+            assert_animation_pos(&written[0], first, CGPoint::new(swiping_x, -1859.));
             assert_animation_pos(&written[1], second, CGPoint::new(2747. - delta, -1859.));
 
             let release = system.end_viewport_gesture(layout, time, true).unwrap();

@@ -5723,7 +5723,7 @@ impl Reactor {
             if let Some(bounds) =
                 managers::ScrollingDisplayBounds::for_screen(screen.frame, &screens)
             {
-                frame = bounds.apply(frame);
+                frame = bounds.place_tile(frame);
             }
         }
         let screen = self

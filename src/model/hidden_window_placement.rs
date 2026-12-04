@@ -115,22 +115,26 @@ impl ScrollingDisplayBounds {
             .max(0.0)
     }
 
-    pub(crate) fn place_tile(self, mut frame: CGRect) -> CGRect {
+    pub(crate) fn place_tile(self, frame: CGRect) -> CGRect {
         let left = self.screen.origin.x;
         let right = self.screen.max().x;
         let reveal = HiddenWindowPlacement::REVEAL_PX;
-        // Fitting a clipped tile against a shared edge shifts it over its neighbor.
-        // Allow for rounding at both edges of a full-width tile.
-        frame.origin.x = match (self.left, self.right) {
-            (true, false) if frame.origin.x < left - reveal && frame.max().x < right - reveal => {
-                right - reveal
+        let mut placed = self.apply(frame);
+        // Separate Spaces clips a crossing tile to its owning display while the
+        // majority remains there. Allow for rounding of a display-filling tile.
+        let crosses_left = self.left && frame.origin.x < left && frame.max().x < right - reveal;
+        let crosses_right = self.right && frame.max().x > right && frame.origin.x > left + reveal;
+        if crosses_left || crosses_right {
+            let midpoint = frame.origin.x + frame.size.width / 2.;
+            if left < midpoint && midpoint < right {
+                placed.origin.x = frame.origin.x;
+            } else if crosses_left && !self.right {
+                placed.origin.x = right - reveal;
+            } else if crosses_right && !self.left {
+                placed.origin.x = left - frame.size.width + reveal;
             }
-            (false, true) if frame.max().x > right + reveal && frame.origin.x > left + reveal => {
-                left - frame.size.width + reveal
-            }
-            _ => frame.origin.x,
-        };
-        self.apply(frame)
+        }
+        placed
     }
 
     pub(crate) fn apply(self, mut frame: CGRect) -> CGRect {
