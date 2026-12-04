@@ -585,6 +585,15 @@ impl Input {
                 }
                 should_rebuild_mask = true;
             }
+            Request::Warp(_)
+            | Request::WarpRelative { .. }
+            | Request::FocusPointer(_)
+            | Request::HideOnFocus
+            | Request::EnforceHidden
+                if event::get_mouse_state() == Some(event::MouseState::Down) =>
+            {
+                state.show_mouse();
+            }
             Request::Warp(_) | Request::WarpRelative { .. } | Request::FocusPointer(_) => {
                 let point = match request {
                     Request::WarpRelative { from, to } => {
@@ -1799,7 +1808,11 @@ mod tests {
             Request::HideOnFocus,
             Request::Warp(target),
             Request::WarpRelative { from: None, to: visible },
-            Request::FocusPointer(FocusPointer { window: None, visible, retain: visible }),
+            Request::FocusPointer(FocusPointer {
+                window: None,
+                visible,
+                retain: visible,
+            }),
             Request::EnforceHidden,
         ] {
             if matches!(request, Request::EnforceHidden) {
