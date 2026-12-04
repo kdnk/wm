@@ -280,7 +280,7 @@ struct Geometry {
     gaps: GapSettings,
     constraints: HashMap<WindowId, WindowLayoutConstraints>,
     columns: Vec<ColumnGeometry>,
-    frames: Vec<(WindowId, CGRect)>,
+    frames: Arc<[(WindowId, CGRect)]>,
     bounds: (f64, f64),
     snaps: Vec<SnapPoint>,
 }
@@ -296,6 +296,16 @@ pub(crate) struct ViewportPresentation {
     width: f64,
     tiling: CGRect,
     screen: CGRect,
+    rebase: f64,
+    world: Option<StripGeometry>,
+    previous_world: Option<StripGeometry>,
+}
+
+#[derive(Clone, Debug)]
+struct StripGeometry {
+    frames: Arc<[(WindowId, CGRect)]>,
+    origin: f64,
+    viewport: f64,
 }
 
 /// Rendered scalar state, read only at semantic boundaries. Motion samples stay
@@ -311,9 +321,36 @@ pub(crate) struct PresentedViewport {
     pub timestamp: Instant,
     motion: Arc<Mutex<MotionHistory>>,
     omega: Option<f64>,
+    world: Option<StripGeometry>,
 }
 
 impl ViewportPresentation {
+    pub(crate) fn rebase_since(&self, old: &Self) -> f64 { self.rebase - old.rebase }
+
+    pub(crate) fn strip_frame(&self, mut world: CGRect) -> CGRect {
+        world.origin.x += self.tiling.origin.x - self.rebase;
+        world
+    }
+
+    pub(crate) fn previous_strip_frame(&self, wid: WindowId, target: CGRect) -> Option<CGRect> {
+        let world = self.previous_world.as_ref()?;
+        let mut frame = if self
+            .world
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(&current.frames, &world.frames))
+        {
+            target
+        } else {
+            world.frames.iter().find(|(w, _)| *w == wid)?.1.round()
+        };
+        frame.origin.x += world.origin;
+        Some(frame)
+    }
+
+    pub(crate) fn previous_offset(&self) -> Option<f64> {
+        self.previous_world.as_ref().map(|old| old.viewport + self.rebase)
+    }
+
     pub fn offset(&self) -> f64 { self.viewport.start_offset() }
 
     pub fn rendered_offset(&self) -> f64 {
@@ -421,6 +458,10 @@ impl ViewportPresentation {
             gesturing: self.gesturing(),
             timestamp: now,
             motion: self.motion.clone(),
+            world: self.world.clone().map(|mut world| {
+                world.viewport = rendered_offset - self.rebase;
+                world
+            }),
             omega: match &self.viewport {
                 Viewport::Animation(s) => Some(s.omega),
                 _ => None,
@@ -452,6 +493,10 @@ impl ViewportPresentation {
         self.logical_frame_at_offset(frame, 1., self.viewport.offset())
     }
 
+    pub(crate) fn park_frame(&self, frame: CGRect) -> CGRect {
+        park_frame(frame, self.tiling, self.screen)
+    }
+
     fn round_origin(mut frame: CGRect, scale: f64) -> CGRect {
         frame.origin.x = (frame.origin.x * scale).round() / scale;
         frame.origin.y = (frame.origin.y * scale).round() / scale;
@@ -468,11 +513,16 @@ fn translate_frame(
 ) -> CGRect {
     frame.origin.x += tiling.origin.x - offset;
     if park {
-        if frame.max().x <= tiling.origin.x {
-            frame.origin.x = screen.origin.x - frame.size.width + HiddenWindowPlacement::REVEAL_PX;
-        } else if frame.origin.x >= tiling.max().x {
-            frame.origin.x = screen.max().x - HiddenWindowPlacement::REVEAL_PX;
-        }
+        frame = park_frame(frame, tiling, screen);
+    }
+    frame
+}
+
+fn park_frame(mut frame: CGRect, tiling: CGRect, screen: CGRect) -> CGRect {
+    if frame.max().x <= tiling.origin.x {
+        frame.origin.x = screen.origin.x - frame.size.width + HiddenWindowPlacement::REVEAL_PX;
+    } else if frame.origin.x >= tiling.max().x {
+        frame.origin.x = screen.max().x - HiddenWindowPlacement::REVEAL_PX;
     }
     frame
 }
@@ -627,7 +677,7 @@ impl Geometry {
             gaps,
             constraints,
             columns,
-            frames,
+            frames: frames.into(),
             bounds: (0.0, 0.0),
             snaps: Vec::new(),
         };
@@ -857,6 +907,10 @@ struct LayoutState {
     #[serde(skip)]
     geometry: Option<Geometry>,
     #[serde(skip)]
+    rebase: f64,
+    #[serde(skip)]
+    presented_world: Option<StripGeometry>,
+    #[serde(skip)]
     motion: MotionHistory,
     // Only semantic restoration survives operations; no pending render-time actions.
     transient_restore: Option<ViewBookmark>,
@@ -974,6 +1028,8 @@ impl From<StoredLayoutState> for LayoutState {
             next_column_id: next,
             viewport: stored.viewport,
             geometry: None,
+            rebase: 0.,
+            presented_world: None,
             motion: MotionHistory::default(),
             transient_restore: stored.transient_restore,
             fullscreen_restore: stored.fullscreen_restore,
@@ -990,6 +1046,17 @@ impl From<StoredLayoutState> for LayoutState {
 }
 
 impl LayoutState {
+    fn strip_geometry(&self) -> Option<StripGeometry> {
+        let geometry = self.geometry.as_ref()?;
+        (self.fullscreen.is_empty() && self.fullscreen_within_gaps.is_empty()).then(|| {
+            StripGeometry {
+                frames: geometry.frames.clone(),
+                origin: geometry.tiling.origin.x - self.rebase,
+                viewport: self.viewport.offset() - self.rebase,
+            }
+        })
+    }
+
     fn selected(&self, inactive: &HashSet<WindowId>) -> Option<WindowId> {
         let (col, row) = self.selected_location(inactive)?;
         Some(self.columns[col].windows[row])
@@ -1100,7 +1167,9 @@ impl LayoutState {
             && let Some(column) = self.geometry.as_ref().unwrap().column(bookmark.column)
         {
             let old = self.viewport.offset();
-            self.viewport.rebase(column.world_x + bookmark.relative_offset - old);
+            let delta = column.world_x + bookmark.relative_offset - old;
+            self.rebase += delta;
+            self.viewport.rebase(delta);
         }
         self.reconcile_camera_bounds();
         self.reconcile_restored_view(settings);
@@ -1276,7 +1345,9 @@ impl LayoutState {
             if let (Some(old_x), Some(new)) =
                 (old_x, anchor.and_then(|id| self.geometry.as_ref()?.column(id)))
             {
-                self.viewport.rebase(new.world_x - old_x);
+                let delta = new.world_x - old_x;
+                self.rebase += delta;
+                self.viewport.rebase(delta);
             }
             self.reconcile_restored_view(settings);
         }
@@ -1579,6 +1650,9 @@ impl ScrollingLayoutSystem {
             width: g.tiling.size.width,
             tiling: g.tiling,
             screen: g.screen,
+            rebase: state.rebase,
+            world: state.strip_geometry(),
+            previous_world: state.presented_world.clone(),
         };
         let frames = g
             .frames
@@ -1596,8 +1670,15 @@ impl ScrollingLayoutSystem {
         Some((camera, frames))
     }
 
+    pub(crate) fn record_static_strip(&mut self, layout: LayoutId) {
+        if let Some(state) = self.layouts.get_mut(layout) {
+            state.presented_world = state.strip_geometry();
+        }
+    }
+
     pub(crate) fn commit_presented_viewport(&mut self, layout: LayoutId, p: &PresentedViewport) {
         if let Some(state) = self.layouts.get_mut(layout) {
+            state.presented_world = p.world.clone();
             state.viewport = if p.gesturing {
                 Viewport::Gesture(p.offset)
             } else if p.offset != p.target {

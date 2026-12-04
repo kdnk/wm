@@ -356,8 +356,11 @@ impl PresentedWindow {
                 if self.fixed && self.announced && self.motion.is_none() {
                     return None;
                 }
-                let base = presentation.frame_at_offset(self.to, self.fixed, scale, offset);
-                let mut frame = base;
+                let mut frame = if self.fixed {
+                    presentation.frame_at_offset(self.to, true, scale, offset)
+                } else {
+                    presentation.logical_frame_at_offset(self.to, scale, offset)
+                };
                 let mut velocity = FrameVelocity::default();
                 if !self.fixed {
                     velocity.origin.x = -camera_velocity;
@@ -375,13 +378,13 @@ impl PresentedWindow {
                 if !self.fixed
                     && let (Some(previews), Some(bounds), Some(wsid)) = (previews, bound, self.wsid)
                 {
-                    let mut logical = frame;
-                    logical.origin.x =
-                        presentation.logical_frame_at_offset(self.to, scale, offset).origin.x
-                            + (frame.origin.x - base.origin.x);
-                    previews
-                        .extend(preview_slice(self.wid, wsid, logical, bounds, scale, in_motion));
+                    previews.extend(preview_slice(self.wid, wsid, frame, bounds, scale, in_motion));
                 }
+                let frame = if self.fixed {
+                    frame
+                } else {
+                    presentation.park_frame(frame)
+                };
                 let constrained =
                     bound.map_or(frame, |bounds| bounds.for_motion(self.frame).place_tile(frame));
                 if constrained.origin.x != frame.origin.x {
@@ -414,13 +417,14 @@ fn preview_slice(
     scale: f64,
     in_motion: bool,
 ) -> Option<Slice> {
-    let clip = match bounds.tile_preview(frame, in_motion)? {
+    let clip = match bounds.tile_preview(frame)? {
         TilePreview::Warm => None,
         TilePreview::Visible(clip) => Some(clip),
     };
     Some(Slice {
         wid,
         wsid,
+        screen: bounds.screen,
         frame,
         clip,
         scale,
@@ -591,57 +595,94 @@ impl CameraAnimation {
         }
         let previous_cadence = previous.as_ref().map(|old| old.cadence);
         let now = Instant::now();
+        let moving_viewport = self.presentation.gesturing()
+            || self.presentation.animated()
+            || self.presentation.target() != self.presentation.offset();
         if self.animate && self.gesture.is_none() && !self.presentation.animated() {
             let (from, velocity) = if let Some(old) = &previous {
                 let (from, velocity) = old.presentation.position_velocity(now);
                 let (from, velocity) = old.presentation.constrain_native_motion(from, velocity);
                 // Continue in the semantic viewport's rebased coordinates.
                 (
-                    from + self.presentation.offset() - old.presentation.offset(),
+                    from + self.presentation.rebase_since(&old.presentation),
                     velocity,
                 )
             } else {
                 // Native frames can be clamped after parking. The viewport
                 // retains its own starting position when a target changes.
-                (self.presentation.offset(), 0.0)
+                (
+                    self.presentation.previous_offset().unwrap_or(self.presentation.offset()),
+                    0.0,
+                )
             };
             self.presentation.retarget(from, velocity, now, self.duration);
-        }
-        if let Some(mut old) = previous {
-            for window in &mut self.windows {
-                if let Some(old) = old.windows.iter().find(|old| old.wid == window.wid) {
-                    window.frame = old.frame;
-                    window.velocity = old.velocity;
-                    window.leased = old.leased;
-                }
-            }
-            old.windows.retain(|old| !self.windows.iter().any(|new| new.wid == old.wid));
-            old.stop();
         }
         self.geometry_started = now;
         self.geometry_progress = 0.0;
         self.cadence.retarget(previous_cadence, now);
         let (offset, camera_velocity) = self.native_viewport_motion(now);
         for window in &mut self.windows {
+            let prior = previous.as_ref().and_then(|camera| {
+                camera.windows.iter().find(|w| w.wid == window.wid).map(|w| (camera, w))
+            });
+            if let Some((_, old)) = prior {
+                window.frame = old.frame;
+                window.velocity = old.velocity;
+                window.leased = old.leased;
+            }
             window.motion = None;
-            // A parked native frame may be on the opposite edge from its viewport frame.
-            if self.animate
-                && window.parent_offset.is_none()
-                && !self
-                    .bound
-                    .is_some_and(|bounds| bounds.is_parked_at_only_free_edge(window.frame))
-            {
+            if self.animate && window.parent_offset.is_none() {
                 let base =
                     self.presentation.frame_at_offset(window.to, window.fixed, self.scale, offset);
                 let mut velocity = window.velocity;
                 if !window.fixed {
                     velocity.origin.x += camera_velocity;
                 }
-                let residual = subtract_frame(window.frame, base);
+                let mut residual = subtract_frame(window.frame, base);
+                let parked = self
+                    .bound
+                    .is_some_and(|bounds| bounds.is_parked_at_only_free_edge(window.frame));
+                if !window.fixed {
+                    // Native parking and camera movement never change a tile's position in the strip.
+                    let target = self.presentation.strip_frame(window.to);
+                    let logical =
+                        self.presentation.logical_frame_at_offset(window.to, self.scale, offset);
+                    if let Some((camera, old)) = prior
+                        && !old.fixed
+                    {
+                        let (geometry, speed) =
+                            old.motion.map_or((CGRect::ZERO, FrameVelocity::default()), |spring| {
+                                spring.sample(camera.geometry_progress, camera.duration)
+                            });
+                        residual.origin.x = camera.presentation.strip_frame(old.to).origin.x
+                            - target.origin.x
+                            + geometry.origin.x;
+                        velocity.origin.x = speed.origin.x;
+                    } else if prior.is_none()
+                        && let Some(previous) = self
+                            .presentation
+                            .previous_strip_frame(window.wid, window.to)
+                            .filter(|previous| {
+                                moving_viewport || *previous != target || logical != base
+                            })
+                    {
+                        residual = subtract_frame(previous, target);
+                        velocity = FrameVelocity::default();
+                    } else if parked || (prior.is_none() && moving_viewport) {
+                        residual.origin.x = 0.;
+                        velocity.origin.x = 0.;
+                    } else {
+                        residual.origin.x = window.frame.origin.x - logical.origin.x;
+                    }
+                }
                 if !residual.same_as(CGRect::ZERO) || !velocity.is_zero() {
                     window.motion = Some(FrameSpring::new(residual, CGRect::ZERO, velocity));
                 }
             }
+        }
+        if let Some(mut old) = previous {
+            old.windows.retain(|old| !self.windows.iter().any(|new| new.wid == old.wid));
+            old.stop();
         }
     }
 
@@ -923,7 +964,12 @@ impl Reactor {
             )
     }
 
-    pub(super) fn publish_static_previews(&self, space: SpaceId, skip: Option<WindowId>) {
+    pub(super) fn publish_static_previews(&mut self, space: SpaceId, skip: Option<WindowId>) {
+        let workspaces = self.layout_manager.layout_engine.workspaces_mut();
+        if let Some((workspace, layout)) = workspaces.active_layout_for_space(space) {
+            let LayoutSystemKind::Scrolling(system) = &mut workspaces[workspace].layout_system;
+            system.record_static_strip(layout);
+        }
         let Some(preview) = &self.preview_tx else { return };
         let slices = (|| {
             if !self.previews_visible(space) {
@@ -3118,18 +3164,12 @@ mod tests {
                 camera.presentation = system.presentation(layout).unwrap().0;
                 camera.sample(Instant::now());
                 let scene = observer.snapshot();
-                assert!(scene.values().flatten().all(|s| if neighbor_x < 0. {
-                    s.frame.min().x <= screen.min().x
-                } else {
-                    s.frame.max().x >= screen.max().x
+                assert!(scene.values().flatten().all(|s| {
+                    s.screen == screen && s.frame.max().x >= -1000. && s.frame.min().x <= 2000.
                 }));
                 let slice =
                     scene.get(&camera.identity.space).into_iter().flatten().find(|s| s.wid == wid);
-                if offset == 1065. {
-                    assert!(slice.is_none());
-                    continue;
-                }
-                let slice = slice.expect("source touching shared seam");
+                let slice = slice.expect("visible or nearby tile has a capture source");
                 let x = if neighbor_x < 0. {
                     -offset
                 } else {
@@ -3155,7 +3195,10 @@ mod tests {
             system.end_viewport_gesture(layout, Duration::from_millis(500), false).unwrap();
             camera.presentation = system.presentation(layout).unwrap().0;
             camera.settle(Instant::now(), &mut FrameBatch::default());
-            assert!(observer.snapshot().is_empty());
+            let scene = observer.snapshot();
+            let settled = &scene[&camera.identity.space];
+            assert!(settled.iter().any(|s| s.wid == wid));
+            assert!(settled.iter().all(|s| !s.in_motion && s.clip.is_none()));
         }
     }
 
@@ -3185,8 +3228,7 @@ mod tests {
         LayoutManager::update_layout_instant(&mut reactor, Some(space), false).unwrap();
 
         let scene = observer.snapshot();
-        let slice = &scene[&space][0];
-        assert_eq!(slice.wid, wid);
+        let slice = scene[&space].iter().find(|s| s.wid == wid).unwrap();
         assert_eq!(slice.frame.size, first.size);
         let visible = slice.clip.unwrap();
         assert_eq!(visible.min().x, 0.);
@@ -3195,7 +3237,7 @@ mod tests {
         assert!(reactor.presentations.is_empty());
 
         reactor.cancel_window_presentations(vec![wid]);
-        assert!(observer.snapshot().is_empty());
+        assert!(observer.snapshot().values().flatten().all(|s| s.wid != wid));
         reactor.publish_static_previews(space, None);
         assert!(observer.snapshot().contains_key(&space));
         reactor.space_state.command_space = Some(space);
@@ -3210,7 +3252,118 @@ mod tests {
         reactor.handle_event(space_state_event(vec![rect(-1000., 0., 1000., 800.)], vec![
             Some(neighbor),
         ]));
-        assert!(observer.snapshot().is_empty());
+        assert!(!observer.snapshot().contains_key(&space));
+    }
+
+    #[test]
+    fn scroll_commands_and_regrabs_keep_the_native_and_preview_tiles_on_one_strip() {
+        use crate::common::config::ScrollingLayoutSettings;
+        use crate::layout_engine::systems::ScrollingLayoutSystem;
+
+        let screen = rect(0., 0., 1000., 800.);
+        let bounds =
+            ScrollingDisplayBounds::for_screen(screen, &[rect(-1000., 0., 1000., 800.)]).unwrap();
+        let mut system = ScrollingLayoutSystem::new(&ScrollingLayoutSettings {
+            column_width_ratio: 0.35,
+            preserve_window_sizes: false,
+            ..Default::default()
+        });
+        let layout = system.create_layout();
+        for pid in 1..=8 {
+            system.add_window_after_selection(layout, WindowId::new(pid, 1));
+        }
+        system.select_window(layout, WindowId::new(1, 1));
+        system.prepare_layout(layout, screen, &Default::default(), &Default::default());
+        let (handle, _rx) = AppThreadHandle::channel();
+        let (publisher, observer) = crate::actor::scrolling_preview::channel();
+        let camera = |system: &ScrollingLayoutSystem| {
+            let (presentation, world) = system.presentation(layout).unwrap();
+            let mut camera = motion_camera(&handle, screen, screen);
+            camera.bound = Some(bounds);
+            camera.preview = Some(publisher.clone());
+            camera.presentation = presentation;
+            camera.windows = world
+                .into_iter()
+                .map(|(wid, frame, _)| {
+                    let mut window = motion_camera(&handle, frame, frame).windows.pop().unwrap();
+                    window.wid = wid;
+                    window.wsid = Some(WindowServerId::new(wid.pid as u32));
+                    window
+                })
+                .collect();
+            camera
+        };
+        let check = |camera: &mut CameraAnimation, times: &[u64]| {
+            for &elapsed in times {
+                let now = camera.geometry_started + Duration::from_millis(elapsed);
+                camera.sample(now);
+                let (offset, _) = camera.native_viewport_motion(now);
+                let scene = observer.snapshot();
+                let slices = &scene[&camera.identity.space];
+                for window in &camera.windows {
+                    let logical = camera.presentation.logical_frame_at_offset(
+                        window.to,
+                        camera.scale,
+                        offset,
+                    );
+                    if bounds.tile_preview(logical).is_some() {
+                        let slice = slices.iter().find(|s| s.wid == window.wid).unwrap();
+                        assert_eq!(slice.frame, logical, "backing {:?} at {elapsed}ms", window.wid);
+                    }
+                    let native =
+                        camera.presentation.frame_at_offset(window.to, false, camera.scale, offset);
+                    assert_eq!(
+                        window.frame,
+                        bounds.place_tile(native),
+                        "native {:?} at {elapsed}ms",
+                        window.wid
+                    );
+                }
+            }
+        };
+        system.begin_viewport_gesture(layout, Instant::now());
+        system.update_viewport_gesture(layout, 0., Duration::ZERO);
+        system.update_viewport_gesture(layout, 450., Duration::from_millis(40));
+        let mut tracking = camera(&system);
+        tracking.sample(Instant::now());
+
+        // Lift includes motion received after the last display tick.
+        system.update_viewport_gesture(layout, 170., Duration::from_millis(50));
+        system.end_viewport_gesture(layout, Duration::from_millis(50), true).unwrap();
+        let mut settling = camera(&system);
+        settling.replace(Some(tracking));
+        settling.begin();
+        check(&mut settling, &[0, 10, 25, 45]);
+        system.commit_presented_viewport(layout, &settling.state.lock().viewport);
+
+        assert!(system.begin_viewport_gesture(layout, Instant::now()));
+        system.update_viewport_gesture(layout, -190., Duration::from_millis(65));
+        let mut regrab = camera(&system);
+        regrab.replace(Some(settling));
+        check(&mut regrab, &[0, 16]);
+        system.end_viewport_gesture(layout, Duration::from_millis(65), false).unwrap();
+        let mut done = camera(&system);
+        done.replace(Some(regrab));
+        check(&mut done, &[1000]);
+        assert!(!done.active);
+        system.commit_presented_viewport(layout, &done.state.lock().viewport);
+
+        // Each application's last reported frame can lag by a different amount after retirement.
+        system.scroll_by_delta(layout, 1.);
+        let mut command = camera(&system);
+        for (window, old) in command.windows.iter_mut().zip(&done.windows) {
+            window.frame = old.frame;
+            window.frame.origin.x += (window.wid.pid % 3) as f64 * 29.;
+            window.frame.size.width -= (window.wid.pid % 3) as f64 * 5.;
+        }
+        drop(done);
+        command.replace(None);
+        check(&mut command, &[0, 12, 28, 46]);
+        system.commit_presented_viewport(layout, &command.state.lock().viewport);
+        system.scroll_by_delta(layout, -0.75);
+        let mut reverse = camera(&system);
+        reverse.replace(Some(command));
+        check(&mut reverse, &[0, 12, 28, 46, 1000]);
     }
 
     #[test]
@@ -3965,6 +4118,7 @@ mod tests {
             );
             assert!(!window.leased);
         }
+        system.commit_presented_viewport(layout, &old.state.lock().viewport);
         manager.motions.push(Motion::Viewport(old));
         manager.publish_frames(&mut control, false);
         manager.retire();

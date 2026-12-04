@@ -12,6 +12,7 @@ use crate::sys::window_server::WindowServerId;
 pub(crate) struct Slice {
     pub wid: WindowId,
     pub wsid: WindowServerId,
+    pub screen: CGRect,
     pub frame: CGRect,
     pub clip: Option<CGRect>,
     pub scale: f64,

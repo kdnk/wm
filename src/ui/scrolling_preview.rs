@@ -1,5 +1,5 @@
 // Modified by kdnk for wm on 2026-12-05. Original attribution is preserved in LICENSE.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,17 +11,19 @@ use cgs::compositor::with_disabled_actions;
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSPanel, NSView, NSWindowCollectionBehavior,
-    NSWindowOrderingMode, NSWindowStyleMask,
+    NSBackingStoreType, NSColor, NSEvent, NSNormalWindowLevel, NSPanel, NSView,
+    NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect};
 use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID};
 use objc2_foundation::NSObjectProtocol;
+use objc2_quartz_core::CALayer;
 use tokio::sync::{Notify, watch};
 
 use crate::actor::app::WindowId;
 use crate::actor::reactor::{Event, Sender};
 use crate::actor::scrolling_preview::{Scene, Slice};
+use crate::sys::geometry::{CGRectExt, IsWithin};
 use crate::sys::screen::{CoordinateConverter, SpaceId};
 use crate::sys::timer::Timer;
 use crate::sys::window_server::{self, WindowServerId};
@@ -44,13 +46,13 @@ define_class!(
     }
 );
 
-struct Panel {
+struct Surface {
     window: Retained<NSPanel>,
-    pixels: PreviewLayer,
+    root: Retained<CALayer>,
 }
 
-impl Panel {
-    fn new(slice: &Slice, frame: CGRect, mtm: MainThreadMarker, tx: &Sender) -> Self {
+impl Surface {
+    fn new(frame: CGRect, view: &NSView, level: isize, mtm: MainThreadMarker) -> Self {
         let window = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
             frame,
@@ -59,13 +61,12 @@ impl Panel {
             false,
         );
         unsafe { window.setReleasedWhenClosed(false) };
+        window.setAnimationBehavior(NSWindowAnimationBehavior::None);
         window.setOpaque(false);
         window.setHasShadow(false);
         window.setHidesOnDeactivate(false);
         window.setFloatingPanel(false);
-        if let Some(level) = window_server::window_level(slice.wsid.as_u32()) {
-            window.setLevel(level);
-        }
+        window.setLevel(level);
         window.setMovable(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
         window.setBecomesKeyOnlyIfNeeded(true);
@@ -73,98 +74,186 @@ impl Panel {
         window.setCollectionBehavior(
             NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle,
         );
-        let view: Retained<SliceView> = unsafe {
-            msg_send![super(SliceView::alloc(mtm).set_ivars((slice.wid, tx.clone()))), initWithFrame: CGRect::new(CGPoint::ZERO, frame.size)]
-        };
         view.setWantsLayer(true);
-        window.setContentView(Some(&view));
+        window.setContentView(Some(view));
         let root = view.layer().expect("layer-backed scrolling preview");
         root.setMasksToBounds(true);
-        let pixels = PreviewLayer::new();
-        root.addSublayer(pixels.layer());
-        Self { window, pixels }
+        Self { window, root }
     }
 
-    fn present(
-        &mut self,
-        frame: CGRect,
-        clip: CGRect,
-        slice: &Slice,
-        sample: Option<&PreviewSurfaceFrame>,
-    ) {
-        with_disabled_actions(|| {
-            if self.window.frame() != frame {
-                self.window.setFrame_display(frame, false);
-            }
-            if let Some(sample) = sample {
-                self.pixels.set_surface_frame(sample);
-            }
-            let layer = self.pixels.layer();
-            if layer.contentsScale() != slice.scale {
-                layer.setContentsScale(slice.scale);
-            }
-            let image_frame = CGRect::new(
-                CGPoint::new(
-                    slice.frame.origin.x - clip.origin.x,
-                    clip.max().y - slice.frame.max().y,
-                ),
-                slice.frame.size,
-            );
-            if layer.frame() != image_frame {
-                layer.setFrame(image_frame);
-            }
-        });
+    fn join_space(&self, space: SpaceId) -> bool {
+        let id = WindowServerId::new(self.window.windowNumber() as u32);
+        window_server::move_window_to_space(id, space).is_ok()
+    }
+
+    fn set_frame(&self, frame: CGRect) {
+        if self.window.frame() != frame {
+            self.window.setFrame_display(frame, false);
+        }
     }
 }
 
-impl Drop for Panel {
+impl Drop for Surface {
     fn drop(&mut self) {
         self.window.orderOut(None);
         self.window.close();
     }
 }
 
+fn present_pixels(
+    pixels: &mut PreviewLayer,
+    slice: &Slice,
+    bounds: CGRect,
+    sample: &PreviewSurfaceFrame,
+) {
+    pixels.set_surface_frame(sample);
+    let layer = pixels.layer();
+    if layer.contentsScale() != slice.scale {
+        layer.setContentsScale(slice.scale);
+    }
+    let frame = CGRect::new(
+        CGPoint::new(
+            slice.frame.origin.x - bounds.origin.x,
+            bounds.max().y - slice.frame.max().y,
+        ),
+        slice.frame.size,
+    );
+    if layer.frame() != frame {
+        layer.setFrame(frame);
+    }
+}
+
+struct Panel {
+    surface: Surface,
+    pixels: PreviewLayer,
+}
+
+impl Panel {
+    fn new(slice: &Slice, frame: CGRect, mtm: MainThreadMarker, tx: &Sender) -> Self {
+        let view: Retained<SliceView> = unsafe {
+            msg_send![super(SliceView::alloc(mtm).set_ivars((slice.wid, tx.clone()))), initWithFrame: CGRect::new(CGPoint::ZERO, frame.size)]
+        };
+        let level = window_server::window_level(slice.wsid.as_u32()).unwrap_or(NSNormalWindowLevel);
+        let surface = Surface::new(frame, &view, level, mtm);
+        let pixels = PreviewLayer::new();
+        surface.root.addSublayer(pixels.layer());
+        Self { surface, pixels }
+    }
+}
+
+struct Underlay {
+    surface: Surface,
+    tiles: BTreeMap<(WindowId, WindowServerId), PreviewLayer>,
+    handoff: Option<Instant>,
+}
+
+impl Underlay {
+    fn new(space: SpaceId, frame: CGRect, mtm: MainThreadMarker) -> Option<Self> {
+        let view =
+            NSView::initWithFrame(NSView::alloc(mtm), CGRect::new(CGPoint::ZERO, frame.size));
+        let surface = Surface::new(frame, &view, NSNormalWindowLevel - 1, mtm);
+        surface.window.setIgnoresMouseEvents(true);
+        if !surface.join_space(space) {
+            return None;
+        }
+        Some(Self {
+            surface,
+            tiles: BTreeMap::new(),
+            handoff: None,
+        })
+    }
+
+    fn draw(&mut self, slice: &Slice, sample: &PreviewSurfaceFrame) {
+        let pixels = self.tiles.entry((slice.wid, slice.wsid)).or_insert_with(|| {
+            let pixels = PreviewLayer::new();
+            self.surface.root.addSublayer(pixels.layer());
+            pixels
+        });
+        present_pixels(pixels, slice, slice.screen, sample);
+    }
+}
+
 struct Source {
     since: Instant,
+    sample: Option<PreviewSurfaceFrame>,
+    previous_sample_at: Option<Instant>,
+    backs_motion: bool,
     panel: Option<Panel>,
 }
 
 struct Previews {
     captures: PreviewCaptureSession,
+    underlays: BTreeMap<SpaceId, Underlay>,
+    recent_samples: VecDeque<(WindowId, WindowServerId, Instant)>,
     sources: BTreeMap<(SpaceId, WindowId, WindowServerId), Source>,
+}
+
+fn capture_policy(slice: &Slice) -> (CaptureMode, i32) {
+    if slice.clip.is_some() {
+        (CaptureMode::Live, 2)
+    } else if slice.screen.intersection(&slice.frame).is_empty() {
+        (CaptureMode::Snapshot, -1)
+    } else if slice.in_motion {
+        (CaptureMode::Live, 1)
+    } else {
+        (CaptureMode::Snapshot, 0)
+    }
 }
 
 impl Previews {
     fn set_scene(&mut self, scene: &Scene) -> PreviewResult<()> {
+        self.sources.retain(|(space, wid, wsid), source| {
+            let keep = scene
+                .get(space)
+                .is_some_and(|slices| slices.iter().any(|s| s.wid == *wid && s.wsid == *wsid));
+            if !keep && let Some(sample) = &source.sample {
+                // Keep identities for two eight-source capture sets. cgs owns the pixels.
+                self.recent_samples.retain(|&(w, id, _)| (w, id) != (*wid, *wsid));
+                if self.recent_samples.len() == 16 {
+                    self.recent_samples.pop_front();
+                }
+                self.recent_samples.push_back((*wid, *wsid, sample.received_at()));
+            }
+            keep
+        });
         let mut requests = Vec::new();
         for (&space, slices) in scene {
             for slice in slices {
-                self.sources.entry((space, slice.wid, slice.wsid)).or_insert_with(|| Source {
-                    since: Instant::now(),
-                    panel: None,
+                self.sources.entry((space, slice.wid, slice.wsid)).or_insert_with(|| {
+                    let alpha =
+                        window_server::WindowIterator::new(&[slice.wsid]).and_then(|iter| {
+                            iter.advance().filter(|w| w.pid() == slice.wid.pid).map(|w| w.alpha())
+                        });
+                    let previous_sample_at = self
+                        .recent_samples
+                        .iter()
+                        .rfind(|&&(wid, wsid, _)| {
+                            wid == slice.wid && wsid == slice.wsid && alpha.is_some()
+                        })
+                        .map(|entry| entry.2);
+                    Source {
+                        since: Instant::now(),
+                        sample: None,
+                        previous_sample_at,
+                        backs_motion: alpha.is_some_and(|alpha| alpha >= 1.),
+                        panel: None,
+                    }
                 });
+                let (mode, priority) = capture_policy(slice);
                 requests.push(PreviewSource {
                     window_id: slice.wsid.as_u32(),
                     process_id: slice.wid.pid,
-                    mode: if slice.clip.is_some() || slice.in_motion {
-                        CaptureMode::Live
-                    } else {
-                        CaptureMode::Snapshot
-                    },
+                    mode,
                     resolution: CaptureResolution::Exact {
                         width: (slice.frame.size.width * slice.scale).round().max(1.) as usize,
                         height: (slice.frame.size.height * slice.scale).round().max(1.) as usize,
                     },
-                    priority: i32::from(slice.clip.is_some()),
+                    priority,
                     frame_interval: Duration::from_secs_f64(1. / 60.),
                 });
             }
         }
-        self.sources.retain(|(space, wid, wsid), _| {
-            scene
-                .get(space)
-                .is_some_and(|slices| slices.iter().any(|s| s.wid == *wid && s.wsid == *wsid))
-        });
+        self.underlays.retain(|space, _| scene.contains_key(space));
         self.captures.set_sources(&requests)
     }
 
@@ -172,42 +261,129 @@ impl Previews {
         self.captures.pump()?;
         let converter =
             CoordinateConverter::from_height(CGDisplayBounds(CGMainDisplayID()).size.height);
-        for (&space, slices) in scene {
-            for slice in slices {
-                let source = self.sources.get_mut(&(space, slice.wid, slice.wsid)).unwrap();
-                let Some(clip) = slice.clip else {
-                    source.panel = None;
+        with_disabled_actions(|| {
+            for (&space, slices) in scene {
+                let Some(first) = slices.first() else { continue };
+                let Some(screen_frame) = converter.convert_rect(first.screen) else {
                     continue;
                 };
-                let sample = self.captures.captured_frame(slice.wsid.as_u32()).filter(|sample| {
-                    sample.process_id() == slice.wid.pid && sample.received_at() >= source.since
-                });
-                let Some(frame) = converter.convert_rect(clip) else {
-                    continue;
-                };
-                let is_new = source.panel.is_none();
-                if is_new && sample.is_none() {
-                    continue;
+                let moving = slices.iter().any(|s| s.in_motion);
+                if !self.underlays.contains_key(&space)
+                    && let Some(underlay) = Underlay::new(space, screen_frame, mtm)
+                {
+                    self.underlays.insert(space, underlay);
                 }
-                let panel = source.panel.get_or_insert_with(|| Panel::new(slice, frame, mtm, tx));
-                panel.present(frame, clip, slice, sample.as_ref());
-                if !panel.pixels.has_frame() {
-                    source.panel = None;
-                    continue;
-                }
-                if is_new {
-                    let id = WindowServerId::new(panel.window.windowNumber() as u32);
-                    if window_server::move_window_to_space(id, space).is_err() {
+                for slice in slices {
+                    let source = self.sources.get_mut(&(space, slice.wid, slice.wsid)).unwrap();
+                    if let Some(sample) =
+                        self.captures.captured_frame(slice.wsid.as_u32()).filter(|sample| {
+                            sample.process_id() == slice.wid.pid
+                                && (sample.received_at() >= source.since
+                                    || Some(sample.received_at()) == source.previous_sample_at)
+                        })
+                    {
+                        if source.sample.is_none() {
+                            tracing::debug!(
+                                window_id = slice.wsid.as_u32(),
+                                elapsed_ms = source.since.elapsed().as_millis() as u64,
+                                in_motion = slice.in_motion,
+                                reused = sample.received_at() < source.since,
+                                "First scrolling preview sample received"
+                            );
+                        }
+                        source.sample = Some(sample);
+                    }
+                    if source.backs_motion
+                        && let (Some(sample), Some(underlay)) =
+                            (&source.sample, self.underlays.get_mut(&space))
+                    {
+                        underlay.draw(slice, sample);
+                    }
+                    let Some(clip) = slice.clip else {
+                        source.panel = None;
+                        continue;
+                    };
+                    let (Some(frame), Some(sample)) =
+                        (converter.convert_rect(clip), &source.sample)
+                    else {
+                        continue;
+                    };
+                    let is_new = source.panel.is_none();
+                    let panel =
+                        source.panel.get_or_insert_with(|| Panel::new(slice, frame, mtm, tx));
+                    panel.surface.set_frame(frame);
+                    present_pixels(&mut panel.pixels, slice, clip, sample);
+                    if !panel.pixels.has_frame() {
                         source.panel = None;
                         continue;
                     }
-                    panel.window.orderWindow_relativeTo(
-                        NSWindowOrderingMode::Above,
-                        slice.wsid.as_u32() as isize,
-                    );
+                    if is_new {
+                        if !panel.surface.join_space(space) {
+                            source.panel = None;
+                            continue;
+                        }
+                        panel.surface.window.orderWindow_relativeTo(
+                            NSWindowOrderingMode::Above,
+                            slice.wsid.as_u32() as isize,
+                        );
+                    }
+                }
+                if let Some(underlay) = self.underlays.get_mut(&space) {
+                    underlay.surface.set_frame(screen_frame);
+                    underlay
+                        .tiles
+                        .retain(|&(wid, wsid), _| self.sources.contains_key(&(space, wid, wsid)));
+                    let visible_pixels = slices.iter().any(|s| {
+                        !s.screen.intersection(&s.frame).is_empty()
+                            && underlay
+                                .tiles
+                                .get(&(s.wid, s.wsid))
+                                .is_some_and(PreviewLayer::has_frame)
+                    });
+                    if moving && visible_pixels {
+                        underlay.handoff = None;
+                        if !underlay.surface.window.isVisible() {
+                            underlay.surface.window.orderBack(None);
+                        }
+                    } else if underlay.surface.window.isVisible() {
+                        let now = Instant::now();
+                        let deadline = underlay
+                            .handoff
+                            .get_or_insert_with(|| now + Duration::from_millis(120));
+                        if now >= *deadline || !visible_pixels {
+                            underlay.surface.window.orderOut(None);
+                            underlay.handoff = None;
+                        } else if slices.iter().all(|slice| {
+                            let source = &self.sources[&(space, slice.wid, slice.wsid)];
+                            if !source.backs_motion
+                                || slice.screen.intersection(&slice.frame).is_empty()
+                            {
+                                return true;
+                            }
+                            if slice.clip.is_some() {
+                                return source.panel.is_some();
+                            }
+                            window_server::WindowIterator::new(&[slice.wsid]).is_some_and(|iter| {
+                                iter.advance().is_some_and(|w| {
+                                    w.pid() == slice.wid.pid
+                                        && w.bounds().is_within(1., slice.frame)
+                                })
+                            })
+                        }) {
+                            let hz = underlay
+                                .surface
+                                .window
+                                .screen()
+                                .map_or(60, |s| s.maximumFramesPerSecond().clamp(1, 60));
+                            *deadline =
+                                (*deadline).min(now + Duration::from_secs_f64(2. / hz as f64));
+                        }
+                    } else {
+                        underlay.handoff = None;
+                    }
                 }
             }
-        }
+        });
         Ok(())
     }
 }
@@ -238,6 +414,8 @@ pub(crate) async fn run(mut scenes: watch::Receiver<Scene>, tx: Sender) {
                         previews.insert(Previews {
                             captures,
                             sources: BTreeMap::new(),
+                            underlays: BTreeMap::new(),
+                            recent_samples: VecDeque::new(),
                         })
                     })
                 }
@@ -266,7 +444,11 @@ pub(crate) async fn run(mut scenes: watch::Receiver<Scene>, tx: Sender) {
                 }
             }
         }
+        let handoff = previews
+            .as_ref()
+            .and_then(|p| p.underlays.values().filter_map(|u| u.handoff).min());
         scene_changed = tokio::select! {
+            _ = async { Timer::sleep(handoff.unwrap().saturating_duration_since(Instant::now())).await }, if handoff.is_some() => false,
             changed = scenes.changed() => {
                 if changed.is_err() { return; }
                 scene = scenes.borrow_and_update().clone();
@@ -278,5 +460,44 @@ pub(crate) async fn run(mut scenes: watch::Receiver<Scene>, tx: Sender) {
                 true
             },
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_core_foundation::CGSize;
+
+    use super::*;
+
+    #[test]
+    fn visible_tiles_get_capture_capacity_before_offscreen_snapshots() {
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+        let mut tile = Slice {
+            wid: WindowId::new(1, 1),
+            wsid: WindowServerId::new(1),
+            screen,
+            frame: screen,
+            clip: None,
+            scale: 1.,
+            in_motion: false,
+        };
+        let (idle_mode, idle) = capture_policy(&tile);
+        tile.in_motion = true;
+        let (moving_mode, moving) = capture_policy(&tile);
+        tile.frame.origin.x = 900.;
+        tile.clip = Some(tile.screen.intersection(&tile.frame));
+        let (clipped_mode, clipped) = capture_policy(&tile);
+        tile.frame.origin.x = 1000.;
+        tile.clip = None;
+        let (outside_mode, outside) = capture_policy(&tile);
+        assert_eq!(
+            (clipped_mode, moving_mode),
+            (CaptureMode::Live, CaptureMode::Live)
+        );
+        assert_eq!(
+            (idle_mode, outside_mode),
+            (CaptureMode::Snapshot, CaptureMode::Snapshot)
+        );
+        assert!(clipped > moving && moving > idle && idle > outside && outside < 0);
     }
 }

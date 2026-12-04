@@ -21,6 +21,7 @@
 
 ## Verification
 
+- For fast-swipe checks, capture rendered frames during the swipe and reversal. Use distinct tile colors and an empty-workspace wallpaper sample to detect gaps both between windows and at the display edge. Confirm the tiles actually moved during the capture.
 - Use the [local checks](docs/verification.md#local-checks) to choose commands for your change. `bash scripts/verify-local.sh` covers tests, the minimum Rust version, and nightly formatting. Run `bash scripts/verify-integration.sh` as well when the guide calls for an integration check. Do not add GitHub Actions test jobs for pushes, pull requests, or releases.
 - Run the `sys::close_window` and wm-client tests after changing close behavior, then use the native close fixture in the guide.
 - After changing signing setup, release automation, or release installation, run the corresponding fixture in the local checks. Fixtures must leave the user's installation, service, signing material, keychains, certificate trust, and live Secrets untouched.

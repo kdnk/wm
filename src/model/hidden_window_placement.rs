@@ -24,7 +24,7 @@ impl HideCorner {
 /// A free edge can park a window with one point still visible.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScrollingDisplayBounds {
-    screen: CGRect,
+    pub(crate) screen: CGRect,
     left: bool,
     right: bool,
 }
@@ -92,34 +92,26 @@ impl ScrollingDisplayBounds {
         }
     }
 
-    pub(crate) fn tile_preview(self, logical: CGRect, in_motion: bool) -> Option<TilePreview> {
-        let (at_seam, offscreen_distance) = match (self.left, self.right) {
-            (true, false) => (
-                logical.min().x <= self.screen.min().x,
-                self.screen.min().x - logical.max().x,
-            ),
-            (false, true) => (
-                logical.max().x >= self.screen.max().x,
-                logical.min().x - self.screen.max().x,
-            ),
-            _ => return None,
-        };
-        if !at_seam
+    pub(crate) fn tile_preview(self, logical: CGRect) -> Option<TilePreview> {
+        if logical.is_empty()
+            || logical.max().x < self.screen.min().x - self.screen.size.width
+            || logical.min().x > self.screen.max().x + self.screen.size.width
             || logical.max().y <= self.screen.min().y
             || logical.min().y >= self.screen.max().y
         {
             return None;
         }
-        let clip = self.screen.intersection(&logical);
-        if clip.is_empty() {
-            // Start a parked window's stream just before the first pixel enters.
-            let lead = (logical.size.width / 2.).min(64.);
-            return (in_motion && offscreen_distance <= lead).then_some(TilePreview::Warm);
-        }
-        if self.is_parked_at_only_free_edge(self.place_tile(logical)) {
-            Some(TilePreview::Visible(clip))
+        let shared_edge = match (self.left, self.right) {
+            (true, false) => Some(self.screen.min().x),
+            (false, true) => Some(self.screen.max().x),
+            _ => None,
+        };
+        if shared_edge.is_some_and(|edge| logical.min().x < edge && edge < logical.max().x)
+            && self.is_parked_at_only_free_edge(self.place_tile(logical))
+        {
+            Some(TilePreview::Visible(self.screen.intersection(&logical)))
         } else {
-            in_motion.then_some(TilePreview::Warm)
+            Some(TilePreview::Warm)
         }
     }
 
@@ -288,6 +280,50 @@ mod tests {
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
         CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+    }
+
+    #[test]
+    fn scrolling_warms_tiles_within_one_viewport_and_clips_only_parked_seam_fragments() {
+        let screen = rect(0., 0., 1000., 800.);
+        for right in [false, true] {
+            let neighbor = rect(if right { 1000. } else { -1000. }, 0., 1000., 800.);
+            let bounds = ScrollingDisplayBounds::for_screen(screen, &[screen, neighbor]).unwrap();
+            let tile = |x: f64| rect(if right { 1000. - x - 400. } else { x }, 0., 400., 800.);
+            for x in [
+                -1400., -600., -400., -100., 0., 200., 800., 999., 1000., 2000.,
+            ] {
+                assert!(
+                    matches!(bounds.tile_preview(tile(x)), Some(TilePreview::Warm)),
+                    "x={x}, right={right}"
+                );
+            }
+            for x in [-200., -300., -399.] {
+                let frame = tile(x);
+                assert!(
+                    matches!(bounds.tile_preview(frame), Some(TilePreview::Visible(clip)) if clip == screen.intersection(&frame))
+                );
+            }
+            for x in [-1401., 2001.] {
+                assert!(bounds.tile_preview(tile(x)).is_none());
+            }
+            let below = rect(0., 800., 1000., 400.);
+            assert!(bounds.tile_preview(below).is_none());
+        }
+    }
+
+    #[test]
+    fn scrolling_warms_native_tiles_without_clickable_clips_on_single_and_interior_displays() {
+        let screen = rect(0., 0., 1000., 800.);
+        let neighbors = [rect(-1000., 0., 1000., 800.), rect(1000., 0., 1000., 800.)];
+        for others in [&[][..], &neighbors[..]] {
+            let bounds = ScrollingDisplayBounds::for_screen(screen, others).unwrap();
+            for x in [-600., -300., 4., 900., 1100.] {
+                assert!(matches!(
+                    bounds.tile_preview(rect(x, 0., 400., 800.)),
+                    Some(TilePreview::Warm)
+                ));
+            }
+        }
     }
 
     #[test]
