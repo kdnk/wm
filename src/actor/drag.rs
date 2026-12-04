@@ -408,11 +408,9 @@ impl DragActor {
             return false;
         }
         session.source.last_frame = frame;
-        session.kind = if session.source.origin_frame.size.same_as(frame.size) {
-            DragKind::NativeMove
-        } else {
-            DragKind::NativeResize
-        };
+        if !session.source.origin_frame.size.same_as(frame.size) {
+            session.kind = DragKind::NativeResize;
+        }
         if session.source.current_space != current_space {
             session.source.current_space = current_space;
             session.invalidate_drop();
