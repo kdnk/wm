@@ -321,6 +321,7 @@ impl Control {
 /// A quarter-pad drag moves one working-area width, independent of column size.
 const SCROLL_SENSITIVITY: f64 = 4.0;
 const VERTICAL_INTENT_DISTANCE: f64 = 0.03;
+const HORIZONTAL_INTENT_MARGIN: f64 = 0.01;
 fn swipe_recognizer(fingers: usize) -> GestureRecognizer {
     let mut recognizer = GestureRecognizer::new(fingers)
         .with_exact_finger_count(true)
@@ -451,11 +452,6 @@ impl DeviceSession {
                     let y = f64::from(swipe.translation.y);
                     if self.owner == Owner::Undecided {
                         let distance = x.abs().max(y.abs());
-                        if self.routes.vertical.is_some_and(|action| {
-                            distance < VERTICAL_INTENT_DISTANCE.min(action.threshold)
-                        }) {
-                            return;
-                        }
                         let axis = if x.abs() > y.abs() {
                             SwipeAxis::Horizontal
                         } else if y.abs() > x.abs() {
@@ -473,6 +469,16 @@ impl DeviceSession {
                             SwipeAxis::Horizontal => y,
                             SwipeAxis::Vertical => x,
                         };
+                        if let Some(vertical) = self.routes.vertical
+                            && distance < VERTICAL_INTENT_DISTANCE.min(vertical.threshold)
+                        {
+                            let clear_scroll = action.scrolling
+                                && x.abs() - y.abs() >= HORIZONTAL_INTENT_MARGIN
+                                && y.abs() <= action.tolerance;
+                            if !clear_scroll {
+                                return;
+                            }
+                        }
                         self.context.action = action;
                         let c = &self.context;
                         if perpendicular.abs() > action.tolerance {
@@ -1136,6 +1142,67 @@ mod tests {
             }
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn horizontal_scroll_starts_promptly_with_a_vertical_workspace_binding() {
+        let onsets = [-1., 1.].map(|direction| {
+            let (mut s, c, tx, mut rx) = setup_vertical(true, false);
+            let mut began = None;
+            for i in 0..=16 {
+                let time = Duration::from_millis(i * 8);
+                let x = 0.5 + direction * i as f32 * 0.00275;
+                let y = 0.5 + i as f32 * 0.00015;
+                s.frame(&frame(3, x, y), 3, time, &tx, &c);
+                if let Ok((_, event)) = rx.try_recv() {
+                    assert!(matches!(event, Event::Gesture(Lifecycle::Begin { .. })));
+                    assert!(began.replace(time).is_none());
+                    assert_eq!(c.latest(1).unwrap().total_x, 0.);
+                }
+                if let Some(sample) = c.latest(1)
+                    && sample.total_x != 0.
+                {
+                    assert_eq!(sample.total_x.signum(), f64::from(direction));
+                    return (began.unwrap(), time);
+                }
+            }
+            panic!("horizontal swipe produced no motion")
+        });
+        assert!(
+            onsets.iter().all(|&(begin, motion)| {
+                begin <= Duration::from_millis(32) && motion <= Duration::from_millis(40)
+            }),
+            "{onsets:?}"
+        );
+    }
+
+    #[test]
+    fn placement_wobble_can_turn_into_a_vertical_workspace_swipe() {
+        let (mut s, c, tx, mut rx) = setup_vertical(true, false);
+        for (i, (x, y)) in [
+            (0., 0.),
+            (0.005, 0.),
+            (0.018, 0.015),
+            (0.015, 0.04),
+            (0.01, 0.2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.frame(
+                &frame(3, 0.5 + x, 0.5 + y),
+                3,
+                Duration::from_millis(i as u64 * 8),
+                &tx,
+                &c,
+            );
+        }
+        assert!(matches!(
+            rx.try_recv().unwrap().1,
+            Event::Gesture(Lifecycle::Workspace { next: true, .. })
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(c.latest(1).is_none());
     }
 
     #[test]
