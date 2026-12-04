@@ -2795,6 +2795,33 @@ fn resizing_across_a_display_boundary_keeps_the_window_on_its_workspace() {
 }
 
 #[test]
+fn resizing_back_to_the_shared_display_edge_keeps_the_tile_on_its_display() {
+    let (mut reactor, window, _, source, _, mut frame, other) =
+        reactor_with_window_on_space1_two_displays();
+    frame.origin.x = other.min().x - frame.size.width;
+    reactor.state.windows.window_mut(window).unwrap().frame_monotonic = frame;
+    reactor.send_layout_event(LayoutEvent::WindowAdded(source, window));
+    let mut narrower = frame;
+    narrower.size.width -= 50.;
+    for resized in [narrower, frame] {
+        reactor.handle_event(Event::WindowFrameChanged(
+            window,
+            resized,
+            None,
+            Requested(false),
+            Some(MouseState::Down),
+        ));
+    }
+    window_server::set_window_under_cursor_override(Some(None));
+    reactor.handle_event(Event::MouseReleased {
+        button: crate::actor::drag::MouseButton::Left,
+        point: CGPoint::new(other.min().x, frame.mid().y),
+    });
+    window_server::set_window_under_cursor_override(None);
+    assert_eq!(reactor.assigned_space_for_window_id(window), Some(source));
+}
+
+#[test]
 fn native_cross_display_drop_removes_the_source_tile() {
     for already_arrived in [false, true] {
         let (mut reactor, wid, wsid, left, right, frame, right_screen) =
