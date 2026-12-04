@@ -11,6 +11,7 @@
 - Release signing uses the fixed identity prepared by `scripts/setup-release-signing.py` and pinned in `assets/release-signing.pem`. Restore the protected backup if local signing material is missing; do not generate a replacement for an established identity.
 - The fixed self-signed identity has no Team ID. macOS ignores legacy `AssociatedBundleIdentifiers` for this identity. App-bundle packaging alone does not prove a background-item name change; verify the native settings UI and backgroundtaskmanagement logs before changing release or service formats.
 - Build and sign releases locally. GitHub Actions is disabled for this repository. Publish the verified archive through GitHub Releases, using an immutable tag at the exact candidate SHA.
+- Invoking `$release` to release wm counts as an explicit request to push the verified release commit to `kdnk/wm`'s `main`, create the version tag, and publish the signed archive. A preparation-only request ends before the push.
 - Before reporting publication complete, download the public asset, compare it byte for byte with the verified archive, and run the installer in a temporary prefix. Confirm the installed version and the tag’s source SHA.
 - Release binaries target Apple silicon only. Preserve the legacy `wm-universal-macos-VERSION.tar.gz` asset name for existing installers.
 - Keep archive and signature failures from replacing installed binaries.

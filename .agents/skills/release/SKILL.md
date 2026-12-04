@@ -5,7 +5,9 @@ description: Prepare, publish, or retry a wm release. Choose the semantic versio
 
 # Release wm
 
-An explicit `$release` invocation or direct request to release or publish authorizes the version change, local commit, fast-forward of local and remote `main`, immutable tag, and GitHub Release. Respect narrower requests, including preparation only, publication only, or skipping installation. Editing this skill, requesting a version bump, or selecting the skill automatically does not authorize publication.
+A bare `$release` is an explicit request to release wm. After verification, push the release commit to `main` on `kdnk/wm`, create the immutable version tag at that commit, and publish the signed archive to GitHub Releases. The invocation authorizes the version bump, local commit, and publication without a second push confirmation. A direct request to release or publish wm carries the same permission.
+
+Follow any limits in the request. For example, `$release prepare only` ends after local verification, and `$release publish only` skips installation on the user’s Mac. A request to edit this skill or bump a version stays local. Automatic skill selection alone does not authorize a push.
 
 ## Choose the source and version
 
