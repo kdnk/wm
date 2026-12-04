@@ -14904,3 +14904,5 @@ fn managed_nonmodal_dialog_rule_tiles_preferences_and_preserves_raw_guard() {
     assert!(reactor.query_window_info(wid).is_none());
     assert!(reactor.transient_blocks_mouse_focus());
 }
+
+mod explicit_display_moves;
