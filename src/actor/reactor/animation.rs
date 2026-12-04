@@ -435,6 +435,13 @@ fn stage_windows(windows: &mut [PresentedWindow], sample: Sample<'_>, frames: &m
 }
 
 impl CameraAnimation {
+    fn native_viewport_motion(&self, now: Instant) -> (f64, f64) {
+        self.presentation.constrain_overscroll_motion(
+            self.presentation.rendered_offset(),
+            self.presentation.position_velocity(now).1,
+        )
+    }
+
     pub(super) fn sample(&mut self, now: Instant) {
         let mut frames = FrameBatch::default();
         self.sample_into(now, &mut frames);
@@ -495,12 +502,12 @@ impl CameraAnimation {
             progress
         };
         self.geometry_progress = progress;
-        let camera_velocity = self.presentation.position_velocity(now).1;
+        let (offset, camera_velocity) = self.native_viewport_motion(now);
         stage_windows(
             &mut self.windows,
             Sample::Viewport {
                 presentation: &self.presentation,
-                offset: self.presentation.rendered_offset(),
+                offset,
                 scale,
                 bound: self.bound,
                 progress,
@@ -533,6 +540,7 @@ impl CameraAnimation {
         if self.animate && self.gesture.is_none() && !self.presentation.animated() {
             let (from, velocity) = if let Some(old) = &previous {
                 let (from, velocity) = old.presentation.position_velocity(now);
+                let (from, velocity) = old.presentation.constrain_overscroll_motion(from, velocity);
                 // Continue in the semantic viewport's rebased coordinates.
                 (
                     from + self.presentation.offset() - old.presentation.offset(),
@@ -559,7 +567,7 @@ impl CameraAnimation {
         self.geometry_started = now;
         self.geometry_progress = 0.0;
         self.cadence.retarget(previous_cadence, now);
-        let camera_velocity = self.presentation.position_velocity(now).1;
+        let (offset, camera_velocity) = self.native_viewport_motion(now);
         for window in &mut self.windows {
             window.motion = None;
             // A parked native frame may be on the opposite edge from its viewport frame.
@@ -569,12 +577,8 @@ impl CameraAnimation {
                     .bound
                     .is_some_and(|bounds| bounds.is_parked_at_only_free_edge(window.frame))
             {
-                let base = self.presentation.frame_at_offset(
-                    window.to,
-                    window.fixed,
-                    self.scale,
-                    self.presentation.rendered_offset(),
-                );
+                let base =
+                    self.presentation.frame_at_offset(window.to, window.fixed, self.scale, offset);
                 let mut velocity = window.velocity;
                 if !window.fixed {
                     velocity.origin.x += camera_velocity;
@@ -904,6 +908,20 @@ impl Reactor {
                 })
             })
             .collect();
+        if let Some(bounds) = bound
+            && self.viewport_gesture.as_ref().is_some_and(|session| {
+                session.context.space == space
+                    && session.workspace == workspace
+                    && session.layout == layout
+                    && (presentation.gesturing() || (session.released && presentation.animated()))
+            })
+        {
+            presentation.constrain_overscroll(
+                bounds,
+                windows.iter().filter(|window| !window.fixed).map(|window| window.to),
+                scale,
+            );
+        }
         for (&dialog, parent) in &self.dialog_parents {
             let Some(owner) = windows.iter().find(|w| w.wid == parent.window) else {
                 continue;
@@ -2821,6 +2839,83 @@ mod tests {
         camera.sample(Instant::now() + Duration::from_secs(2));
         assert_eq!(camera.windows[0].frame, rest);
         assert!(!camera.active);
+    }
+
+    #[test]
+    fn overscroll_keeps_the_outermost_tile_visible_beside_another_display() {
+        use crate::common::config::{GapSettings, OuterGaps, ScrollingLayoutSettings};
+        use crate::layout_engine::systems::ScrollingLayoutSystem;
+
+        let screen = rect(0., 0., 1000., 800.);
+        for (delta, gap, limit_x) in [
+            (-200_f64, 0., 0.),
+            (200., 0., 0.),
+            (-200., 12., 24.),
+            (200., 12., 0.),
+        ] {
+            let (handle, mut rx) = AppThreadHandle::channel();
+            let wid = WindowId::new(1, 1);
+            let mut system = ScrollingLayoutSystem::new(&ScrollingLayoutSettings {
+                column_width_ratio: 1.,
+                max_column_width_ratio: 1.,
+                preserve_window_sizes: false,
+                ..Default::default()
+            });
+            let layout = system.create_layout();
+            system.add_window_after_selection(layout, wid);
+            let gaps = GapSettings {
+                outer: OuterGaps {
+                    left: gap,
+                    right: gap,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            system.prepare_layout(layout, screen, &Default::default(), &gaps);
+            let neighbor = rect(-delta.signum() * 1000., 0., 1000., 800.);
+            let bounds = super::super::managers::ScrollingDisplayBounds::for_screen(screen, &[
+                screen, neighbor,
+            ])
+            .unwrap();
+            let rest = rect(gap, 0., 1000. - 2. * gap, 800.);
+            let world = system.presentation(layout).unwrap().1[0].1;
+            let mut camera = motion_camera(&handle, rest, world);
+            camera.bound = Some(bounds);
+            let scale = camera.scale;
+            let prepare = |system: &ScrollingLayoutSystem| {
+                let (mut presentation, frames) = system.presentation(layout).unwrap();
+                presentation.constrain_overscroll(
+                    bounds,
+                    frames.into_iter().map(|(_, frame, _)| frame),
+                    scale,
+                );
+                presentation
+            };
+
+            assert!(system.begin_viewport_gesture(layout, Instant::now()));
+            let time = Duration::from_millis(20);
+            system.update_viewport_gesture(layout, delta, time);
+            camera.presentation = prepare(&system);
+            camera.sample(Instant::now());
+            let written = collect_requests(&mut rx);
+            assert_eq!(written.len(), 1);
+            assert_animation_pos(&written[0], wid, CGPoint::new(limit_x, 0.));
+
+            system.end_viewport_gesture(layout, time, true).unwrap();
+            camera.presentation = prepare(&system);
+            let released = camera.presentation.snapshot(Instant::now()).timestamp;
+            for elapsed in [0, 20, 60, 2000] {
+                camera.sample(released + Duration::from_millis(elapsed));
+                let frame = camera.windows[0].frame;
+                assert_eq!(frame.size, rest.size);
+                assert!(
+                    frame.origin.x >= 0. && frame.max().x <= 1000.,
+                    "{frame:?} at {elapsed}ms"
+                );
+            }
+            assert_eq!(camera.windows[0].frame, rest);
+            assert!(!camera.active);
+        }
     }
 
     #[test]

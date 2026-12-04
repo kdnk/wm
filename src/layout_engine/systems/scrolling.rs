@@ -24,7 +24,7 @@ use crate::layout_engine::{
     ColumnId, ColumnPlacement, Direction, HorizontalResizeAnchor, LayoutId, ResizeOrientation,
     WindowDropAction,
 };
-use crate::model::hidden_window_placement::HiddenWindowPlacement;
+use crate::model::hidden_window_placement::{HiddenWindowPlacement, ScrollingDisplayBounds};
 use crate::sys::geometry::Round;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
@@ -278,6 +278,7 @@ pub(crate) struct ViewportPresentation {
     viewport: Viewport,
     motion: Arc<Mutex<MotionHistory>>,
     bounds: (f64, f64),
+    overscroll_limits: Option<(f64, f64)>,
     width: f64,
     tiling: CGRect,
     screen: CGRect,
@@ -342,6 +343,42 @@ impl ViewportPresentation {
             Viewport::Gesture(_) => (self.rendered_offset(), self.motion.lock().visual_velocity()),
             _ => (self.offset(), 0.0),
         }
+    }
+
+    pub fn constrain_overscroll(
+        &mut self,
+        bounds: ScrollingDisplayBounds,
+        frames: impl Iterator<Item = CGRect> + Clone,
+        scale: f64,
+    ) {
+        // Moving the camera past a resting edge moves the tiles toward the opposite edge.
+        let (lower, upper) = self.bounds;
+        let right = bounds.overscroll_clearance(
+            Direction::Right,
+            frames
+                .clone()
+                .map(|frame| translate_frame(frame, lower, self.tiling, self.screen, true)),
+            scale,
+        );
+        let left = bounds.overscroll_clearance(
+            Direction::Left,
+            frames.map(|frame| translate_frame(frame, upper, self.tiling, self.screen, true)),
+            scale,
+        );
+        self.overscroll_limits = Some((lower - right, upper + left));
+    }
+
+    pub fn constrain_overscroll_motion(&self, offset: f64, velocity: f64) -> (f64, f64) {
+        if let Some((lower, upper)) = self.overscroll_limits {
+            let bounded = offset.clamp(lower, upper);
+            if bounded != offset
+                || (offset == lower && velocity < 0.0)
+                || (offset == upper && velocity > 0.0)
+            {
+                return (bounded, 0.0);
+            }
+        }
+        (offset, velocity)
     }
 
     pub fn update(&mut self, delta: f64, time: Duration) {
@@ -1517,6 +1554,7 @@ impl ScrollingLayoutSystem {
             viewport: state.viewport.clone(),
             motion: Arc::new(Mutex::new(motion)),
             bounds: g.bounds,
+            overscroll_limits: None,
             width: g.tiling.size.width,
             tiling: g.tiling,
             screen: g.screen,

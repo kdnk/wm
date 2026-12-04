@@ -1,5 +1,6 @@
 // Modified by kdnk for wm on 2026-11-15. Original attribution is preserved in LICENSE.
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use wm_protocol::Direction;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HideCorner {
@@ -82,6 +83,36 @@ impl ScrollingDisplayBounds {
             (false, true) => self.is_parked_left(frame),
             _ => false,
         }
+    }
+
+    pub(crate) fn overscroll_clearance(
+        self,
+        direction: Direction,
+        frames: impl Iterator<Item = CGRect>,
+        scale: f64,
+    ) -> f64 {
+        let left = self.screen.origin.x;
+        let right = self.screen.max().x;
+        let edge = match direction {
+            Direction::Left if self.left => (left * scale).ceil() / scale,
+            Direction::Right if self.right => right,
+            _ => return f64::INFINITY,
+        };
+        frames
+            .filter_map(|frame| {
+                let mut rounded = frame;
+                rounded.origin.x = (frame.origin.x * scale).round() / scale;
+                let placed = self.place_tile(rounded);
+                (!self.is_parked_left(placed) && !self.is_parked_right(placed)).then(|| {
+                    if direction == Direction::Left {
+                        frame.origin.x - edge
+                    } else {
+                        ((edge - frame.size.width) * scale).floor() / scale - frame.origin.x
+                    }
+                })
+            })
+            .fold(f64::INFINITY, f64::min)
+            .max(0.0)
     }
 
     pub(crate) fn place_tile(self, mut frame: CGRect) -> CGRect {
