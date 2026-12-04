@@ -367,7 +367,7 @@ impl PresentedWindow {
                 }
                 let frame = positive_size(frame, &mut velocity);
                 let constrained =
-                    bound.map_or(frame, |bounds| bounds.for_motion(self.frame).apply(frame));
+                    bound.map_or(frame, |bounds| bounds.for_motion(self.frame).place_tile(frame));
                 if constrained.origin.x != frame.origin.x {
                     velocity.origin.x = 0.0;
                 }
@@ -598,7 +598,7 @@ impl CameraAnimation {
                     && !self.presentation.gesturing()
                 {
                     let frame = self.presentation.target_frame(window.to, window.fixed, self.scale);
-                    let frame = self.bound.map_or(frame, |bounds| bounds.apply(frame));
+                    let frame = self.bound.map_or(frame, |bounds| bounds.place_tile(frame));
                     self.store.insert(wsid, txid, frame);
                 }
                 txid

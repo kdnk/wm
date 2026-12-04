@@ -84,6 +84,24 @@ impl ScrollingDisplayBounds {
         }
     }
 
+    pub(crate) fn place_tile(self, mut frame: CGRect) -> CGRect {
+        let left = self.screen.origin.x;
+        let right = self.screen.max().x;
+        let reveal = HiddenWindowPlacement::REVEAL_PX;
+        // Fitting a clipped tile against a shared edge shifts it over its neighbor.
+        // Allow for rounding at both edges of a full-width tile.
+        frame.origin.x = match (self.left, self.right) {
+            (true, false) if frame.origin.x < left - reveal && frame.max().x < right - reveal => {
+                right - reveal
+            }
+            (false, true) if frame.max().x > right + reveal && frame.origin.x > left + reveal => {
+                left - frame.size.width + reveal
+            }
+            _ => frame.origin.x,
+        };
+        self.apply(frame)
+    }
+
     pub(crate) fn apply(self, mut frame: CGRect) -> CGRect {
         let left = if self.left {
             self.screen.origin.x
@@ -268,6 +286,22 @@ mod tests {
             let bounds = ScrollingDisplayBounds::for_screen(screen, &[screen, neighbor]).unwrap();
             assert_eq!(bounds.apply(requested.round()), opposite);
             assert!(bounds.is_parked_at_only_free_edge(opposite.round()));
+        }
+    }
+
+    #[test]
+    fn full_width_tiles_stay_visible_on_fractional_displays() {
+        for (screen_x, neighbor_x, oversized_x) in
+            [(1000.25, 0.25, 999.), (1000.75, 2000.75, 1001.)]
+        {
+            let screen = rect(screen_x, 0., 1000., 800.);
+            let neighbor = rect(neighbor_x, 0., 1000., 800.);
+            let bounds = ScrollingDisplayBounds::for_screen(screen, &[screen, neighbor]).unwrap();
+            let rounded = rect(screen_x.round(), 0., 1000., 800.);
+            assert_eq!(bounds.place_tile(rounded), screen);
+
+            let oversized = rect(oversized_x, 0., 1001., 800.);
+            assert_eq!(bounds.place_tile(oversized), rect(screen_x, 0., 1001., 800.));
         }
     }
 

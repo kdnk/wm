@@ -244,7 +244,7 @@ fn bound_scrolling_tiled_frames_to_screen(
         {
             continue;
         }
-        *frame = bounds.apply(*frame);
+        *frame = bounds.place_tile(*frame);
     }
 }
 
