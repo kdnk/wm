@@ -12,6 +12,7 @@ use crate::actor::menu_bar;
 use crate::actor::reactor::{Event, Reactor, Sender};
 use crate::common::collections::{HashMap, HashSet};
 use crate::layout_engine::systems::LayoutSystem;
+use crate::model::WindowVisibility;
 use crate::model::server::{
     RuntimeDisplayData, RuntimeWindowData, RuntimeWorkspaceData, protocol_rect,
 };
@@ -459,9 +460,10 @@ impl Reactor {
                         .filter_map(|wid| {
                             let app = self.app_manager.apps.get(&wid.pid)?;
                             let window = self.state.windows.window(*wid)?;
-                            if window.info.sys_id.is_some_and(|id| {
-                                crate::sys::window_server::window_ordered_in(id) == Some(false)
-                            }) {
+                            if matches!(
+                                self.state.windows.record(*wid)?.visibility(),
+                                WindowVisibility::Hidden | WindowVisibility::Minimized
+                            ) {
                                 return None;
                             }
                             Some(menu_bar::MenuWindow {

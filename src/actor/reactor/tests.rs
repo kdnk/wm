@@ -8381,6 +8381,57 @@ fn empty_inventory_keeps_window_parked_on_inactive_workspace() {
 }
 
 #[test]
+fn raising_a_visible_window_skips_redundant_inventories() {
+    let (mut apps, mut reactor) = test_context();
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+    let wid = WindowId::new(7, 1);
+    apps.make_app_and_settle_on_screen(
+        &mut reactor,
+        screen,
+        SpaceId::new(1),
+        wid.pid,
+        make_windows(1),
+    );
+    let wsid = reactor.test_window_server_id(wid);
+    let refresh_count = |apps: &mut Apps| {
+        apps.requests()
+            .iter()
+            .filter(|r| matches!(r, Request::RefreshWindowInventory(_)))
+            .count()
+    };
+    assert!(reactor.state.windows.is_visible_admitted(wid));
+    reactor.handle_event(Event::WindowServerUnhidden(wsid));
+    assert_eq!(refresh_count(&mut apps), 0);
+
+    reactor.handle_event(Event::WindowServerHidden(wsid));
+    assert_eq!(refresh_count(&mut apps), 1);
+    reactor.handle_event(Event::WindowServerUnhidden(wsid));
+    reactor.discover_test_windows(wid.pid, vec![], vec![wid]);
+    assert_eq!(
+        refresh_count(&mut apps),
+        1,
+        "the real return needs a fresh inventory"
+    );
+    for _ in 0..2 {
+        reactor.handle_event(Event::WindowServerUnhidden(wsid));
+    }
+    reactor.discover_test_windows(wid.pid, vec![], vec![wid]);
+    assert_eq!(
+        refresh_count(&mut apps),
+        0,
+        "repeated raises during a scan need no follow-up"
+    );
+
+    reactor.state.windows.invalidate_ax_identity(wid);
+    reactor.handle_event(Event::WindowServerUnhidden(wsid));
+    assert_eq!(
+        refresh_count(&mut apps),
+        1,
+        "AX identity recovery still needs discovery"
+    );
+}
+
+#[test]
 fn window_hidden_requests_inventory_and_defers_during_display_churn() {
     let (mut apps, mut reactor) = test_context();
     let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));
@@ -14829,7 +14880,6 @@ fn menu_bar_native_visibility_omits_hidden_windows_without_retiring_layout_membe
     let canonical_columns = initial.context_workspaces()[0].columns.clone();
     assert!(canonical_columns.iter().any(|column| column.members.contains(&hidden)));
     assert_eq!(initial.context_workspaces()[0].key, owner.unwrap());
-    crate::sys::window_server::set_window_ordered_in_override(ids[1], Some(false));
     reactor.handle_event(Event::WindowServerHidden(ids[1]));
     let update = latest(&mut rx);
     assert_eq!(
@@ -14853,7 +14903,6 @@ fn menu_bar_native_visibility_omits_hidden_windows_without_retiring_layout_membe
     assert!(!inactive.is_active);
     assert_eq!(inactive.window_list.len(), 2);
     assert!(inactive.window_list.iter().all(|window| window.id != hidden));
-    crate::sys::window_server::set_window_ordered_in_override(ids[1], Some(true));
     reactor.handle_event(Event::WindowServerUnhidden(ids[1]));
     assert_eq!(latest(&mut rx).context_workspaces()[0].window_list.len(), 3);
     for id in ids {
@@ -14994,12 +15043,22 @@ fn inventory_native_ordering_out_preserves_scrolling_slot_and_refocus() {
                 original,
                 "native ordering and AX inventory omission must retain a live window's slot"
             );
+            assert!(!reactor.state.windows.is_window_visible(wsid));
             assert_eq!(reactor.state.windows.workspace_for_window(hidden), owner);
             assert!(reactor.state.windows.contains_window(hidden));
         }
         crate::sys::window_server::set_window_ordered_in_override(wsid, Some(true));
-        reactor.handle_event(Event::WindowServerUnhidden(wsid));
+        if native_hide_notification {
+            reactor.handle_event(Event::WindowServerUnhidden(wsid));
+            reactor.handle_event(Event::WindowServerHidden(wsid));
+            reactor.discover_test_windows(1, vec![], vec![survivors[0], hidden, survivors[1]]);
+            assert!(
+                !reactor.state.windows.is_window_visible(wsid),
+                "an older inventory cannot undo a newer hide"
+            );
+        }
         reactor.discover_test_windows(1, vec![], vec![survivors[0], hidden, survivors[1]]);
+        assert!(reactor.state.windows.is_window_visible(wsid));
         let (raise_tx, mut raise_rx) = actor::channel();
         reactor.communication_manager.raise_manager_tx = raise_tx;
         reactor.handle_event(Event::Command(Command::Reactor(ReactorCommand::FocusWindow {

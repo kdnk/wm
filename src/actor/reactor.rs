@@ -5173,6 +5173,18 @@ impl Reactor {
         );
         outcome.absorb(process_outcome);
         window_discovery::update_window_states(&mut self.state, new_windows);
+        // A native ordering change during this inventory schedules a newer scan.
+        if !self.window_inventory_manager.in_flight.contains_key(&pid) {
+            for wid in &known_visible {
+                if !inactive_windows.contains(wid)
+                    && let Some(record) = self.state.windows.record(*wid)
+                    && record.visibility() == crate::model::WindowVisibility::Hidden
+                    && let Some(wsid) = record.window_server_id()
+                {
+                    self.state.windows.mark_window_visible(wsid);
+                }
+            }
+        }
         for id in native_spaces.keys() {
             if let Some(wid) = self.state.windows.tracked_window_id(*id) {
                 self.sync_native_admission(wid);

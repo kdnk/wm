@@ -437,11 +437,20 @@ impl WindowStore {
         wsid: WindowServerId,
         visible: bool,
     ) -> Option<i32> {
-        let pid = self
-            .tracked_window_id(wsid)
+        let wid = self.tracked_window_id(wsid);
+        let pid = wid
             .map(|wid| wid.pid)
             .or_else(|| self.get_window_server_info(wsid).map(|info| info.pid));
-        self.set_native_visibility(wsid, visible);
+        let changed = self.set_native_visibility(wsid, visible);
+        // Raising an already visible window also produces an ordered-in notification.
+        if visible
+            && !changed
+            && wid.is_some_and(|wid| {
+                self.is_admitted(wid) && self.native_fullscreen_record_for_window(wid).is_none()
+            })
+        {
+            return None;
+        }
         pid
     }
 
@@ -454,6 +463,7 @@ impl WindowStore {
         mut observe: impl FnMut(WindowServerId, Option<WindowServerInfo>) -> InventoryWindowObservation,
     ) -> Vec<(WindowId, Option<WindowServerId>)> {
         let observed: HashSet<_> = observed.iter().copied().collect();
+        let mut ordered_out = Vec::new();
         let retired: Vec<_> = self
             .window_ids_for_pid(pid)
             .filter_map(|wid| {
@@ -474,6 +484,7 @@ impl WindowStore {
                     // AX omission can be caused by native ordering. After AX
                     // invalidation, omission plus ordering out confirms retirement;
                     // native suitability describes type, not AX liveness.
+                    ordered_out.push(wsid);
                     return None;
                 }
                 (observation.suitable == Some(false)
@@ -486,6 +497,9 @@ impl WindowStore {
                 .then_some((wid, Some(wsid)))
             })
             .collect();
+        for wsid in ordered_out {
+            self.mark_window_hidden(wsid);
+        }
         for &(wid, _) in &retired {
             self.remove_window(wid);
         }
