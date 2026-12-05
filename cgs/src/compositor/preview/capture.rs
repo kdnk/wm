@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -11,7 +11,7 @@ use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, ClassType, DeclaredClass, define_class, msg_send, sel};
-use objc2_core_foundation::{CFDictionary, CFRetained, CGRect};
+use objc2_core_foundation::{CFDictionary, CFRetained};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::*;
 use objc2_foundation::{
@@ -29,17 +29,12 @@ use super::{
     PreviewStats, SourceStatus, Wake,
 };
 
-// A retained SCK sample is immutable here. Pixel evidence takes a read-only
-// Core Video lock while the pool entry is pinned. Mailbox transfer hands the sample
+// A retained SCK sample is immutable here. No attachment mutation, base-address
+// access, or CPU writes are allowed. Exclusive mailbox transfer hands the sample
 // from the serial capture queue to the owner; Metal reads its IOSurface. Keeping
 // the *sample*, not just the IOSurface/texture, pins the CV pool entry until GPU
 // completion. CoreMedia retain/release may occur on either queue.
-pub(super) struct Sample(pub CFRetained<CMSampleBuffer>, Option<Snapshot>);
-
-struct Snapshot {
-    bounds: CGRect,
-    fills_buffer: OnceLock<bool>,
-}
+pub(super) struct Sample(pub CFRetained<CMSampleBuffer>);
 unsafe impl Send for Sample {}
 // Shared references only clone the retain or release after a command completes;
 // the immutable sample and its attachments are never mutated.
@@ -71,7 +66,7 @@ struct Mailbox {
     capture_to_gpu_us: u64,
 }
 impl Mailbox {
-    fn publish(&mut self, sample: &CMSampleBuffer, initial_bounds: Option<CGRect>) -> bool {
+    fn publish(&mut self, sample: &CMSampleBuffer) -> bool {
         if !unsafe { sample.is_valid() } {
             return false;
         }
@@ -82,10 +77,7 @@ impl Mailbox {
         if CVPixelBufferGetPixelFormatType(&image) != kCVPixelFormatType_32BGRA {
             return false;
         }
-        let sample = Sample(
-            unsafe { CFRetained::retain(std::ptr::NonNull::from(sample)) },
-            initial_bounds.map(|bounds| Snapshot { bounds, fills_buffer: OnceLock::new() }),
-        );
+        let sample = Sample(unsafe { CFRetained::retain(std::ptr::NonNull::from(sample)) });
         if self.latest.replace(sample).is_some() {
             self.replaced += 1;
         }
@@ -155,7 +147,7 @@ define_class!(
             }
             match status {
                 Some(0) if unsafe { sample.is_valid() } => {
-                    if !mailbox.publish(sample, None) {
+                    if !mailbox.publish(sample) {
                         return;
                     }
                 }
@@ -313,40 +305,6 @@ pub(super) struct Frame {
     pub(super) received: Instant,
 }
 impl Frame {
-    pub(super) fn unpadded_snapshot_at(
-        &self,
-        window_id: u32,
-        process_id: i32,
-        bounds: CGRect,
-        buffer_size: (usize, usize),
-    ) -> bool {
-        let Some(snapshot) = &self.sample.1 else { return false };
-        if self.dimensions != buffer_size || !same_bounds(snapshot.bounds, bounds) {
-            return false;
-        }
-        *snapshot.fills_buffer.get_or_init(|| {
-            window_bounds(window_id, process_id).is_some_and(|after| same_bounds(after, bounds))
-                && self.paints_buffer_edges()
-        })
-    }
-
-    fn paints_buffer_edges(&self) -> bool {
-        let Some(image) = (unsafe { self.sample.0.image_buffer() }) else { return false };
-        if CVPixelBufferGetPixelFormatType(&image) != kCVPixelFormatType_32BGRA { return false; }
-        let flags = CVPixelBufferLockFlags::ReadOnly;
-        if unsafe { CVPixelBufferLockBaseAddress(&image, flags) } != 0 { return false; }
-        let pointer = CVPixelBufferGetBaseAddress(&image).cast::<u8>();
-        let length = CVPixelBufferGetDataSize(&image);
-        let row = CVPixelBufferGetBytesPerRow(&image);
-        let painted = !pointer.is_null() && length <= isize::MAX as usize && {
-            // The retained BGRA buffer owns these bytes throughout the read-only lock.
-            let bytes = unsafe { std::slice::from_raw_parts(pointer, length) };
-            has_painted_edges(bytes, row, self.dimensions)
-        };
-        unsafe { CVPixelBufferUnlockBaseAddress(&image, flags) };
-        painted
-    }
-
     pub fn metal_texture(
         &self,
         device: &ProtocolObject<dyn MTLDevice>,
@@ -363,62 +321,6 @@ impl Frame {
             .get()
             .map(|texture| &**texture)
             .ok_or_else(|| PreviewError::Metal("missing imported texture".into()))
-    }
-}
-
-fn same_bounds(measured: CGRect, expected: CGRect) -> bool {
-    (measured.origin.x - expected.origin.x).abs() <= 1.01
-        && (measured.origin.y - expected.origin.y).abs() <= 1.01
-        && (measured.size.width - expected.size.width).abs() <= 1.01
-        && (measured.size.height - expected.size.height).abs() <= 1.01
-}
-
-// Aspect-preserving SCK buffers pad with transparent pixels. Opaque pixels at
-// all four extremes prove the content spans the requested rectangle.
-fn has_painted_edges(bytes: &[u8], row: usize, (width, height): (usize, usize)) -> bool {
-    if width < 3 || height < 3 || width > row / 4 || height > bytes.len() / row.max(1) {
-        return false;
-    }
-    let opaque = |x, y| bytes[y * row + x * 4 + 3] == 255;
-    [1, 2, 3].into_iter().all(|i| {
-        let x = (width - 1) / 4 * i;
-        let y = (height - 1) / 4 * i;
-        opaque(0, y) && opaque(width - 1, y) && opaque(x, 0) && opaque(x, height - 1)
-    })
-}
-
-#[cfg(test)]
-mod buffer_edge_tests {
-    use super::{has_painted_edges, same_bounds};
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-
-    #[test]
-    fn confirming_an_endpoint_requires_its_native_size_and_origin() {
-        let full = CGRect::new(CGPoint::new(0., 31.), CGSize::new(1920., 1049.));
-        let narrow = CGRect::new(CGPoint::new(960., 31.), CGSize::new(960., 1049.));
-        assert!(same_bounds(full, full));
-        assert!(!same_bounds(narrow, full));
-        assert!(!same_bounds(CGRect::new(narrow.origin, full.size), full));
-        assert!(!same_bounds(CGRect::new(full.origin, narrow.size), full));
-    }
-
-
-    #[test]
-    fn unpadded_bgra_content_must_reach_both_sides_and_both_ends() {
-        let (width, height, row) = (32, 20, 160);
-        let mut bytes = vec![0; height * row];
-        assert!(!has_painted_edges(&bytes, row, (width, height)));
-        for y in 0..height {
-            for x in 0..width / 2 { bytes[y * row + x * 4 + 3] = 255; }
-        }
-        assert!(!has_painted_edges(&bytes, row, (width, height)));
-        for y in 0..height {
-            for x in width / 2..width { bytes[y * row + x * 4 + 3] = 255; }
-        }
-        assert!(has_painted_edges(&bytes, row, (width, height)));
-        bytes[..row].fill(0);
-        assert!(!has_painted_edges(&bytes, row, (width, height)));
-        assert!(!has_painted_edges(&[], row, (width, height)));
     }
 }
 
@@ -679,7 +581,6 @@ struct Bootstrap {
     config: Retained<SCStreamConfiguration>,
     lease: Arc<StreamLease>,
     snapshot: bool,
-    exact_window: Option<(u32, i32)>,
 }
 unsafe impl Send for Bootstrap {}
 impl Bootstrap {
@@ -691,7 +592,6 @@ impl Bootstrap {
             config,
             lease,
             snapshot,
-            exact_window,
         } = self;
         {
             let m = mailbox.lock().unwrap();
@@ -728,14 +628,13 @@ impl Bootstrap {
         let keep_filter = filter.clone();
         let keep_config = config.clone();
         let keep_lease = lease.clone();
-        let initial_bounds = exact_window.and_then(|(id, pid)| window_bounds(id, pid));
         let callback = RcBlock::new(move |sample: *mut CMSampleBuffer, error: *mut NSError| {
             let _retained = (&keep_filter, &keep_config, &keep_lease);
             let mut m = initial.lock().unwrap();
             if m.closed || m.sequence != 0 {
                 return;
             }
-            let valid = unsafe { sample.as_ref() }.is_some_and(|sample| m.publish(sample, initial_bounds));
+            let valid = unsafe { sample.as_ref() }.is_some_and(|sample| m.publish(sample));
             if !valid && snapshot {
                 m.lifecycle = Lifecycle::Failed;
                 m.status = SourceStatus::Failed(
@@ -894,25 +793,6 @@ fn direct_windows(requested: &[(u32, i32)]) -> Vec<WindowDescription> {
     .unwrap_or_default()
 }
 
-fn window_bounds(id: u32, pid: i32) -> Option<CGRect> {
-    use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption, CGRectMakeWithDictionaryRepresentation, kCGWindowBounds, kCGWindowOwnerPID, kCGWindowNumber};
-    let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, id)?;
-    if list.count() != 1 { return None; }
-    unsafe {
-        let info = &*list.value_at_index(0).cast::<CFDictionary>();
-        let number = |key: &objc2_core_foundation::CFString| {
-            let value = info.value((key as *const objc2_core_foundation::CFString).cast()) as *const NSNumber;
-            value.as_ref().map(|number| number.longLongValue())
-        };
-        if number(kCGWindowNumber)? != i64::from(id) || number(kCGWindowOwnerPID)? != i64::from(pid) {
-            return None;
-        }
-        let value = info.value((kCGWindowBounds as *const objc2_core_foundation::CFString).cast());
-        let mut frame = CGRect::ZERO;
-        CGRectMakeWithDictionaryRepresentation(value.cast::<CFDictionary>().as_ref(), &mut frame).then_some(frame)
-    }
-}
-
 struct Opened {
     slot: Slot,
     setup_us: [u64; 3],
@@ -970,7 +850,6 @@ fn open_source(
         config: config.clone(),
         lease: lease.clone(),
         snapshot: request.mode == CaptureMode::Snapshot,
-        exact_window: matches!(request.resolution, CaptureResolution::Exact { .. }).then_some((request.window_id, request.process_id)),
     });
     let control = if request.mode == CaptureMode::Live {
         let output = Output::alloc().set_ivars(OutputState {

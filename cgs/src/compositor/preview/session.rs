@@ -25,11 +25,6 @@ impl PreviewSurfaceFrame {
     pub fn process_id(&self) -> i32 { self.process_id }
     pub fn received_at(&self) -> Instant { self.frame.received }
     pub fn texture_coordinates(&self) -> [f32; 4] { self.frame.uv }
-    /// Confirms an exact snapshot without frame attachments using its native geometry
-    /// before and after capture and the absence of padding in its immutable buffer.
-    pub fn unpadded_snapshot_at(&self, bounds: objc2_core_foundation::CGRect, buffer_size: (usize, usize)) -> bool {
-        self.frame.unpadded_snapshot_at(self.window_id, self.process_id, bounds, buffer_size)
-    }
     pub fn native_pixel_size(&self) -> Option<(usize, usize)> { self.frame.native_pixel_size }
 }
 

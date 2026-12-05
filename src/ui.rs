@@ -5,6 +5,4 @@ pub mod menu_bar;
 pub mod mission_control;
 pub(crate) mod motion;
 pub(crate) mod scrolling_preview;
-pub(crate) mod width_capture;
-pub(crate) mod width_transition;
 pub mod window_borders;

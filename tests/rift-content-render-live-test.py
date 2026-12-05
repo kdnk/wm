@@ -362,9 +362,8 @@ def run(args):
                 if strip is not None:
                     record["painted_strip"] = strip
                     check_widths(strip, initial_frame, samples[-1]["frames"][target["title"]], returns_to_start)
-                else:
-                    assert high - low > 10, f"{name}: fixture geometry did not change"
-                    assert len(interior) >= 3, f"{name}: resize jumped without intermediate native sizes"
+                assert high - low > 10, f"{name}: fixture geometry did not change"
+                assert len(interior) >= 3, f"{name}: resize jumped without intermediate native sizes"
                 if returns_to_start:
                     initial_size = initial["frames"][target["title"]][axis]
                     assert abs(values[-1] - initial_size) <= 1, (

@@ -196,9 +196,8 @@ def run(args):
                 if strip is not None:
                     record["painted_strip"] = strip
                     check_widths(strip, initial_frame, samples[-1]["frames"][target["title"]], returns_to_start)
-                else:
-                    assert high - low > 10, f"{name}: fixture geometry did not change"
-                    assert len(interior) >= 3, f"{name}: resize jumped without intermediate native sizes"
+                assert high - low > 10, f"{name}: fixture geometry did not change"
+                assert len(interior) >= 3, f"{name}: resize jumped without intermediate native sizes"
                 if returns_to_start:
                     assert abs(values[-1] - initial) <= 1, (
                         f"{name}: reversal ended at {values[-1]}, expected {initial}"
@@ -218,7 +217,7 @@ def run(args):
                     assert all(all(abs(a - b) <= 1 for a, b in zip(item, actual)) for item in tail), (
                         f"{name}: native geometry did not settle after the last target"
                     )
-                print(f"PASS {name}: intermediate {'painted' if strip else 'native'} sizes and settled target", flush=True)
+                print(f"PASS {name}: intermediate native sizes and settled target", flush=True)
             except AssertionError as error:
                 report["failures"].append(str(error))
                 print(f"FAIL {error}", flush=True)

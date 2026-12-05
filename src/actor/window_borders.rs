@@ -1,7 +1,4 @@
 // Modified by kdnk for wm on 2026-11-19. Original attribution is preserved in LICENSE.
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use objc2_core_foundation::CGRect;
 use tokio::sync::watch;
 
@@ -25,7 +22,6 @@ pub(super) struct BorderWindow {
 struct Scene {
     windows: BTreeMap<WindowServerId, BorderWindow>,
     focused: Option<WindowServerId>,
-    covered: BTreeMap<SpaceId, Vec<WindowServerId>>,
     settings: WindowBorderSettings,
     order_revision: u64,
 }
@@ -33,53 +29,14 @@ struct Scene {
 #[derive(Clone)]
 pub struct Publisher(watch::Sender<Scene>);
 
-pub struct Observer(watch::Receiver<Scene>, Rc<RefCell<WindowBorders>>);
-
-pub struct WidthBorders {
-    pub(crate) styles: Publisher,
-    renderer: Rc<RefCell<WindowBorders>>,
-}
-
-impl WidthBorders {
-    pub(crate) fn set_cover(&self, space: SpaceId, ids: &[WindowServerId]) {
-        self.styles.set_width_cover(space, ids);
-        self.renderer.borrow_mut().hide_tiles(ids);
-    }
-}
+pub struct Observer(watch::Receiver<Scene>);
 
 pub fn channel() -> (Publisher, Observer) {
     let (tx, rx) = watch::channel(Scene::default());
-    (Publisher(tx), Observer(rx, Rc::default()))
+    (Publisher(tx), Observer(rx))
 }
 
 impl Publisher {
-    pub(crate) fn width_style(&self, id: WindowServerId) -> Option<(f64, u32)> {
-        let scene = self.0.borrow();
-        let settings = scene.settings;
-        if !settings.enabled || !scene.windows.contains_key(&id) {
-            return None;
-        }
-        let color = if scene.focused == Some(id) {
-            settings.active_color
-        } else {
-            settings.inactive_color
-        };
-        (color >> 24 != 0).then_some((settings.width, color))
-    }
-
-    pub(crate) fn set_width_cover(&self, space: SpaceId, ids: &[WindowServerId]) {
-        self.0.send_if_modified(|scene| {
-            if ids.is_empty() {
-                return scene.covered.remove(&space).is_some();
-            }
-            if scene.covered.get(&space).is_some_and(|old| old == ids) {
-                return false;
-            }
-            scene.covered.insert(space, ids.to_vec());
-            true
-        });
-    }
-
     pub(super) fn set_windows(
         &self,
         settings: WindowBorderSettings,
@@ -126,18 +83,12 @@ impl Publisher {
 }
 
 impl Observer {
-    pub fn for_widths(&self, styles: Publisher) -> WidthBorders {
-        WidthBorders {
-            styles,
-            renderer: self.1.clone(),
-        }
-    }
-
     pub async fn run(
         mut self,
         notifications: window_notify::Sender,
-        mut previews: scrolling_preview::SliceObserver,
+        mut previews: scrolling_preview::Observer,
     ) {
+        let mut renderer = WindowBorders::default();
         let mut subscribed = false;
         let mut last_order = 0;
         let mut resizing = None;
@@ -170,18 +121,13 @@ impl Observer {
                             window: id,
                             frame,
                             dialog_parent: target.dialog_parent,
-                            visible: !resizing_tile
-                                && !scene
-                                    .covered
-                                    .get(&target.space)
-                                    .is_some_and(|ids| ids.contains(&id))
-                                && border_on_screen(target.screen, frame),
+                            visible: !resizing_tile && border_on_screen(target.screen, frame),
                         });
                     }
                 }
             }
             targets.sort_by_key(|target| target.dialog_parent.is_none());
-            self.1.borrow_mut().sync(
+            renderer.sync(
                 &targets,
                 scene.focused,
                 &scene.settings,
@@ -281,35 +227,6 @@ mod tests {
         assert_eq!(observer.0.borrow_and_update().order_revision, 3);
         publisher.set_focus(None);
         assert_eq!(observer.0.borrow().focused, None);
-    }
-
-    #[test]
-    fn a_width_cover_suppresses_only_its_tiles_and_uses_their_configured_colors() {
-        let (publisher, observer) = channel();
-        let a = WindowServerId(1);
-        let b = WindowServerId(2);
-        let space = SpaceId::new(1);
-        let other = SpaceId::new(2);
-        let window = BorderWindow {
-            space,
-            screen: CGRect::ZERO,
-            dialog_parent: None,
-        };
-        let settings = WindowBorderSettings {
-            enabled: true,
-            width: 3.,
-            active_color: 0xff00ff00,
-            inactive_color: 0xff0000ff,
-        };
-        publisher.set_windows(settings, BTreeMap::from([(a, window), (b, window)]));
-        publisher.set_focus(Some(a));
-        assert_eq!(publisher.width_style(a), Some((3., 0xff00ff00)));
-        assert_eq!(publisher.width_style(b), Some((3., 0xff0000ff)));
-        publisher.set_width_cover(space, &[a]);
-        publisher.set_width_cover(other, &[b]);
-        publisher.set_width_cover(space, &[]);
-        assert!(!observer.0.borrow().covered.contains_key(&space));
-        assert_eq!(observer.0.borrow().covered[&other], vec![b]);
     }
 
     #[test]

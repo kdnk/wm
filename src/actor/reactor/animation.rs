@@ -11,9 +11,7 @@ use super::TransactionId;
 use crate::actor::app::{AppThreadHandle, FrameMode, FrameSource, Request, WindowId, pid_t};
 use crate::actor::gesture::{Context, Control};
 use crate::actor::reactor::Reactor;
-use crate::actor::scrolling_preview::{
-    Backing, Publisher, Slice, WidthPlan, WidthTicket, WidthTile,
-};
+use crate::actor::scrolling_preview::{Backing, Publisher, Slice};
 use crate::common::collections::{HashMap, HashSet};
 use crate::layout_engine::systems::scrolling::{PresentedViewport, ViewportPresentation};
 use crate::layout_engine::{LayoutId, LayoutSystem, LayoutSystemKind, VirtualWorkspaceId};
@@ -109,10 +107,7 @@ type Frame = (WindowId, CGRect, bool, TransactionId, FrameSource);
 /// Reusable presenter-local batches: all motions on a display publish through
 /// one lock/wake per application, and terminal leases follow that publication.
 #[derive(Debug, Default)]
-struct FrameBatch {
-    apps: HashMap<(pid_t, bool), (AppThreadHandle, Vec<Frame>)>,
-    width_placements: Vec<WidthTicket>,
-}
+struct FrameBatch(HashMap<(pid_t, bool), (AppThreadHandle, Vec<Frame>)>);
 impl FrameBatch {
     fn extend(
         &mut self,
@@ -124,7 +119,7 @@ impl FrameBatch {
             return;
         }
         let (actor, pending) = self
-            .apps
+            .0
             .entry((pid, handle.constrains_scrolling()))
             .or_insert_with(|| (handle.clone(), Vec::new()));
         if !actor.same_actor(handle) || !actor.can_write_frames() {
@@ -134,13 +129,10 @@ impl FrameBatch {
     }
 
     fn flush(&mut self) {
-        for (handle, frames) in self.apps.values_mut() {
+        for (handle, frames) in self.0.values_mut() {
             if !frames.is_empty() {
                 handle.send_interactive_frames(frames.drain(..));
             }
-        }
-        for ticket in self.width_placements.drain(..) {
-            ticket.placed();
         }
     }
 }
@@ -259,29 +251,10 @@ pub(super) struct PresentedCamera {
 }
 
 #[derive(Debug)]
-enum WidthTransition {
-    AwaitingCover {
-        ticket: WidthTicket,
-        plan: Arc<WidthPlan>,
-        deadline: Instant,
-    },
-    AtEndpoint(WidthTicket),
-}
-
-impl WidthTransition {
-    fn ticket(&self) -> &WidthTicket {
-        match self {
-            Self::AwaitingCover { ticket, .. } | Self::AtEndpoint(ticket) => ticket,
-        }
-    }
-}
-
-#[derive(Debug)]
 pub struct CameraAnimation {
     pub(super) presentation: ViewportPresentation,
     windows: Vec<PresentedWindow>,
     resize_backing: Option<HashMap<WindowId, Backing>>,
-    width_transition: Option<WidthTransition>,
     geometry_started: Instant,
     geometry_progress: f64,
     duration: Duration,
@@ -529,115 +502,24 @@ impl CameraAnimation {
         }
     }
 
-    fn cancel_width(&mut self) {
-        if let Some(transition) = self.width_transition.take() {
-            transition.ticket().cancel();
-        }
-    }
-
     fn settle(&mut self, now: Instant, frames: &mut FrameBatch) {
-        self.cancel_width();
-        self.finish_geometry();
-        self.sample_into(now, frames);
-    }
-
-    fn finish_geometry(&mut self) {
         self.presentation.finish();
         self.animate = false;
         for window in &mut self.windows {
             window.motion = None;
             window.velocity = FrameVelocity::default();
         }
+        self.sample_into(now, frames);
     }
 
     fn sample_into(&mut self, now: Instant, frames: &mut FrameBatch) {
+        let scale = self.scale;
         if self.state.lock().stopped {
             self.stop();
         }
         if !self.active {
             return;
         }
-        if let Some(width) = self.width_transition.take() {
-            match width {
-                WidthTransition::AwaitingCover { ticket, plan, deadline } => {
-                    if let Some(stage) = ticket.requested_stage() {
-                        for window in &mut self.windows {
-                            let Some(tile) = stage.tiles.iter().find(|tile| tile.wid == window.wid)
-                            else {
-                                continue;
-                            };
-                            if tile.native_to == window.frame {
-                                continue;
-                            }
-                            let resize = tile.native_to.size != window.frame.size;
-                            window.frame = tile.native_to;
-                            frames.extend(
-                                &window.handle,
-                                window.wid.pid,
-                                std::iter::once((
-                                    window.wid,
-                                    window.frame,
-                                    resize,
-                                    window.txid,
-                                    FrameSource::Viewport,
-                                )),
-                            );
-                        }
-                        frames.width_placements.push(ticket.clone());
-                        self.width_transition = Some(WidthTransition::AwaitingCover {
-                            ticket,
-                            plan,
-                            deadline: now + Duration::from_millis(160),
-                        });
-                        return;
-                    }
-                    if now < deadline && (!ticket.ready_to_place() || ticket.is_sampling()) {
-                        self.width_transition =
-                            Some(WidthTransition::AwaitingCover { ticket, plan, deadline });
-                        return;
-                    }
-                    if ticket.is_sampling() {
-                        ticket.stage_complete();
-                    }
-                    let timed_out = now >= deadline && ticket.time_out(now);
-                    if timed_out || (ticket.is_finished() && !ticket.is_cancelled()) {
-                        let (offset, velocity) = self.native_viewport_motion(self.geometry_started);
-                        self.presentation.retarget(offset, velocity, now, self.duration);
-                        self.geometry_started = now;
-                        self.sample_geometry(now, frames);
-                        self.publish_state(now);
-                        return;
-                    }
-                    self.resize_backing = None;
-                    self.finish_geometry();
-                    self.sample_geometry(now, frames);
-                    frames.width_placements.push(ticket.clone());
-                    if !ticket.is_finished() {
-                        self.width_transition = Some(WidthTransition::AtEndpoint(ticket));
-                        self.active = true;
-                    }
-                }
-                WidthTransition::AtEndpoint(ticket) => {
-                    if now.saturating_duration_since(self.geometry_started)
-                        > self.duration + Duration::from_secs(1)
-                    {
-                        ticket.cancel();
-                    }
-                    self.active = !ticket.is_finished();
-                    if self.active {
-                        self.width_transition = Some(WidthTransition::AtEndpoint(ticket));
-                    }
-                }
-            }
-            self.publish_state(now);
-            return;
-        }
-        self.sample_geometry(now, frames);
-        self.publish_state(now);
-    }
-
-    fn sample_geometry(&mut self, now: Instant, frames: &mut FrameBatch) {
-        let scale = self.scale;
         if let Some((context, control, total, time)) = &mut self.gesture {
             if !control.valid(context.epoch) {
                 if let Some(preview) = &self.preview {
@@ -700,6 +582,7 @@ impl CameraAnimation {
             preview.set(self.identity.space, slices);
         }
         self.active = ongoing || self.windows.iter().any(|window| window.motion.is_some());
+        self.publish_state(now);
     }
 
     fn publish_state(&self, now: Instant) {
@@ -709,38 +592,13 @@ impl CameraAnimation {
         state.active = self.active;
     }
 
-    fn replace(&mut self, mut previous: Option<Self>) -> bool {
+    fn replace(&mut self, mut previous: Option<Self>) {
         if let Some(old) = &mut previous
             && (old.identity.workspace, old.identity.layout)
                 != (self.identity.workspace, self.identity.layout)
         {
             old.stop();
             previous = None;
-        }
-        if let Some(old) = &mut previous
-            && old.width_transition.is_some()
-            && self.animate
-            && self.gesture.is_none()
-            && !self.presentation.gesturing()
-            && self.preview.is_some()
-            && self.display == old.display
-            && self.scale == old.scale
-            && self.bound.map(|b| b.screen) == old.bound.map(|b| b.screen)
-            && self.windows.len() == old.windows.len()
-            && self.windows.iter().all(|next| {
-                old.windows.iter().any(|w| {
-                    w.wid == next.wid
-                        && w.wsid == next.wsid
-                        && w.fixed == next.fixed
-                        && self.presentation.target_frame(next.to, next.fixed, self.scale)
-                            == old.presentation.target_frame(w.to, w.fixed, old.scale)
-                })
-            })
-        {
-            std::mem::swap(&mut self.state, &mut old.state);
-            std::mem::swap(self, old);
-            self.publish_state(Instant::now());
-            return false;
         }
         let previous_cadence = previous.as_ref().map(|old| old.cadence);
         let now = Instant::now();
@@ -829,141 +687,41 @@ impl CameraAnimation {
                 }
             }
         }
-        let pending = previous.as_ref().filter(|old| {
-            matches!(&old.width_transition, Some(WidthTransition::AwaitingCover { ticket, .. }) if !ticket.is_finished())
-        });
-        self.resize_backing = self.width_resize_backing(offset, pending);
-        let continuing_native_width = previous.as_ref().is_some_and(|old| {
-            old.active && old.resize_backing.is_some() && old.width_transition.is_none()
-        });
-        let capture_timed_out = self.resize_backing.is_some()
-            && self
-                .preview
-                .as_ref()
-                .is_some_and(|preview| preview.continue_after_timeout(self.identity.space, now));
-        if !capture_timed_out
-            && !continuing_native_width
-            && let Some(plan) = self.width_plan(offset, pending)
-            && let Some(preview) = &self.preview
-        {
-            let plan = Arc::new(plan);
-            let deadline = match pending.and_then(|old| old.width_transition.as_ref()) {
-                Some(WidthTransition::AwaitingCover { ticket, deadline, .. })
-                    if !ticket.ready_to_place() =>
-                {
-                    *deadline
-                }
-                _ => now + Duration::from_millis(160),
-            };
-            if let Some(ticket) = preview.begin_width(self.identity.space, plan.clone()) {
-                self.width_transition =
-                    Some(WidthTransition::AwaitingCover { ticket, plan, deadline });
-            }
-        }
+        self.resize_backing = self.width_resize_backing(offset);
         if let Some(mut old) = previous {
             old.windows.retain(|old| !self.windows.iter().any(|new| new.wid == old.wid));
             old.stop();
         }
-        true
     }
 
-    fn width_endpoints(
-        &self,
-        w: &PresentedWindow,
-        offset: f64,
-        pending: Option<&Self>,
-    ) -> (CGRect, CGRect) {
-        let from = self.presentation.logical_frame_at_offset(w.to, self.scale, offset);
-        let from = pending
-            .and_then(|old| {
-                let window = old.windows.iter().find(|window| window.wid == w.wid)?;
-                Some(old.presentation.logical_frame_at_offset(
-                    window.to,
-                    old.scale,
-                    old.presentation.target(),
-                ))
-            })
-            .unwrap_or_else(|| w.motion.map_or(from, |spring| add_frame(from, spring.from)));
-        let to =
-            self.presentation
-                .logical_frame_at_offset(w.to, self.scale, self.presentation.target());
-        (from, to)
-    }
-
-    fn width_plan(&self, offset: f64, pending: Option<&Self>) -> Option<WidthPlan> {
+    fn width_resize_backing(&self, offset: f64) -> Option<HashMap<WindowId, Backing>> {
         let bounds = self.bound?;
-        if self.resize_backing.is_none()
-            || self.duration.is_zero()
-            || self.windows.iter().any(|w| w.fixed || w.parent_offset.is_some())
-        {
-            return None;
-        }
-        // Keep the original sources and their actual geometries until the first capture is visible.
-        let initial = match pending.and_then(|old| old.width_transition.as_ref()) {
-            Some(WidthTransition::AwaitingCover { ticket, plan, .. })
-                if !ticket.ready_to_place() =>
-            {
-                Some(plan)
-            }
-            _ => None,
-        };
-        let mut tiles = Vec::new();
-        for w in &self.windows {
-            let (from, to) = self.width_endpoints(w, offset, pending);
-            let original =
-                initial.and_then(|plan| plan.tiles.iter().find(|tile| tile.wid == w.wid));
-            if original.is_none()
-                && from.intersection(&bounds.screen).is_empty()
-                && to.intersection(&bounds.screen).is_empty()
-            {
-                continue;
-            }
-            let from = original.map_or(from, |tile| tile.from);
-            let native_to = bounds.for_motion(w.frame).place_tile(self.presentation.park_frame(to));
-            tiles.push(WidthTile {
-                wid: w.wid,
-                wsid: w.wsid?,
-                from,
-                to,
-                native_to,
-            });
-        }
-        (!tiles.is_empty()).then_some(WidthPlan {
-            screen: bounds.screen,
-            scale: self.scale,
-            display: self.display,
-            duration: self.duration,
-            tiles,
-        })
-    }
-
-    fn width_resize_backing(
-        &self,
-        offset: f64,
-        pending: Option<&Self>,
-    ) -> Option<HashMap<WindowId, Backing>> {
-        let bounds = self.bound?;
-        if !self.animate
-            || self.preview.is_none()
-            || self.gesture.is_some()
-            || self.presentation.gesturing()
-        {
+        if self.preview.is_none() || self.gesture.is_some() || self.presentation.gesturing() {
             return None;
         }
         let windows = self.windows.iter().filter(|w| !w.fixed && w.parent_offset.is_none());
-        let endpoints = |w: &PresentedWindow| self.width_endpoints(w, offset, pending);
         let mut resizing = windows.clone().filter(|w| {
-            let (from, to) = endpoints(w);
-            from.size.width != to.size.width
+            w.motion.is_some_and(|spring| spring.from.size.width != spring.to.size.width)
         });
         let selected = resizing.next()?;
+        let endpoints = |w: &PresentedWindow| {
+            let from = self.presentation.logical_frame_at_offset(w.to, self.scale, offset);
+            let from = w.motion.map_or(from, |spring| add_frame(from, spring.from));
+            let to = self.presentation.logical_frame_at_offset(
+                w.to,
+                self.scale,
+                self.presentation.target(),
+            );
+            (from, to)
+        };
         let (from, to) = endpoints(selected);
         let anchored = (from.min().x - to.min().x).abs() <= 1. / self.scale
             || (from.max().x - to.max().x).abs() <= 1. / self.scale;
         if !anchored
             || windows.clone().any(|w| {
-                let (a, b) = endpoints(w);
-                a.origin.y != b.origin.y || a.size.height != b.size.height
+                w.motion.is_some_and(|s| {
+                    s.from.origin.y != s.to.origin.y || s.from.size.height != s.to.size.height
+                })
             })
             || resizing.any(|w| {
                 let (a, b) = endpoints(w);
@@ -1018,9 +776,6 @@ impl CameraAnimation {
     }
 
     fn cancel_windows(&mut self, windows: &[WindowId]) {
-        if self.windows.iter().any(|w| windows.binary_search(&w.wid).is_ok()) {
-            self.cancel_width();
-        }
         self.windows.retain_mut(|window| {
             if windows.binary_search(&window.wid).is_ok() {
                 window.cancel(Some(&self.store));
@@ -1042,7 +797,6 @@ impl CameraAnimation {
     }
 
     pub(super) fn stop(&mut self) {
-        self.cancel_width();
         if std::mem::replace(&mut self.active, false) {
             for window in &mut self.windows {
                 window.cancel(Some(&self.store));
@@ -1454,7 +1208,6 @@ impl Reactor {
         let mut next = CameraAnimation {
             presentation,
             resize_backing: None,
-            width_transition: None,
             geometry_started: Instant::now(),
             geometry_progress: 0.0,
             duration: Duration::from_secs_f64(self.config.settings.animation_duration),
@@ -1473,7 +1226,9 @@ impl Reactor {
             bound,
         };
         let previous_was_absent = previous.is_none();
-        let begin = previous_was_absent || next.replace(previous);
+        if !previous_was_absent {
+            next.replace(previous);
+        }
         let windows = next.windows.iter().map(|w| w.wid).collect();
         let ids = next.windows.iter().map(|w| w.wid).collect();
         self.presentations.insert(space, ViewportHandle {
@@ -1489,9 +1244,7 @@ impl Reactor {
             if previous_was_absent {
                 next.replace(None);
             }
-            if begin {
-                next.begin();
-            }
+            next.begin();
             next.sample(now);
             self.presentations.get_mut(&space).unwrap().headless = Some(next);
             self.commit_presentations();
@@ -1723,16 +1476,14 @@ impl AnimationManager {
                         |m| matches!(m, Motion::Viewport(c) if c.identity.space == camera.identity.space),
                     )
                     .map(|idx| self.motions.swap_remove(idx));
-                let begin = camera.replace(old.map(|m| {
+                camera.replace(old.map(|m| {
                     let Motion::Viewport(c) = m else { unreachable!() };
                     c
                 }));
                 let mut windows: Vec<_> = camera.windows.iter().map(|w| w.wid).collect();
                 windows.sort_unstable();
                 self.stop_windows(&windows);
-                if begin {
-                    camera.begin();
-                }
+                camera.begin();
                 self.motions.push(Motion::Viewport(*camera));
             }
             Message::Stop(mut windows) => {
@@ -1780,7 +1531,7 @@ impl AnimationManager {
             motion.finish_frame();
         }
         if !self.has_work() {
-            self.frames.apps.clear();
+            self.frames.0.clear();
         }
         delay
     }
@@ -2142,29 +1893,45 @@ impl Motion {
         }
     }
 
-    fn stop_windows(&mut self, windows: &[WindowId]) {
+    fn windows_mut(&mut self) -> &mut Vec<PresentedWindow> {
         match self {
-            Self::Transition(a) => a.animation.windows.retain_mut(|window| {
-                if windows.binary_search(&window.wid).is_ok() {
-                    window.cancel(None);
-                    false
-                } else {
-                    true
-                }
-            }),
-            Self::Viewport(camera) => camera.cancel_windows(windows),
+            Self::Transition(a) => &mut a.animation.windows,
+            Self::Viewport(c) => &mut c.windows,
+        }
+    }
+
+    fn store(&self) -> Option<WindowTxStore> {
+        match self {
+            Self::Transition(_) => None,
+            Self::Viewport(c) => Some(c.store.clone()),
+        }
+    }
+
+    fn stop_windows(&mut self, windows: &[WindowId]) {
+        let store = self.store();
+        self.windows_mut().retain_mut(|window| {
+            if windows.binary_search(&window.wid).is_ok() {
+                window.cancel(store.as_ref());
+                false
+            } else {
+                true
+            }
+        });
+        if let Self::Viewport(c) = self
+            && c.windows.is_empty()
+        {
+            c.active = false;
         }
     }
 
     fn stop(&mut self) {
-        match self {
-            Self::Transition(a) => {
-                for window in &mut a.animation.windows {
-                    window.cancel(None);
-                }
-                a.animation.windows.clear();
-            }
-            Self::Viewport(camera) => camera.stop(),
+        let store = self.store();
+        for window in self.windows_mut().iter_mut() {
+            window.cancel(store.as_ref());
+        }
+        self.windows_mut().clear();
+        if let Self::Viewport(c) = self {
+            c.active = false;
         }
     }
 
@@ -2184,9 +1951,7 @@ impl Motion {
                 let direct = c.presentation.gesturing();
                 let terminal = c.geometry_progress < 1.0
                     && now.saturating_duration_since(c.geometry_started) >= c.duration;
-                if c.width_transition.is_none()
-                    && let Some(delay) = c.cadence.wait(now, direct || terminal || !c.animate)
-                {
+                if let Some(delay) = c.cadence.wait(now, direct || terminal || !c.animate) {
                     return Some(delay);
                 }
                 c.sample_into(now, frames);
@@ -2974,7 +2739,6 @@ mod tests {
                 announced: false,
             }],
             resize_backing: None,
-            width_transition: None,
             geometry_started: now,
             geometry_progress: 0.,
             duration: Duration::from_millis(300),
@@ -3815,347 +3579,8 @@ mod tests {
     }
 
     #[test]
-    fn width_cover_places_only_the_destination_after_the_presenter_is_ready() {
+    fn right_anchored_resize_moves_the_native_tile_over_the_narrow_backing() {
         let (handle, mut rx) = AppThreadHandle::channel();
-        let (preview, _scene) = crate::actor::scrolling_preview::channel();
-        let plans = preview.observe_widths();
-        let full = rect(0., 0., 1000., 800.);
-        let half = rect(500., 0., 500., 800.);
-        let mut camera = motion_camera(&handle, half, full);
-        camera.windows[0].wsid = Some(WindowServerId::new(1));
-        camera.bound = ScrollingDisplayBounds::for_screen(full, &[full]);
-        camera.preview = Some(preview.clone());
-        camera.replace(None);
-        let start = camera.geometry_started;
-        let space = camera.identity.space;
-        let request = plans.borrow()[&space].clone();
-        assert_eq!(request.plan.tiles[0].from, half);
-        assert_eq!(request.plan.tiles[0].to, full);
-        camera.sample(start + Duration::from_millis(20));
-        assert!(rx.try_recv().is_err());
-        request.ticket.covered();
-        camera.sample(start + Duration::from_millis(40));
-        assert!(request.ticket.is_placed());
-        assert!(
-            matches!(collect_requests(&mut rx).as_slice(), [Observed::Frame {frame,..}] if *frame == full)
-        );
-        camera.sample(start + Duration::from_millis(60));
-        assert!(rx.try_recv().is_err());
-
-        let mut next = motion_camera(&handle, full, half);
-        next.windows[0].wsid = Some(WindowServerId::new(1));
-        next.bound = camera.bound;
-        next.preview = Some(preview);
-        next.replace(Some(camera));
-        let reversed = plans.borrow()[&space].clone();
-        assert!(request.ticket.is_cancelled());
-        assert!(!reversed.ticket.ready_to_place());
-        assert_eq!(reversed.plan.tiles[0].to, half);
-        assert!(!request.ticket.covered());
-        let start = next.geometry_started;
-        next.sample(start + Duration::from_millis(20));
-        assert!(rx.try_recv().is_err());
-        reversed.ticket.covered();
-        next.sample(start + Duration::from_millis(30));
-        assert!(
-            matches!(collect_requests(&mut rx).as_slice(), [Observed::Frame {frame,..}] if *frame == half)
-        );
-        reversed.ticket.finish();
-        next.sample(start + Duration::from_millis(50));
-        assert!(!next.active);
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn a_cold_reversal_places_the_wide_capture_once_then_restores_the_latest_width() {
-        for capture_arrives in [true, false] {
-            let (handle, mut rx) = AppThreadHandle::channel();
-            let (preview, _scene) = crate::actor::scrolling_preview::channel();
-            let plans = preview.observe_widths();
-            let full = rect(0., 0., 1000., 800.);
-            let half = rect(500., 0., 500., 800.);
-            let make = |target| {
-                let mut camera = motion_camera(&handle, half, target);
-                camera.windows[0].wsid = Some(WindowServerId::new(1));
-                camera.bound = ScrollingDisplayBounds::for_screen(full, &[full]);
-                camera.preview = Some(preview.clone());
-                camera
-            };
-            let mut outward = make(full);
-            outward.replace(None);
-            let space = outward.identity.space;
-            let wider = plans.borrow()[&space].plan.clone();
-            let mut returning = make(half);
-            returning.replace(Some(outward));
-            let ticket = plans.borrow()[&space].ticket.clone();
-            let start = returning.geometry_started;
-            assert!(rx.try_recv().is_err());
-            ticket.request_stage(&wider);
-            returning.sample(start);
-            assert!(
-                matches!(collect_requests(&mut rx).as_slice(), [Observed::Frame { frame, .. }] if *frame == full)
-            );
-            returning.sample(start + Duration::from_millis(30));
-            assert!(rx.try_recv().is_err());
-            if capture_arrives {
-                ticket.stage_complete();
-            }
-            let elapsed = if capture_arrives { 40 } else { 160 };
-            returning.sample(start + Duration::from_millis(elapsed));
-            assert!(
-                matches!(collect_requests(&mut rx).as_slice(), [Observed::Frame { frame, .. }] if *frame == half)
-            );
-            assert!(ticket.is_placed());
-            ticket.finish();
-            returning.sample(start + Duration::from_millis(200));
-            assert!(rx.try_recv().is_err());
-        }
-    }
-
-    #[test]
-    fn refreshing_or_reversing_a_covered_width_before_placement_uses_only_the_latest_target() {
-        let (handle, mut rx) = AppThreadHandle::channel();
-        let (preview, _scene) = crate::actor::scrolling_preview::channel();
-        let plans = preview.observe_widths();
-        let full = rect(0., 0., 1000., 800.);
-        let half = rect(500., 0., 500., 800.);
-        let make = |to| {
-            let mut c = motion_camera(&handle, half, to);
-            c.windows[0].wsid = Some(WindowServerId::new(1));
-            c.bound = ScrollingDisplayBounds::for_screen(full, &[full]);
-            c.preview = Some(preview.clone());
-            c
-        };
-        let mut grow = make(full);
-        grow.replace(None);
-        let space = grow.identity.space;
-        let first = plans.borrow()[&space].ticket.clone();
-        first.covered();
-        let mut duplicate = make(full);
-        assert!(!duplicate.replace(Some(grow)));
-        assert!(!first.is_finished());
-        assert!(plans.borrow()[&space].ticket.ready_to_place());
-
-        let mut shrink = make(half);
-        assert!(shrink.replace(Some(duplicate)));
-        assert!(first.is_cancelled());
-        assert!(!first.is_placed());
-        let replacement = plans.borrow()[&space].clone();
-        assert_eq!(replacement.plan.tiles[0].from, full);
-        assert_eq!(replacement.plan.tiles[0].to, half);
-        assert!(rx.try_recv().is_err());
-        replacement.ticket.covered();
-        shrink.sample(shrink.geometry_started + Duration::from_millis(10));
-        assert!(
-            matches!(collect_requests(&mut rx).as_slice(), [Observed::Frame {frame,..}] if *frame == half)
-        );
-    }
-
-    #[test]
-    fn uncaptured_reversals_keep_the_original_tiles_until_the_first_cover() {
-        let (handle, mut rx) = AppThreadHandle::channel();
-        let (preview, _scene) = crate::actor::scrolling_preview::channel();
-        let plans = preview.observe_widths();
-        let full = rect(0., 0., 1000., 800.);
-        let half = rect(500., 0., 500., 800.);
-        let left = rect(0., 0., 500., 800.);
-        let parked = rect(-500., 0., 500., 800.);
-        let make = |expanded| {
-            let mut c = motion_camera(&handle, full, if expanded { full } else { half });
-            let mut neighbor = motion_camera(&handle, parked, if expanded { parked } else { left })
-                .windows
-                .pop()
-                .unwrap();
-            neighbor.wid = WindowId::new(2, 1);
-            neighbor.wsid = Some(WindowServerId::new(2));
-            c.windows[0].wsid = Some(WindowServerId::new(1));
-            c.windows.push(neighbor);
-            c.bound = ScrollingDisplayBounds::for_screen(full, &[full]);
-            c.preview = Some(preview.clone());
-            c
-        };
-        let mut current = make(false);
-        current.replace(None);
-        let space = current.identity.space;
-        let initial = plans.borrow()[&space].clone();
-        assert_eq!(initial.plan.tiles.len(), 2);
-        for expanded in [true, false, true, false] {
-            let old = plans.borrow()[&space].ticket.clone();
-            current.sample(current.geometry_started + Duration::from_millis(30));
-            let mut next = make(expanded);
-            next.replace(Some(current));
-            let request = plans.borrow()[&space].clone();
-            assert!(old.is_cancelled());
-            assert!(!request.ticket.is_finished());
-            assert_eq!(request.plan.tiles.len(), initial.plan.tiles.len());
-            for (tile, first) in request.plan.tiles.iter().zip(&initial.plan.tiles) {
-                assert_eq!((tile.wsid, tile.from), (first.wsid, first.from));
-            }
-            assert_eq!(request.plan.tiles[0].to, if expanded { full } else { half });
-            current = next;
-        }
-        assert!(rx.try_recv().is_err());
-        plans.borrow()[&space].ticket.covered();
-        current.sample(current.geometry_started + Duration::from_millis(40));
-        assert_eq!(current.windows[0].frame, half);
-        assert!(plans.borrow()[&space].ticket.is_placed());
-    }
-
-    #[test]
-    fn reversing_before_capture_cannot_postpone_the_native_animation_deadline() {
-        let (handle, mut rx) = AppThreadHandle::channel();
-        let (preview, _scene) = crate::actor::scrolling_preview::channel();
-        let plans = preview.observe_widths();
-        let full = rect(0., 0., 1000., 800.);
-        let half = rect(500., 0., 500., 800.);
-        let make = |target| {
-            let mut camera = motion_camera(&handle, half, target);
-            camera.windows[0].wsid = Some(WindowServerId::new(1));
-            camera.bound = ScrollingDisplayBounds::for_screen(full, &[full]);
-            camera.preview = Some(preview.clone());
-            camera
-        };
-        let mut camera = make(full);
-        camera.replace(None);
-        let deadline = camera.geometry_started + Duration::from_millis(160);
-        for target in [half, full, half, full] {
-            let mut next = make(target);
-            next.replace(Some(camera));
-            camera = next;
-        }
-        let request = plans.borrow()[&camera.identity.space].clone();
-        camera.sample(deadline - Duration::from_millis(1));
-        assert!(rx.try_recv().is_err());
-        camera.sample(deadline);
-        assert!(request.ticket.is_cancelled());
-        assert_eq!(camera.windows[0].frame, half);
-        collect_requests(&mut rx);
-        camera.sample(deadline + Duration::from_millis(60));
-        assert!(
-            matches!(collect_requests(&mut rx).as_slice(), [Observed::Frame {frame,..}]
-            if frame.size.width > half.size.width && frame.size.width < full.size.width)
-        );
-        camera.sample(deadline + camera.duration);
-        assert!(
-            matches!(collect_requests(&mut rx).as_slice(), [Observed::Frame {frame,..}] if *frame == full)
-        );
-        assert!(!camera.active);
-    }
-
-    #[test]
-    fn a_timeout_at_the_original_width_keeps_the_next_key_moving() {
-        let (handle, mut rx) = AppThreadHandle::channel();
-        let (preview, _scene) = crate::actor::scrolling_preview::channel();
-        let plans = preview.observe_widths();
-        let full = rect(0., 0., 1000., 800.);
-        let half = rect(500., 0., 500., 800.);
-        let make = |target| {
-            let mut camera = motion_camera(&handle, half, target);
-            camera.windows[0].wsid = Some(WindowServerId::new(1));
-            camera.bound = ScrollingDisplayBounds::for_screen(full, &[full]);
-            camera.preview = Some(preview.clone());
-            camera
-        };
-        let mut outward = make(full);
-        outward.replace(None);
-        let timeout = outward.geometry_started + Duration::from_millis(160);
-        let mut reversal = make(half);
-        reversal.replace(Some(outward));
-        reversal.sample(timeout);
-        let space = reversal.identity.space;
-        assert!(!reversal.active);
-        assert!(plans.borrow()[&space].ticket.is_cancelled());
-        collect_requests(&mut rx);
-
-        let mut next = make(full);
-        next.replace(None);
-        next.sample(next.geometry_started + Duration::from_millis(40));
-        assert!(matches!(collect_requests(&mut rx).as_slice(),
-            [Observed::Frame {frame,..}] if half.size.width < frame.size.width && frame.size.width < full.size.width));
-        assert!(!preview.continue_after_timeout(space, timeout + Duration::from_millis(161)));
-    }
-
-    #[test]
-    fn a_declined_width_cover_animates_native_frames_with_the_existing_backing() {
-        let (handle, mut rx) = AppThreadHandle::channel();
-        let (preview, scene) = crate::actor::scrolling_preview::channel();
-        let plans = preview.observe_widths();
-        let full = rect(0., 0., 1000., 800.);
-        let half = rect(500., 0., 500., 800.);
-        let mut camera = motion_camera(&handle, half, full);
-        camera.windows[0].wsid = Some(WindowServerId::new(1));
-        camera.bound = ScrollingDisplayBounds::for_screen(full, &[full]);
-        camera.preview = Some(preview);
-        camera.replace(None);
-        let space = camera.identity.space;
-        let start = camera.geometry_started;
-        camera.sample(start + Duration::from_millis(40));
-        assert!(rx.try_recv().is_err());
-
-        plans.borrow()[&space].ticket.finish();
-        let refused = start + Duration::from_millis(80);
-        camera.sample(refused);
-        assert_eq!(camera.windows[0].frame, half);
-        collect_requests(&mut rx);
-        camera.sample(refused + Duration::from_millis(60));
-        assert!(
-            matches!(collect_requests(&mut rx).as_slice(), [Observed::Frame {frame,..}]
-            if frame.size.width > half.size.width && frame.size.width < full.size.width
-                && (frame.max().x - full.max().x).abs() < 1.)
-        );
-        let mid = scene.snapshot()[&space][0];
-        assert!(mid.in_motion);
-        assert_eq!(mid.backing, Some(Backing { frame: full, crop: half }));
-        camera.sample(refused + camera.duration);
-        assert!(
-            matches!(collect_requests(&mut rx).as_slice(), [Observed::Frame {frame,..}] if *frame == full)
-        );
-        assert!(!camera.active);
-    }
-
-    #[test]
-    fn a_reversal_during_native_fallback_keeps_moving_without_a_second_capture_wait() {
-        let (handle, mut rx) = AppThreadHandle::channel();
-        let (preview, _scene) = crate::actor::scrolling_preview::channel();
-        let plans = preview.observe_widths();
-        let full = rect(0., 0., 1000., 800.);
-        let half = rect(0., 0., 500., 800.);
-        let mut camera = motion_camera(&handle, full, half);
-        camera.windows[0].wsid = Some(WindowServerId::new(1));
-        camera.bound = ScrollingDisplayBounds::for_screen(full, &[full]);
-        camera.preview = Some(preview.clone());
-        camera.replace(None);
-        let request = plans.borrow()[&camera.identity.space].clone();
-        let fallback = camera.geometry_started + Duration::from_millis(160);
-        camera.sample(fallback);
-        assert!(request.ticket.is_cancelled());
-        assert!(!request.ticket.covered());
-        collect_requests(&mut rx);
-        camera.sample(fallback + Duration::from_millis(40));
-        let middle = camera.windows[0].frame;
-        assert!(half.size.width < middle.size.width && middle.size.width < full.size.width);
-        collect_requests(&mut rx);
-
-        let mut reverse = motion_camera(&handle, middle, full);
-        reverse.windows[0].wsid = Some(WindowServerId::new(1));
-        reverse.bound = camera.bound;
-        reverse.preview = Some(preview);
-        reverse.replace(Some(camera));
-        assert!(plans.borrow()[&reverse.identity.space].ticket.is_cancelled());
-        reverse.sample(reverse.geometry_started + Duration::from_millis(80));
-        let intermediate = reverse.windows[0].frame;
-        assert!(
-            intermediate.size.width > middle.size.width
-                && intermediate.size.width < full.size.width
-        );
-        reverse.sample(reverse.geometry_started + reverse.duration);
-        assert_eq!(reverse.windows[0].frame, full);
-        assert!(!reverse.active);
-    }
-
-    #[test]
-    fn right_anchored_resize_backs_the_narrow_strip_without_a_second_left_title_bar() {
-        let (handle, _rx) = AppThreadHandle::channel();
         let screen = rect(0., 0., 1000., 800.);
         for (width, growing) in [(500., true), (500., false), (250., true), (250., false)] {
             let left = rect(1000. - 2. * width, 0., width, 800.);
@@ -4183,8 +3608,27 @@ mod tests {
                 })
                 .collect();
             camera.replace(None);
-            for elapsed in [0, 60, 300] {
+            let mut previous_width = if growing { width } else { 2. * width };
+            for elapsed in [30, 60, 300] {
                 camera.sample(camera.geometry_started + Duration::from_millis(elapsed));
+                let window = &camera.windows[1];
+                let requests = collect_requests(&mut rx);
+                let native = requests
+                    .iter()
+                    .find(|r| matches!(r, Observed::Frame { wid, .. } if *wid == window.wid))
+                    .unwrap();
+                assert_animation_frame(native, window.wid, window.frame);
+                let next_width = window.frame.size.width;
+                assert!(if growing {
+                    next_width > previous_width
+                } else {
+                    next_width < previous_width
+                });
+                assert!((window.frame.max().x - screen.max().x).abs() <= 1.);
+                if elapsed < 300 {
+                    assert!(width < next_width && next_width < 2. * width);
+                }
+                previous_width = next_width;
                 let scene = observer.snapshot();
                 let slices = &scene[&camera.identity.space];
                 assert_eq!(slices.len(), 3);
@@ -4744,7 +4188,6 @@ mod tests {
             CameraAnimation {
                 presentation,
                 resize_backing: None,
-                width_transition: None,
                 geometry_started: Instant::now(),
                 geometry_progress: 0.0,
                 duration: Duration::from_secs_f64(0.3),
@@ -4986,7 +4429,6 @@ mod tests {
         let camera = CameraAnimation {
             presentation: system.presentation(layout).unwrap().0,
             resize_backing: None,
-            width_transition: None,
             geometry_started: Instant::now(),
             geometry_progress: 0.0,
             duration: Duration::from_secs_f64(0.3),

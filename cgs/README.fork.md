@@ -4,9 +4,7 @@ This directory contains cgs 0.5.2 from [acsandmann/cgs](https://github.com/acsan
 
 The source includes the exact capture changes from `tools/rift/cgs-exact-capture.patch` in [kdnk/dot](https://github.com/kdnk/dot). wm uses `CaptureResolution::Exact` and `Frame::native_pixel_size()` to wait for a resized window's native content. The three modified capture files and adjusted manifest carry dated fork notices. The library retains its cgs name and original license.
 
-The capture session can also refresh one window's snapshot by WindowServer ID and process ID. wm keeps drawing the previous frame while ScreenCaptureKit obtains a fresh image at the start of a width toggle.
-
-Width-transition captures use the public ScreenCaptureKit window inventory. For exact screenshots, cgs records the WindowServer bounds before requesting the sample. When ScreenCaptureKit omits native dimensions, wm verifies the window again and checks the edges of the aspect-preserved BGRA buffer for transparent padding.
+The capture session can also refresh one window's snapshot by WindowServer ID and process ID. wm uses the public ScreenCaptureKit window inventory for scrolling previews. During width changes, a snapshot behind the native windows covers temporary gaps between position and size updates.
 
 Only the crate manifest, build script, library sources, and license files are included. Manifest entries for omitted upstream native tests and examples are removed. The crate remains excluded from the Rift workspace and is used through a relative path dependency.
 
