@@ -890,6 +890,51 @@ impl FrameWrites {
     fn any(self) -> bool { self.position || self.size }
 }
 
+fn horizontal_resize_order(
+    current: CGRect,
+    target: CGRect,
+    bounds: ScrollingDisplayBounds,
+) -> Option<bool> {
+    if (current.origin.y - target.origin.y).abs() > 0.5
+        || (current.size.height - target.size.height).abs() > 0.5
+    {
+        return None;
+    }
+    let moving_right = target.origin.x > current.origin.x;
+    // AX publishes position and size separately. Keep the span covered by both
+    // endpoints visible while the window still belongs to the same display.
+    let interim = if moving_right {
+        CGRect::new(target.origin, current.size)
+    } else {
+        CGRect::new(current.origin, target.size)
+    };
+    bounds
+        .place_tile(interim)
+        .origin
+        .same_as(interim.origin)
+        .then_some(moving_right)
+}
+
+fn right_edge_resize_midpoint(
+    current: CGRect,
+    target: CGRect,
+    bounds: ScrollingDisplayBounds,
+) -> Option<CGRect> {
+    if (current.max().x - target.max().x).abs() > 1.
+        || bounds.resize_origin(current).is_some()
+        || bounds.resize_origin(target).is_some()
+        || horizontal_resize_order(current, target, bounds).is_some()
+    {
+        return None;
+    }
+    let mut middle = target;
+    middle.origin.x = (current.origin.x + target.origin.x) / 2.;
+    middle.size.width = (current.size.width + target.size.width) / 2.;
+    horizontal_resize_order(current, middle, bounds)?;
+    horizontal_resize_order(middle, target, bounds)?;
+    Some(middle)
+}
+
 /// Issues each requested setter independently, since apps may reject one and
 /// honor the other. Returns the setters that failed, or `CannotComplete` if the
 /// app did not answer. Every setter is still issued in that case: a timed-out
@@ -905,30 +950,17 @@ fn write_frame(
         || target.size.height > current.size.height + 0.5;
     let shrinks = target.size.width < current.size.width - 0.5
         || target.size.height < current.size.height - 0.5;
-    let moving_right = target.origin.x > current.origin.x;
-    // AX publishes position and size separately. During a horizontal resize,
-    // keep the span covered by both endpoints visible between those writes.
-    let cover_right_edge = (current.origin.y - target.origin.y).abs() <= 0.5
-        && (current.size.height - target.size.height).abs() <= 0.5
-        && bounds.is_some_and(|bounds| {
-            let interim = if moving_right {
-                CGRect::new(target.origin, current.size)
-            } else {
-                CGRect::new(current.origin, target.size)
-            };
-            bounds.place_tile(interim).origin.same_as(interim.origin)
+    let move_first = bounds
+        .and_then(|bounds| horizontal_resize_order(current, target, bounds))
+        .unwrap_or_else(|| {
+            // macOS can clamp a growing window before it reaches its destination.
+            grows
+                && !(shrinks
+                    && bounds.is_some_and(|bounds| {
+                        let resized = CGRect::new(current.origin, target.size);
+                        bounds.apply(resized).origin.same_as(resized.origin)
+                    }))
         });
-    let move_first = if cover_right_edge {
-        moving_right
-    } else {
-        // macOS can clamp a growing window before it reaches its destination.
-        grows
-            && !(shrinks
-                && bounds.is_some_and(|bounds| {
-                    let resized = CGRect::new(current.origin, target.size);
-                    bounds.apply(resized).origin.same_as(resized.origin)
-                }))
-    };
     let mut unresponsive = false;
     let mut failed_with = |result: Result<(), AxError>| {
         unresponsive |= matches!(result, Err(AxError::Ax(AXError::CannotComplete)));
@@ -986,7 +1018,24 @@ fn reconcile_frame(
     if mode == FrameMode::Position {
         target.origin = constrain(CGRect::new(target.origin, hint.size)).origin;
     }
-    let planned = FrameWrites::between(hint, target, mode);
+    let mut hint = hint;
+    let mut planned = FrameWrites::between(hint, target, mode);
+    if mode == FrameMode::Full
+        && planned.position
+        && planned.size
+        && let Some(middle) =
+            bounds.and_then(|bounds| right_edge_resize_midpoint(hint, target, bounds))
+    {
+        // A coalesced width change can put the window's center on the adjacent
+        // display between setters. Two shorter resizes keep it on this display.
+        before_write(planned);
+        if let Ok(accepted) =
+            write_frame(elem, hint, middle, planned, bounds).and_then(|_| elem.frame())
+        {
+            hint = accepted;
+            planned = FrameWrites::between(hint, target, mode);
+        }
+    }
     let mut failed = FrameWrites::default();
     if planned.any() {
         before_write(planned);
@@ -3621,10 +3670,40 @@ mod frame_tests {
             assert_eq!(accepted, next);
             for placed in window.placements.borrow_mut().drain(..) {
                 assert!(
+                    placed.max().x >= screen.max().x,
+                    "right edge exposed: {placed:?}"
+                );
+                assert!(
                     placed.mid().x < screen.max().x,
                     "changed owning display: {placed:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn coalesced_width_change_finishes_after_the_app_limits_the_midpoint() {
+        let full = rect(0., 0., 1000., 800.);
+        let half = rect(500., 0., 500., 800.);
+        let bounds = ScrollingDisplayBounds::for_screen(full, &[rect(1000., 0., 1000., 800.)]);
+        for rejects_position in [false, true] {
+            let window = FakeWindow {
+                frame: Cell::new(half),
+                first_max_width: Cell::new(Some(600.)),
+                rejects_position,
+                ..Default::default()
+            };
+            let accepted =
+                reconcile_frame(&window, half, full, FrameMode::Full, bounds, |_| {}).unwrap();
+            assert_eq!(accepted.size, full.size);
+            assert_eq!(
+                accepted.origin,
+                if rejects_position {
+                    half.origin
+                } else {
+                    full.origin
+                }
+            );
         }
     }
 
