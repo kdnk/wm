@@ -1,4 +1,6 @@
 // Modified by kdnk for wm on 2026-11-19. Original attribution is preserved in LICENSE.
+use std::time::{Duration, Instant};
+
 use objc2_core_foundation::CGRect;
 use tokio::sync::watch;
 
@@ -6,8 +8,9 @@ use crate::actor::{scrolling_preview, window_notify};
 use crate::common::collections::BTreeMap;
 use crate::common::config::WindowBorderSettings;
 use crate::model::hidden_window_placement::HiddenWindowPlacement;
-use crate::sys::geometry::CGRectExt;
+use crate::sys::geometry::{CGRectExt, IsWithin};
 use crate::sys::screen::SpaceId;
+use crate::sys::timer::Timer;
 use crate::sys::window_server::{WindowIterator, WindowServerId};
 use crate::ui::window_borders::{BorderTarget, WindowBorders};
 
@@ -92,15 +95,32 @@ impl Observer {
         let mut subscribed = false;
         let mut last_order = 0;
         let mut resizing = None;
+        let mut handoff: Option<Instant> = None;
         loop {
             let focused = self.0.borrow().focused.filter(|_| subscribed);
             tokio::select! {
                 result = self.0.changed() => if result.is_err() { break },
-                result = previews.0.wait_for(|s| resizing_focus(s, focused) != resizing),
+                _ = async { Timer::sleep(handoff.unwrap().saturating_duration_since(Instant::now())).await }, if handoff.is_some() => {},
+                result = previews.0.wait_for(|s| resizing_focus(s, focused, resizing) != resizing),
                     if focused.is_some() => if result.is_err() { break },
             }
             let scene = self.0.borrow_and_update().clone();
-            resizing = resizing_focus(&previews.0.borrow_and_update(), scene.focused);
+            let next = resizing_focus(&previews.0.borrow_and_update(), scene.focused, resizing);
+            if next != resizing {
+                // Give a rejected or lost AX write at most one messaging timeout.
+                handoff = match (resizing, next) {
+                    (Some(WidthResize { window, endpoint: None, .. }), Some(final_frame))
+                        if final_frame.window == window && final_frame.endpoint.is_some() =>
+                    {
+                        Some(Instant::now() + Duration::from_secs(1))
+                    }
+                    _ => None,
+                };
+                resizing = next;
+            }
+            if handoff.is_some_and(|deadline| Instant::now() >= deadline) {
+                handoff = None;
+            }
             if scene.settings.enabled != subscribed {
                 notifications.send(window_notify::Request::WindowBorders(scene.settings.enabled));
                 subscribed = scene.settings.enabled;
@@ -115,13 +135,17 @@ impl Observer {
                     if let Some(target) = scene.windows.get(&id)
                         && alpha > 0.0
                     {
-                        let resizing_tile =
-                            resizing == Some(id) && target.dialog_parent.is_none() && alpha >= 1.0;
+                        let outline = resizing
+                            .filter(|resize| {
+                                resize.window == id && target.dialog_parent.is_none() && alpha >= 1.
+                            })
+                            .and_then(|resize| resize.outline(frame, &mut handoff));
                         targets.push(BorderTarget {
                             window: id,
-                            frame,
+                            frame: outline.map_or(frame, |tile| tile.frame),
+                            width_clip: outline.map(|tile| tile.crop),
                             dialog_parent: target.dialog_parent,
-                            visible: !resizing_tile && border_on_screen(target.screen, frame),
+                            visible: border_on_screen(target.screen, frame),
                         });
                     }
                 }
@@ -138,14 +162,45 @@ impl Observer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WidthResize {
+    window: WindowServerId,
+    backing: scrolling_preview::Backing,
+    endpoint: Option<CGRect>,
+}
+
+impl WidthResize {
+    fn outline(
+        self,
+        native: CGRect,
+        handoff: &mut Option<Instant>,
+    ) -> Option<scrolling_preview::Backing> {
+        if let Some(endpoint) = self.endpoint {
+            if native.is_within(1., endpoint) {
+                *handoff = None;
+            }
+            (*handoff)?;
+        }
+        Some(self.backing)
+    }
+}
+
 fn resizing_focus(
     previews: &scrolling_preview::Scene,
     focused: Option<WindowServerId>,
-) -> Option<WindowServerId> {
-    focused.filter(|id| {
-        previews.values().flatten().any(|s| {
-            s.wsid == *id && s.in_motion && s.backing.is_some_and(|tile| tile.crop != tile.frame)
-        })
+    previous: Option<WidthResize>,
+) -> Option<WidthResize> {
+    let window = focused?;
+    let slice = previews.values().flatten().find(|s| s.wsid == window)?;
+    let backing = slice.backing.filter(|b| b.crop != b.frame).or_else(|| {
+        // A static publication can replace the final animation sample before AX catches up.
+        let old = previous.filter(|p| p.window == window && !slice.in_motion)?.backing;
+        (slice.frame.is_within(1., old.frame) || slice.frame.is_within(1., old.crop)).then_some(old)
+    })?;
+    Some(WidthResize {
+        window,
+        backing,
+        endpoint: (!slice.in_motion).then_some(slice.frame),
     })
 }
 
@@ -162,31 +217,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn focused_border_returns_when_a_width_resize_finishes_or_becomes_a_swipe() {
+    fn anchored_width_border_waits_for_the_native_endpoint_after_a_reversal() {
         use crate::actor::app::WindowId;
         use crate::actor::scrolling_preview::{Backing, Slice};
 
-        let wide = CGRect::new(CGPoint::ZERO, CGSize::new(800., 600.));
-        let half = CGRect::new(CGPoint::new(400., 0.), CGSize::new(400., 600.));
+        let wide = CGRect::new(CGPoint::new(0., 40.), CGSize::new(1800., 1129.));
         let id = WindowServerId(7);
-        let mut tile = Slice {
-            wid: WindowId::new(1, 1),
-            wsid: id,
-            screen: wide,
-            frame: half,
-            backing: Some(Backing { frame: wide, crop: half }),
-            clip: None,
-            scale: 1.,
-            in_motion: true,
-        };
         let scene = |tile| BTreeMap::from([(SpaceId::new(1), vec![tile])]);
-        assert_eq!(resizing_focus(&scene(tile), Some(id)), Some(id));
-        assert_eq!(resizing_focus(&scene(tile), Some(WindowServerId(8))), None);
-        tile.in_motion = false;
-        assert_eq!(resizing_focus(&scene(tile), Some(id)), None);
-        tile.in_motion = true;
-        tile.backing = Some(Backing::whole(half));
-        assert_eq!(resizing_focus(&scene(tile), Some(id)), None);
+        for x in [0., 900.] {
+            let half = CGRect::new(CGPoint::new(x, 40.), CGSize::new(900., 1129.));
+            let backing = Backing { frame: wide, crop: half };
+            for endpoint in [wide, half] {
+                let mut tile = Slice {
+                    wid: WindowId::new(1, 1),
+                    wsid: id,
+                    screen: wide,
+                    frame: half,
+                    backing: Some(backing),
+                    clip: None,
+                    scale: 2.,
+                    in_motion: true,
+                };
+                let moving = resizing_focus(&scene(tile), Some(id), None);
+                assert_eq!(moving.unwrap().outline(wide, &mut None), Some(backing));
+
+                tile.in_motion = false;
+                tile.frame = endpoint;
+                let settled = resizing_focus(&scene(tile), Some(id), moving);
+                tile.backing = Some(Backing::whole(endpoint));
+                assert_eq!(resizing_focus(&scene(tile), Some(id), moving), settled);
+                let settled = settled.unwrap();
+                let mut handoff = Some(Instant::now() + Duration::from_secs(1));
+                for (left, width) in [(266., 1533.), (627., 1173.)] {
+                    let native = CGRect::new(CGPoint::new(left, 40.), CGSize::new(width, 1129.));
+                    assert_eq!(settled.outline(native, &mut handoff), Some(backing));
+                }
+                assert_eq!(settled.outline(endpoint, &mut handoff), None);
+                assert_eq!(settled.outline(half, &mut handoff), None);
+                assert_eq!(
+                    resizing_focus(&scene(tile), Some(WindowServerId(8)), moving),
+                    None
+                );
+                tile.in_motion = true;
+                assert_eq!(resizing_focus(&scene(tile), Some(id), moving), None);
+                tile.in_motion = false;
+                tile.frame.origin.y += 50.;
+                assert_eq!(resizing_focus(&scene(tile), Some(id), moving), None);
+            }
+        }
     }
 
     #[test]

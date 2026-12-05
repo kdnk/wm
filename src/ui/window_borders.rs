@@ -18,6 +18,7 @@ use crate::sys::window_server::{self, OnScreenWindow, WindowIterator, WindowServ
 pub struct BorderTarget {
     pub window: WindowServerId,
     pub frame: CGRect,
+    pub width_clip: Option<CGRect>,
     pub dialog_parent: Option<WindowServerId>,
     pub visible: bool,
 }
@@ -51,6 +52,7 @@ impl WindowBorders {
         for &BorderTarget {
             window: target,
             frame,
+            width_clip,
             dialog_parent,
             visible,
         } in targets
@@ -78,7 +80,7 @@ impl WindowBorders {
             if color >> 24 == 0 || frame.size.width <= 0.0 || frame.size.height <= 0.0 {
                 continue;
             }
-            let mut style = BorderStyle::new(frame, settings.width, color);
+            let mut style = BorderStyle::new(frame, width_clip, settings.width, color);
             style.raised = dialog_parent.is_some_and(|parent| {
                 self.can_raise_dialog_border(&stack, target, parent, frame, style.frame)
             });
@@ -123,22 +125,68 @@ impl WindowBorders {
 #[derive(Clone, Copy, PartialEq)]
 struct BorderStyle {
     frame: CGRect,
+    width_clip: Option<CGRect>,
     width: f64,
     color: u32,
     raised: bool,
 }
 
 impl BorderStyle {
-    fn new(frame: CGRect, width: f64, color: u32) -> Self {
+    fn outer(frame: CGRect, width: f64) -> CGRect {
+        CGRect::new(
+            CGPoint::new(frame.origin.x - width, frame.origin.y - width),
+            CGSize::new(frame.size.width + width * 2., frame.size.height + width * 2.),
+        )
+    }
+
+    fn new(frame: CGRect, width_clip: Option<CGRect>, width: f64, color: u32) -> Self {
         Self {
-            frame: CGRect::new(
-                CGPoint::new(frame.origin.x - width, frame.origin.y - width),
-                CGSize::new(frame.size.width + width * 2.0, frame.size.height + width * 2.0),
-            ),
+            frame: Self::outer(frame, width),
+            width_clip,
             width,
             color,
             raised: false,
         }
+    }
+
+    fn stroke_in(self, surface: CGRect) -> CGRect {
+        CGRect::new(
+            CGPoint::new(self.frame.origin.x - surface.origin.x, 0.),
+            self.frame.size,
+        )
+    }
+
+    fn surface_frame(self, previous: Option<(Self, CGRect)>) -> CGRect {
+        let wanted = self.width_clip.map_or(self.frame, |crop| Self::outer(crop, self.width));
+        if let Some((old_style, surface)) = previous
+            && (self.width_clip.is_some()
+                || old_style.width_clip.is_some()
+                || old_style.frame == self.frame)
+            && surface.origin.y == wanted.origin.y
+            && surface.size.height == wanted.size.height
+            && surface.contains_rect(wanted)
+        {
+            return surface;
+        }
+        wanted
+    }
+
+    fn mask_bounds(self, inner_radius: f64) -> Option<CGRect> {
+        let clip = self.width_clip?;
+        let left = if clip.origin.x > self.frame.origin.x + self.width + 1. {
+            clip.origin.x - self.frame.origin.x + inner_radius
+        } else {
+            0.
+        };
+        let right = if clip.max().x < self.frame.max().x - self.width - 1. {
+            clip.max().x - self.frame.origin.x - inner_radius
+        } else {
+            self.frame.size.width
+        };
+        Some(CGRect::new(
+            CGPoint::new(left, 0.),
+            CGSize::new((right - left).max(0.), self.frame.size.height),
+        ))
     }
 
     fn paint(self, layer: &CALayer, inner_radius: f64) {
@@ -148,6 +196,14 @@ impl BorderStyle {
         layer.setBorderColor(Some(&color));
         layer.setBorderWidth(self.width);
         layer.setCornerRadius(inner_radius + self.width);
+        if let Some(bounds) = self.mask_bounds(inner_radius) {
+            let mask = layer.mask().unwrap_or_else(CALayer::layer);
+            mask.setFrame(bounds);
+            mask.setBackgroundColor(Some(&CGColor::new_srgb(0., 0., 0., 1.)));
+            unsafe { layer.setMask(Some(&mask)) };
+        } else {
+            unsafe { layer.setMask(None) };
+        }
     }
 }
 
@@ -155,7 +211,9 @@ struct Border {
     // WindowSurface detaches from its window during drop.
     surface: WindowSurface,
     window: CgsWindow,
+    root: Retained<CALayer>,
     layer: Retained<CALayer>,
+    surface_frame: CGRect,
     style: BorderStyle,
     inner_radius: f64,
     space: Option<SpaceId>,
@@ -165,29 +223,35 @@ struct Border {
 
 impl Border {
     fn new(target: WindowServerId, style: BorderStyle) -> Result<Self, CgsWindowError> {
-        let bounds = CGRect::new(CGPoint::ZERO, style.frame.size);
+        let surface_frame = style.surface_frame(None);
+        let bounds = CGRect::new(CGPoint::ZERO, surface_frame.size);
         // Managed CGS windows can interleave with application windows at the same level.
         let window = CgsWindow::new(bounds)?;
         window.set_resolution(2.0)?;
         window.set_opacity(false)?;
         window.clear_backing(bounds.size)?;
         let tx = WindowTransaction::new()?;
-        tx.set_rounded_frame(&window, style.frame, 0.0)?;
+        tx.set_rounded_frame(&window, surface_frame, 0.0)?;
         tx.commit();
         window.disable_shadow();
         let inner_radius = WindowIterator::new(&[target])
             .and_then(|query| query.advance()?.corner_radius())
             .unwrap_or(9.0);
+        let root = CALayer::layer();
         let layer = CALayer::layer();
         with_disabled_actions(|| {
+            root.setAnchorPoint(CGPoint::ZERO);
+            root.setPosition(CGPoint::ZERO);
+            root.setBounds(bounds);
+            root.setContentsScale(2.0);
+            root.addSublayer(&layer);
             layer.setAnchorPoint(CGPoint::ZERO);
-            layer.setPosition(CGPoint::ZERO);
-            layer.setBounds(bounds);
+            layer.setFrame(style.stroke_in(surface_frame));
             layer.setContentsScale(2.0);
             layer.setOpaque(false);
             style.paint(&layer, inner_radius);
         });
-        let surface = WindowSurface::new(window.id(), bounds, &layer)?;
+        let surface = WindowSurface::new(window.id(), bounds, &root)?;
         if let Some(srgb) = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })) {
             surface.set_color_space(&srgb)?;
         }
@@ -195,7 +259,9 @@ impl Border {
         let mut border = Self {
             surface,
             window,
+            root,
             layer,
+            surface_frame,
             style,
             inner_radius,
             space: None,
@@ -252,32 +318,73 @@ impl Border {
         reorder: bool,
     ) -> Result<(), CgsWindowError> {
         let revealing = !self.shown;
-        if revealing || style.frame != self.style.frame {
+        let surface_frame = style.surface_frame(Some((self.style, self.surface_frame)));
+        let resized = surface_frame.size != self.surface_frame.size;
+        let repaint = style.color != self.style.color
+            || style.width != self.style.width
+            || style.mask_bounds(self.inner_radius) != self.style.mask_bounds(self.inner_radius);
+        let bounds = CGRect::new(CGPoint::ZERO, surface_frame.size);
+        let tx = if revealing || surface_frame != self.surface_frame {
             let tx = WindowTransaction::new()?;
-            if style.frame.size == self.style.frame.size {
-                tx.move_window(&self.window, style.frame.origin);
-            } else {
-                tx.set_rounded_frame(&self.window, style.frame, 0.0)?;
-                let bounds = CGRect::new(CGPoint::ZERO, style.frame.size);
+            if resized {
+                tx.set_rounded_frame(&self.window, surface_frame, 0.0)?;
                 self.surface.set_bounds_in(&tx, bounds);
-                with_disabled_actions(|| self.layer.setBounds(bounds));
-                self.surface.flush();
+            } else {
+                tx.move_window(&self.window, surface_frame.origin);
             }
             if revealing {
                 tx.set_alpha(&self.window, 1.0);
             }
+            Some(tx)
+        } else {
+            None
+        };
+        let stroke = style.stroke_in(surface_frame);
+        let stroke_changed = stroke != self.style.stroke_in(self.surface_frame);
+        if resized || stroke_changed || repaint {
+            with_disabled_actions(|| {
+                if resized {
+                    self.root.setBounds(bounds);
+                }
+                if stroke_changed {
+                    self.layer.setFrame(stroke);
+                }
+                if repaint {
+                    style.paint(&self.layer, self.inner_radius);
+                }
+            });
+            self.surface.flush();
+        }
+        if let Some(tx) = tx {
             tx.commit();
             self.shown = true;
         }
-        if style.color != self.style.color || style.width != self.style.width {
-            with_disabled_actions(|| style.paint(&self.layer, self.inner_radius));
-            self.surface.flush();
-        }
         let raised_changed = self.style.raised != style.raised;
         self.style = style;
+        self.surface_frame = surface_frame;
         if reorder || raised_changed || revealing {
             self.order_above(target)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn width_clip_preserves_vertical_extent_and_the_stationary_side() {
+        let wide = CGRect::new(CGPoint::new(100., 40.), CGSize::new(900., 700.));
+        let clip_at = |x| CGRect::new(CGPoint::new(x, 40.), CGSize::new(450., 700.));
+        let mask = |clip| BorderStyle::new(wide, clip, 4., 0).mask_bounds(9.);
+        let left = mask(Some(clip_at(100.))).unwrap();
+        let right = mask(Some(clip_at(550.))).unwrap();
+        assert_eq!(left, CGRect::new(CGPoint::ZERO, CGSize::new(445., 708.)));
+        assert_eq!(
+            right,
+            CGRect::new(CGPoint::new(463., 0.), CGSize::new(445., 708.))
+        );
+        assert_eq!(mask(None), None);
     }
 }

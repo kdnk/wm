@@ -241,6 +241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let target = |window, frame| BorderTarget {
         window,
         frame,
+        width_clip: None,
         dialog_parent: None,
         visible: true,
     };
@@ -262,7 +263,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         (308, INACTIVE),
     ])?;
 
+    let mut narrow = left();
+    narrow.origin.x += narrow.size.width / 2.;
+    narrow.size.width /= 2.;
+    targets[0].width_clip = Some(narrow);
+    borders.sync(&targets, Some(first_id), &settings, false);
+    check_screen("anchored outline during live width changes", &[
+        (127, BLACK),
+        (183, ACTIVE),
+    ])?;
+    targets[0].width_clip = None;
+    targets[0].frame = narrow;
+    borders.sync(&targets, Some(first_id), &settings, false);
+    check_screen("complete outline at the narrow endpoint", &[
+        (127, BLACK),
+        (152, ACTIVE),
+        (183, ACTIVE),
+    ])?;
+
     let screen_y = cocoa_frame(center_line_rect(0.0, 0.0, 0.0)).origin.y;
+    assert_eq!(
+        NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
+            CGPoint::new(127., screen_y),
+            0,
+            mtm,
+        ),
+        backdrop_id.0 as isize,
+        "transparent margin of the resized border intercepted a hit"
+    );
+
+    targets[0].frame = left();
+    targets[0].width_clip = Some(narrow);
+    borders.sync(&targets, Some(first_id), &settings, false);
+    check_screen("anchored outline while growing", &[(152, WHITE), (183, ACTIVE)])?;
+    targets[0].width_clip = None;
+    borders.sync(&targets, Some(first_id), &settings, false);
+    check_screen("complete outline at the wide endpoint", &[
+        (127, ACTIVE),
+        (183, ACTIVE),
+    ])?;
+
     for (x, expected) in [
         (127.0, backdrop_id.0 as isize),
         (150.0, first_id.0 as isize),
