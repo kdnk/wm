@@ -600,8 +600,8 @@ impl CameraAnimation {
             || self.presentation.target() != self.presentation.offset();
         if self.animate && self.gesture.is_none() && !self.presentation.animated() {
             let (from, velocity) = if let Some(old) = &previous {
-                let (from, velocity) = old.presentation.position_velocity(now);
-                let (from, velocity) = old.presentation.constrain_native_motion(from, velocity);
+                let (from, velocity) =
+                    old.native_viewport_motion(old.state.lock().viewport.timestamp);
                 // Continue in the semantic viewport's rebased coordinates.
                 (
                     from + self.presentation.rebase_since(&old.presentation),

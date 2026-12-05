@@ -901,19 +901,34 @@ fn write_frame(
     mut writes: FrameWrites,
     bounds: Option<ScrollingDisplayBounds>,
 ) -> Result<FrameWrites, AxError> {
-    // macOS can clamp a growing window before it reaches its destination.
-    // Mixed resizes need the shrink-first fallback only when the target size
-    // cannot stay at the current origin without being clamped (#598).
     let grows = target.size.width > current.size.width + 0.5
         || target.size.height > current.size.height + 0.5;
     let shrinks = target.size.width < current.size.width - 0.5
         || target.size.height < current.size.height - 0.5;
-    let move_first = grows
-        && !(shrinks
-            && bounds.is_some_and(|bounds| {
-                let resized = CGRect::new(current.origin, target.size);
-                bounds.apply(resized).origin.same_as(resized.origin)
-            }));
+    let moving_right = target.origin.x > current.origin.x;
+    // AX publishes position and size separately. During a horizontal resize,
+    // keep the span covered by both endpoints visible between those writes.
+    let cover_right_edge = (current.origin.y - target.origin.y).abs() <= 0.5
+        && (current.size.height - target.size.height).abs() <= 0.5
+        && bounds.is_some_and(|bounds| {
+            let interim = if moving_right {
+                CGRect::new(target.origin, current.size)
+            } else {
+                CGRect::new(current.origin, target.size)
+            };
+            bounds.place_tile(interim).origin.same_as(interim.origin)
+        });
+    let move_first = if cover_right_edge {
+        moving_right
+    } else {
+        // macOS can clamp a growing window before it reaches its destination.
+        grows
+            && !(shrinks
+                && bounds.is_some_and(|bounds| {
+                    let resized = CGRect::new(current.origin, target.size);
+                    bounds.apply(resized).origin.same_as(resized.origin)
+                }))
+    };
     let mut unresponsive = false;
     let mut failed_with = |result: Result<(), AxError>| {
         unresponsive |= matches!(result, Err(AxError::Ax(AXError::CannotComplete)));
@@ -930,7 +945,7 @@ fn write_frame(
         target.origin = origin;
         writes.position = false;
     }
-    if writes.position && writes.size && move_first && shrinks {
+    if writes.position && writes.size && move_first && grows && shrinks {
         let shrunk = CGSize::new(
             target.size.width.min(current.size.width),
             target.size.height.min(current.size.height),
@@ -3541,18 +3556,74 @@ mod frame_tests {
         let neighbor = rect(1100., 50., 1000., 800.);
         for displays in [&[][..], &[neighbor][..]] {
             let full = rect(100., 50., 1000., 800.);
-            let window = FakeWindow { frame: Cell::new(full), ..Default::default() };
-            let authority = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, displays));
-            let target = AuthorizedFrameTarget { target: &window, authority: &authority };
+            let window = FakeWindow {
+                frame: Cell::new(full),
+                ..Default::default()
+            };
+            let authority =
+                FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, displays));
+            let target = AuthorizedFrameTarget {
+                target: &window,
+                authority: &authority,
+            };
             let mut accepted = full;
             for width in [750., 500., 750., 1000.] {
                 let next = rect(screen.max().x - width, 50., width, 800.);
-                write_interactive_frame(&target, &mut accepted, next, true, FrameSource::Viewport, || {});
+                write_interactive_frame(
+                    &target,
+                    &mut accepted,
+                    next,
+                    true,
+                    FrameSource::Viewport,
+                    || {},
+                );
                 assert_eq!(accepted, next);
                 for placed in window.placements.borrow_mut().drain(..) {
-                    assert!(placed.max().x >= screen.max().x, "right edge exposed: {placed:?}");
-                    assert!(placed.mid().x < screen.max().x, "changed owning display: {placed:?}");
+                    assert!(
+                        placed.max().x >= screen.max().x,
+                        "right edge exposed: {placed:?}"
+                    );
+                    assert!(
+                        placed.mid().x < screen.max().x,
+                        "changed owning display: {placed:?}"
+                    );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn coalesced_right_edge_width_toggle_keeps_native_display_ownership() {
+        let screen = rect(0., 0., 1000., 800.);
+        let neighbor = rect(1000., 0., 1000., 800.);
+        let full = screen;
+        let half = rect(500., 0., 500., 800.);
+        let window = FakeWindow {
+            frame: Cell::new(full),
+            ..Default::default()
+        };
+        let authority =
+            FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, &[neighbor]));
+        let target = AuthorizedFrameTarget {
+            target: &window,
+            authority: &authority,
+        };
+        let mut accepted = full;
+        for next in [half, full] {
+            write_interactive_frame(
+                &target,
+                &mut accepted,
+                next,
+                true,
+                FrameSource::Viewport,
+                || {},
+            );
+            assert_eq!(accepted, next);
+            for placed in window.placements.borrow_mut().drain(..) {
+                assert!(
+                    placed.mid().x < screen.max().x,
+                    "changed owning display: {placed:?}"
+                );
             }
         }
     }
