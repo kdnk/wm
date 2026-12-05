@@ -3508,6 +3508,34 @@ mod tests {
     }
 
     #[test]
+    fn reversing_a_right_anchored_resize_between_ticks_keeps_the_right_edge() {
+        let (handle, _rx) = AppThreadHandle::channel();
+        let half = rect(500., 0., 500., 800.);
+        let full = rect(0., 0., 1000., 800.);
+        let mut old = motion_camera(&handle, half, full);
+        let start = Instant::now() - Duration::from_millis(60);
+        old.presentation.retarget(-500., 0., start, old.duration);
+        old.replace(None);
+        old.geometry_started = start;
+        old.sample(start + Duration::from_millis(40));
+        let published = old.windows[0].frame;
+        assert!(half.size.width < published.size.width && published.size.width < full.size.width);
+        assert!((published.max().x - full.max().x).abs() <= 0.5);
+
+        let mut next = motion_camera(&handle, published, half);
+        next.replace(Some(old));
+        for elapsed in [0, 8, 25, 80, 300] {
+            next.sample(next.geometry_started + Duration::from_millis(elapsed));
+            let edge = next.windows[0].frame.max().x;
+            assert!(
+                (edge - full.max().x).abs() <= 0.5,
+                "{elapsed}ms: right edge {edge}"
+            );
+        }
+        assert_eq!(next.windows[0].frame, half);
+    }
+
+    #[test]
     fn macos_motion_resizing_during_camera_motion_preserves_screen_velocity() {
         let (handle, mut rx) = AppThreadHandle::channel();
         let mut old = motion_camera(&handle, rect(0., 0., 400., 400.), rect(0., 0., 800., 600.));

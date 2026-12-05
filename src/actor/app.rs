@@ -3536,6 +3536,28 @@ mod frame_tests {
     }
 
     #[test]
+    fn right_anchored_width_toggle_covers_the_edge_between_native_writes() {
+        let screen = rect(100., 50., 1000., 800.);
+        let neighbor = rect(1100., 50., 1000., 800.);
+        for displays in [&[][..], &[neighbor][..]] {
+            let full = rect(100., 50., 1000., 800.);
+            let window = FakeWindow { frame: Cell::new(full), ..Default::default() };
+            let authority = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, displays));
+            let target = AuthorizedFrameTarget { target: &window, authority: &authority };
+            let mut accepted = full;
+            for width in [750., 500., 750., 1000.] {
+                let next = rect(screen.max().x - width, 50., width, 800.);
+                write_interactive_frame(&target, &mut accepted, next, true, FrameSource::Viewport, || {});
+                assert_eq!(accepted, next);
+                for placed in window.placements.borrow_mut().drain(..) {
+                    assert!(placed.max().x >= screen.max().x, "right edge exposed: {placed:?}");
+                    assert!(placed.mid().x < screen.max().x, "changed owning display: {placed:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn macos_motion_right_edge_resize_has_no_temporary_parking_excursion() {
         let screen = rect(0., 0., 1000., 800.);
         let from = rect(700., 0., 400., 600.);
