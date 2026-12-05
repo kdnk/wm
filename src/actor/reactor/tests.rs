@@ -14911,6 +14911,66 @@ fn menu_bar_native_visibility_omits_hidden_windows_without_retiring_layout_membe
 }
 
 #[test]
+fn menu_bar_restores_a_parked_window_from_positive_inventory() {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(1));
+    apps.simulate_until_quiet(&mut reactor);
+    let window = WindowId::new(1, 1);
+    let wsid = reactor.test_window_server_id(window);
+    let owner = reactor.state.windows.workspace_for_window(window).unwrap();
+    reactor.config.settings.ui.menu_bar.enabled = true;
+    reactor.config.settings.ui.menu_bar.show_window_list = true;
+    crate::sys::window_server::set_window_ordered_in_override(wsid, Some(false));
+    reactor.handle_event(Event::WindowServerHidden(wsid));
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(1));
+
+    let (tx, mut rx) = crate::actor::channel();
+    reactor.menu_manager.menu_tx = Some(tx);
+    reactor.maybe_send_menu_update();
+    while rx.try_recv().is_ok() {}
+    let info = reactor.state.windows.window(window).unwrap().info.clone();
+    crate::sys::window_server::set_window_ordered_in_override(wsid, Some(true));
+    reactor.discover_test_windows(window.pid, vec![(window, info)], vec![window]);
+    crate::sys::window_server::set_window_ordered_in_override(wsid, None);
+    let parked = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|(_, event)| match event {
+            menu_bar::Event::Update(update) => Some(update),
+            _ => None,
+        })
+        .last()
+        .expect("the menu must show the parked workspace");
+    let preview = parked
+        .context_workspaces()
+        .iter()
+        .find(|workspace| workspace.key == owner)
+        .unwrap();
+    assert!(!preview.is_active);
+    assert_eq!(
+        preview.window_list.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        [window]
+    );
+
+    reactor.handle_test_layout_command(LayoutCommand::SwitchToWorkspace(0));
+    let (_, menu_bar::Event::Update(reopened)) =
+        rx.try_recv().expect("workspace switch must update menu")
+    else {
+        panic!("expected a workspace menu update")
+    };
+    let active = reopened
+        .context_workspaces()
+        .iter()
+        .find(|workspace| workspace.is_active)
+        .unwrap();
+    assert_eq!(active.key, owner);
+    assert_eq!(
+        active.window_list.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+        [window]
+    );
+}
+
+#[test]
 fn inventory_ax_invalidation_updates_menu_and_retires_closed_scrolling_window() {
     for native_hide_first in [false, true] {
         let (mut apps, mut reactor) = test_context();

@@ -5097,22 +5097,23 @@ impl Reactor {
         }) {
             self.request_space_snapshot();
         }
-        let inactive_windows = self
+        let on_inactive_native_space = |reactor: &Self, wid| {
+            let native = reactor
+                .state
+                .windows
+                .record(wid)
+                .and_then(|record| record.window_server_id())
+                .and_then(|wsid| native_spaces[&wsid]);
+            native
+                .or_else(|| reactor.assigned_space_for_window_id(wid))
+                .is_some_and(|space| !reactor.is_space_active(space))
+        };
+        let protected_from_omission = self
             .state
             .windows
             .window_ids_for_pid(pid)
             .filter(|wid| {
-                let native = self
-                    .state
-                    .windows
-                    .record(*wid)
-                    .and_then(|record| record.window_server_id())
-                    .and_then(|wsid| native_spaces[&wsid]);
-                native
-                    .or_else(|| self.assigned_space_for_window_id(*wid))
-                    .is_some_and(|space| !self.is_space_active(space))
-                    // Wm parks windows on non-active workspaces just offscreen.
-                    // An app inventory that omits one is not evidence that the window is gone.
+                on_inactive_native_space(self, *wid)
                     || self.hidden_assigned_space_for_window_id(*wid).is_some()
             })
             .collect();
@@ -5132,7 +5133,7 @@ impl Reactor {
             self.state.windows.reconcile_app_inventory(
                 pid,
                 &observed,
-                &inactive_windows,
+                &protected_from_omission,
                 |wsid, cached_info| crate::model::window_store::InventoryWindowObservation {
                     info: cached_info.or_else(|| window_server::get_window(wsid)),
                     suitable: window_server::app_window_suitability(wsid),
@@ -5173,15 +5174,16 @@ impl Reactor {
         );
         outcome.absorb(process_outcome);
         window_discovery::update_window_states(&mut self.state, new_windows);
+        let mut visibility_restored = false;
         // A native ordering change during this inventory schedules a newer scan.
         if !self.window_inventory_manager.in_flight.contains_key(&pid) {
             for wid in &known_visible {
-                if !inactive_windows.contains(wid)
-                    && let Some(record) = self.state.windows.record(*wid)
+                if let Some(record) = self.state.windows.record(*wid)
                     && record.visibility() == crate::model::WindowVisibility::Hidden
                     && let Some(wsid) = record.window_server_id()
+                    && !on_inactive_native_space(self, *wid)
                 {
-                    self.state.windows.mark_window_visible(wsid);
+                    visibility_restored |= self.state.windows.mark_window_visible(wsid);
                 }
             }
         }
@@ -5258,6 +5260,9 @@ impl Reactor {
         ));
         self.preserve_suspended_dialog_owners(&mut outcome.layout_events, native_focus);
         self.apply_event_outcome(outcome);
+        if visibility_restored && self.config.settings.ui.menu_bar.show_window_list {
+            self.maybe_send_menu_update();
+        }
         self.refresh_dialog_parents(&refreshed_windows);
     }
 
