@@ -141,22 +141,40 @@ def create_tag(args):
     return {"tag": args.tag, "sha": args.sha}
 
 
+def draft_archive_error(release, name, size, digest):
+    matches = [item for item in release.get("assets", []) if item["name"] == name]
+    if not release["draft"] or len(matches) != 1 or matches[0]["size"] != size:
+        return "The draft archive was not uploaded completely; release remains unpublished."
+    if matches[0].get("digest") != digest:
+        return "The uploaded archive digest differs; release remains unpublished."
+    return None
+
+
 def publish(args):
     asset = args.asset.resolve()
-    if not asset.is_file() or asset.stat().st_size == 0:
+    size = asset.stat().st_size if asset.is_file() else 0
+    if size == 0:
         raise ReleaseError("The verified release archive must exist and be nonempty.")
     expected_name = f"wm-universal-macos-{args.tag[1:]}.tar.gz"
     if asset.name != expected_name:
         raise ReleaseError("The release archive name must match the version tag.")
     verify_tag(args.repo, args.tag, args.sha, required=True)
     release = find_release(args.repo, args.tag)
+    releases_path = f"repos/{args.repo}/releases"
+    if release is not None and release["draft"]:
+        release_id = release["id"]
+        release = api(f"{releases_path}/{release_id}")
+        if (not isinstance(release, dict) or release.get("tag_name") != args.tag
+                or release.get("id") != release_id or not isinstance(release.get("draft"), bool)
+                or not isinstance(release.get("assets"), list)):
+            raise ReleaseError("GitHub did not report the expected release.")
     if release is not None and not release["draft"]:
         if not has_asset(release, asset.name):
             raise ReleaseError("The published release is missing its archive; published assets will not be replaced.")
         return {"status": "already_published", "tag": args.tag, "url": release["html_url"]}
     prerelease = "-" in args.tag.split("+", 1)[0]
     if release is None:
-        release = api(f"repos/{args.repo}/releases", "--method", "POST",
+        release = api(releases_path, "--method", "POST",
                       "--raw-field", "tag_name=" + args.tag,
                       "--raw-field", "target_commitish=" + args.sha,
                       "--raw-field", "name=" + args.tag,
@@ -165,17 +183,16 @@ def publish(args):
         if (not isinstance(release, dict) or release.get("tag_name") != args.tag
                 or release.get("draft") is not True or type(release.get("id")) is not int):
             raise ReleaseError("GitHub did not report the prepared draft release.")
-    run("gh", "release", "upload", args.tag, str(asset), "--repo", args.repo, "--clobber")
-    uploaded = api(f"repos/{args.repo}/releases/{release['id']}")
-    expected_digest = "sha256:" + hashlib.sha256(asset.read_bytes()).hexdigest()
-    matches = [item for item in uploaded["assets"] if item["name"] == asset.name]
-    if not uploaded["draft"] or len(matches) != 1 or matches[0]["size"] != asset.stat().st_size:
-        raise ReleaseError("The draft archive was not uploaded completely; release remains unpublished.")
-    if matches[0].get("digest") != expected_digest:
-        raise ReleaseError("The uploaded archive digest differs; release remains unpublished.")
+    release_path = f"{releases_path}/{release['id']}"
+    digest = "sha256:" + hashlib.sha256(asset.read_bytes()).hexdigest()
+    if draft_archive_error(release, asset.name, size, digest):
+        run("gh", "release", "upload", args.tag, str(asset), "--repo", args.repo, "--clobber")
+        error = draft_archive_error(api(release_path), asset.name, size, digest)
+        if error:
+            raise ReleaseError(error)
     run("gh", "release", "edit", args.tag, "--repo", args.repo, "--draft=false",
         "--prerelease=" + str(prerelease).lower())
-    published = api(f"repos/{args.repo}/releases/{release['id']}")
+    published = api(release_path)
     if published["draft"] or not has_asset(published, asset.name):
         raise ReleaseError("GitHub did not confirm publication with the archive.")
     return {"status": "published", "tag": args.tag, "url": published["html_url"]}

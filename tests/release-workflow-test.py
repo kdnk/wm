@@ -82,6 +82,7 @@ elif a[:2]==['release','upload']:
 elif a[:2]==['release','edit']:
     release=next(item for item in state['releases'] if item['tag_name']==a[2])
     assert release['assets'], 'Publishing without assets is forbidden'
+    if state.pop('fail_before_publish',False): fail('Publication interrupted')
     release['draft']=False
     release['prerelease']='--prerelease=true' in a
     answer=release
@@ -224,6 +225,28 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.publish()["status"], "published")
         self.assertEqual(len(self.state()["releases"]), 1)
 
+    def test_retry_reuses_the_verified_draft_archive(self):
+        self.create_tag()
+        state = self.state()
+        state["fail_before_publish"] = True
+        self.write_state(state)
+        self.assertIn("Publication interrupted", self.publish(successful=False))
+
+        state = self.state()
+        draft, = state["releases"]
+        self.assertTrue(draft["draft"])
+        archive, = draft["assets"]
+        self.assertEqual(archive["digest"], "sha256:" + hashlib.sha256(self.asset.read_bytes()).hexdigest())
+        state["release_list_snapshot"] = [{**draft, "assets": []}]
+        self.write_state(state)
+
+        self.assertEqual(self.publish()["status"], "published")
+        state = self.state()
+        published, = state["releases"]
+        self.assertFalse(published["draft"])
+        self.assertEqual(published["assets"], [archive])
+        self.assertEqual(sum(call[:2] == ["release", "upload"] for call in state["calls"]), 1)
+
     def test_lost_draft_creation_response_is_recoverable(self):
         self.create_tag()
         state = self.state()
@@ -270,13 +293,21 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("match the version", self.publish(successful=False))
         self.assertFalse(self.state()["releases"])
 
-    def test_corrupt_uploaded_archive_stays_unpublished(self):
+    def test_corrupt_uploaded_archive_stays_unpublished_until_replaced(self):
         self.create_tag()
         state = self.state()
         state["bad_digest"] = True
         self.write_state(state)
         self.assertIn("digest differs", self.publish(successful=False))
         self.assertTrue(self.state()["releases"][0]["draft"])
+
+        state = self.state()
+        del state["bad_digest"]
+        self.write_state(state)
+        self.assertEqual(self.publish()["status"], "published")
+        state = self.state()
+        self.assertFalse(state["releases"][0]["draft"])
+        self.assertEqual(sum(call[:2] == ["release", "upload"] for call in state["calls"]), 2)
 
     def test_prerelease_version_keeps_prerelease_status(self):
         state = self.state()
