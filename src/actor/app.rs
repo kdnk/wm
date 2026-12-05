@@ -694,6 +694,29 @@ impl Request {
     }
 }
 
+fn prioritize_queued_frame_writes(batch: &mut [(Span, Request)]) -> Option<usize> {
+    let is_frame_wake = |request: &Request| matches!(request, Request::InteractiveFramesPending(_));
+    let is_window_read = |request: &Request| {
+        matches!(
+            request,
+            Request::ApplicationGloballyActivated(_) | Request::RefreshWindowInventory(_)
+        )
+    };
+    // A later cancellation can still discard an unwritten frame. Reorder only
+    // after the last request outside the frame wakes and window reads.
+    let start = batch
+        .iter()
+        .rposition(|(_, request)| !is_frame_wake(request) && !is_window_read(request))
+        .map_or(0, |index| index + 1);
+    let tail = &mut batch[start..];
+    let frame_wakes = tail.iter().filter(|(_, request)| is_frame_wake(request)).count();
+    if frame_wakes == 0 || frame_wakes == tail.len() {
+        return None;
+    }
+    tail.sort_by_key(|(_, request)| !is_frame_wake(request));
+    Some(start + frame_wakes)
+}
+
 struct RaiseRequest(Vec<WindowId>, CancellationToken, u64, Quiet);
 
 #[derive(Debug, Copy, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1412,9 +1435,13 @@ impl State {
         let mut eui = BatchEui::new(batch.iter().any(|(_, req)| req.disables_enhanced_ui()));
 
         let mut pending_frames = HashMap::default();
+        let first_read_after_frames = prioritize_queued_frame_writes(batch);
         let mut should_terminate = false;
-        for (span, request) in batch.drain(..) {
+        for (index, (span, request)) in batch.drain(..).enumerate() {
             let mut state = this.borrow_mut();
+            if first_read_after_frames == Some(index) {
+                state.apply_pending_frames(&mut pending_frames, &mut eui);
+            }
             let _guard = span.enter();
             if !matches!(&request, Request::InteractiveFramesPending(_)) {
                 debug!(?state.bundle_id, ?state.pid, ?request, "Got request");
@@ -1439,12 +1466,7 @@ impl State {
         }
 
         if !should_terminate && !pending_frames.is_empty() {
-            let mut state = this.borrow_mut();
-            for (wid, frame) in pending_frames {
-                if let Err(err) = state.apply_interactive_frame(wid, frame, &mut eui) {
-                    warn!(?wid, ?err, "Failed to apply animation frame");
-                }
-            }
+            this.borrow_mut().apply_pending_frames(&mut pending_frames, &mut eui);
         }
 
         if eui == BatchEui::Held {
@@ -1454,6 +1476,18 @@ impl State {
         }
 
         should_terminate
+    }
+
+    fn apply_pending_frames(
+        &mut self,
+        frames: &mut HashMap<WindowId, PendingFrame>,
+        eui: &mut BatchEui,
+    ) {
+        for (wid, frame) in frames.drain() {
+            if let Err(err) = self.apply_interactive_frame(wid, frame, eui) {
+                warn!(?wid, ?err, "Failed to apply animation frame");
+            }
+        }
     }
 
     fn apply_interactive_frame(
@@ -3078,6 +3112,28 @@ fn trace<T>(
 #[cfg(test)]
 mod activation_tests {
     use super::*;
+
+    #[test]
+    fn pending_frames_overtake_activation_reads_without_crossing_cancellation() {
+        let wake = || Request::InteractiveFramesPending(InteractiveFrameQueue::default());
+        let mut batch = [
+            Request::ApplicationGloballyActivated(7),
+            wake(),
+            Request::CancelWindowAnimation(WindowId::new(7, 1), 1, Default::default()),
+            Request::ApplicationGloballyActivated(8),
+            wake(),
+            Request::ApplicationGloballyActivated(9),
+        ]
+        .map(|request| (Span::none(), request));
+
+        assert_eq!(prioritize_queued_frame_writes(&mut batch), Some(4));
+        assert!(matches!(batch[0].1, Request::ApplicationGloballyActivated(7)));
+        assert!(matches!(batch[1].1, Request::InteractiveFramesPending(_)));
+        assert!(matches!(batch[2].1, Request::CancelWindowAnimation(..)));
+        assert!(matches!(batch[3].1, Request::InteractiveFramesPending(_)));
+        assert!(matches!(batch[4].1, Request::ApplicationGloballyActivated(8)));
+        assert!(matches!(batch[5].1, Request::ApplicationGloballyActivated(9)));
+    }
 
     #[test]
     fn hidden_activation_waits_for_show_and_preserves_user_or_quiet_intent() {
