@@ -391,6 +391,18 @@ impl Menu {
                 Self::open_path_or_url(common::config::config_file());
             }
             MenuAction::ReloadConfig => self.reload_config(),
+            MenuAction::MenuGeometryReady => {
+                if self.config.settings.ui.menu_bar.show_window_list
+                    && let (Some(icon), Some(update)) = (&mut self.icon, &self.last_update)
+                    && icon.menu_geometry_ready()
+                {
+                    icon.update_status_icon(
+                        &update.displays,
+                        &self.config.settings.ui.menu_bar,
+                        &self.binding_mode,
+                    );
+                }
+            }
             MenuAction::RefreshLayoutFiles => {
                 if let Some(icon) = &mut self.icon {
                     icon.refresh_layout_library();

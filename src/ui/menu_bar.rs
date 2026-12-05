@@ -104,6 +104,7 @@ pub enum MenuAction {
     },
     RestoreMasterFile(RestoreScope),
     RefreshLayoutFiles,
+    MenuGeometryReady,
     OpenGitHub,
     OpenDocumentation,
     OpenMatrix,
@@ -319,6 +320,8 @@ impl MenuIcon {
     }
 
     pub fn needs_presentation_refresh(&self) -> bool { !self.panels.is_empty() }
+
+    pub(crate) fn menu_geometry_ready(&self) -> bool { self.panels.measurement_ready() }
 
     pub fn update_status_icon(
         &mut self,

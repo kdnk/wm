@@ -5,6 +5,9 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cgs::menu::StatusItem;
+use dispatchr::qos::QoS;
+use dispatchr::queue;
+use dispatchr::time::Time;
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
 use objc2_app_kit::{
@@ -29,6 +32,7 @@ use super::{
 use crate::actor::menu_bar::DisplayWorkspaces;
 use crate::actor::wm_controller::WmCommand;
 use crate::common::config::MenuBarSettings;
+use crate::sys::dispatch::DispatchExt;
 use crate::sys::hotkey::Hotkey;
 use crate::sys::screen::{CoordinateConverter, NSScreenExt, ScreenId, SpaceId};
 
@@ -182,6 +186,7 @@ struct DisplayPresentation {
     activated: bool,
     generation: u64,
     panel: Panel,
+    intervals: [Option<NSRect>; 2],
 }
 
 const MENU_WIDTH_RETRY_GRACE: Duration = Duration::from_millis(250);
@@ -236,10 +241,105 @@ impl<A: Clone + PartialEq> MenuWidthSnapshots<A> {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct MenuGeometrySource {
+    application: Option<Retained<NSRunningApplication>>,
+    screen_height: f64,
+    bands: Vec<NSRect>,
+}
+
+impl MenuGeometrySource {
+    fn current(screens: &objc2_foundation::NSArray<NSScreen>) -> Option<Self> {
+        let screen_height = screens.firstObject()?.frame().max().y;
+        let converter = CoordinateConverter::from_height(screen_height);
+        let bands = screens
+            .iter()
+            .filter_map(|screen| {
+                let frame = screen.frame();
+                let bottom = screen.visibleFrame().max().y;
+                converter.convert_rect(NSRect::new(
+                    NSPoint::new(frame.origin.x, bottom),
+                    NSSize::new(frame.size.width, frame.max().y - bottom),
+                ))
+            })
+            .collect();
+        Some(Self {
+            application: NSWorkspace::sharedWorkspace().frontmostApplication(),
+            screen_height,
+            bands,
+        })
+    }
+
+    fn measure(&self) -> NativeMenus {
+        NativeMenus {
+            items: native_menu_item_frames(
+                CoordinateConverter::from_height(self.screen_height),
+                &self.bands,
+            ),
+            width: self
+                .application
+                .as_ref()
+                .filter(|app| !app.isTerminated())
+                .and_then(|app| super::notch::menu_width_for_pid(app.processIdentifier())),
+        }
+    }
+}
+
+struct NativeMenus {
+    items: Option<Vec<NSRect>>,
+    width: Option<f64>,
+}
+
+#[derive(Default)]
+struct MenuMeasurements {
+    reading: Option<(
+        Option<MenuGeometrySource>,
+        tokio::sync::oneshot::Receiver<NativeMenus>,
+    )>,
+    latest: Option<(MenuGeometrySource, NativeMenus)>,
+}
+
+impl MenuMeasurements {
+    fn ready(&self) -> bool { self.reading.as_ref().is_some_and(|(_, rx)| !rx.is_empty()) }
+
+    fn invalidate(&mut self) {
+        self.latest = None;
+        if let Some((source, _)) = &mut self.reading {
+            *source = None;
+        }
+    }
+
+    fn update(
+        &mut self,
+        source: &MenuGeometrySource,
+        start: impl FnOnce() -> tokio::sync::oneshot::Receiver<NativeMenus>,
+    ) -> Option<&NativeMenus> {
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        match self.reading.as_mut().map(|(_, rx)| rx.try_recv()) {
+            Some(Ok(menus)) => {
+                if let Some((Some(measured), _)) = self.reading.take()
+                    && measured == *source
+                {
+                    self.latest = Some((measured, menus));
+                    return self.latest.as_ref().map(|(_, menus)| menus);
+                }
+            }
+            Some(Err(TryRecvError::Closed)) => self.reading = None,
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+        if self.reading.is_none() {
+            self.reading = Some((Some(source.clone()), start()));
+        }
+        self.latest.as_ref().filter(|(key, _)| key == source).map(|(_, menus)| menus)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DisplayPanels {
     displays: HashMap<ScreenId, DisplayPresentation>,
     generation: u64,
+    measurements: MenuMeasurements,
     menu_widths: MenuWidthSnapshots<Retained<NSRunningApplication>>,
 }
 impl DisplayPanels {
@@ -247,9 +347,12 @@ impl DisplayPanels {
 
     pub(super) fn is_empty(&self) -> bool { self.displays.is_empty() }
 
+    pub(super) fn measurement_ready(&self) -> bool { self.measurements.ready() }
+
     pub(super) fn clear(&mut self) {
         self.displays.clear();
         self.menu_widths.clear();
+        self.measurements.invalidate();
     }
 
     pub(super) fn update(
@@ -271,6 +374,7 @@ impl DisplayPanels {
         let unlocked = super::notch::session_unlocked();
         if !unlocked || displays.is_empty() {
             self.menu_widths.clear();
+            self.measurements.invalidate();
         } else {
             self.menu_widths
                 .entries
@@ -313,34 +417,47 @@ impl DisplayPanels {
             native.setLength(0.0);
         }
         let screens = NSScreen::screens(mtm);
-        let items = (unlocked && !displays.is_empty())
-            .then(|| native_menu_item_frames(&screens))
-            .flatten();
         let generation = self.generation;
-        let foreground_application = if unlocked && !displays.is_empty() {
-            NSWorkspace::sharedWorkspace().frontmostApplication()
-        } else {
-            None
-        };
-        let native_menu_width = if unlocked && !displays.is_empty() {
-            foreground_application.and_then(|application| {
-                let pid = application.processIdentifier();
-                if application.isTerminated() {
-                    tracing::debug!(pid, "Wm foreground application terminated");
-                    self.menu_widths.entries.remove(&pid);
-                    return None;
-                }
-                let measured = super::notch::menu_width_for_pid(pid);
-                if application.isTerminated() {
-                    tracing::debug!(pid, "Wm foreground application terminated");
-                    self.menu_widths.entries.remove(&pid);
-                    return None;
-                }
-                self.menu_widths.resolve(pid, &application, measured, Instant::now())
-            })
-        } else {
-            None
-        };
+        let mut items = None;
+        let mut native_menu_width = None;
+        let mut keep_intervals = false;
+        if unlocked
+            && !displays.is_empty()
+            && let Some(source) = MenuGeometrySource::current(&screens)
+        {
+            let same_bands = self.measurements.latest.as_ref().is_some_and(|(old, _)| {
+                old.screen_height == source.screen_height && old.bands == source.bands
+            });
+            let menus = self.measurements.update(&source, || {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let work = (source.clone(), tx, parent.action_tx.clone());
+                queue::global(QoS::UserInitiated).unwrap().after_f_s(
+                    Time::NOW,
+                    work,
+                    |(source, tx, wake)| {
+                        let menus = objc2::rc::autoreleasepool(|_| source.measure());
+                        if tx.send(menus).is_ok() {
+                            let _ = wake.send(super::MenuAction::MenuGeometryReady);
+                        }
+                    },
+                );
+                rx
+            });
+            if let Some(menus) = menus {
+                items = menus.items.as_ref();
+                native_menu_width =
+                    source.application.as_ref().filter(|app| !app.isTerminated()).and_then(|app| {
+                        self.menu_widths.resolve(
+                            app.processIdentifier(),
+                            app,
+                            menus.width,
+                            Instant::now(),
+                        )
+                    });
+            } else {
+                keep_intervals = same_bands;
+            }
+        }
         for display in displays {
             let Some(screen) =
                 screens.iter().find(|screen| screen.get_number() == Ok(display.screen_id))
@@ -368,7 +485,9 @@ impl DisplayPanels {
                     activated: display.space_is_activated,
                     generation,
                     panel: Panel::new(mtm),
+                    intervals: [None, None],
                 });
+            let same_space = entry.space == display.space;
             if !super::drag::busy()
                 && !entry.controls.handler.tracking.get()
                 && (entry.space != display.space
@@ -401,13 +520,15 @@ impl DisplayPanels {
                         .and_then(|width| super::notch::left_menu_domain(area.left, width))
                 }),
             ];
-            let intervals = domains.map(|domain| {
-                domain.filter(|_| eligible).and_then(|domain| {
-                    items.as_ref().and_then(|items| free_menu_interval(frame, domain, items))
-                })
-            });
+            if !(eligible && same_space && keep_intervals) {
+                entry.intervals = domains.map(|domain| {
+                    domain.filter(|_| eligible).and_then(|domain| {
+                        items.and_then(|items| free_menu_interval(frame, domain, items))
+                    })
+                });
+            }
             let choice = choose_placement(
-                intervals,
+                entry.intervals,
                 viewport_width(display, settings, StripPresentation::Combined),
                 viewport_width(display, settings, StripPresentation::WorkspaceOverview),
                 viewport_width(display, settings, StripPresentation::WindowPicker),
@@ -473,21 +594,12 @@ fn choose_placement(
     })
 }
 
-fn native_menu_item_frames(screens: &objc2_foundation::NSArray<NSScreen>) -> Option<Vec<NSRect>> {
-    let converter = CoordinateConverter::from_height(screens.firstObject()?.frame().max().y);
+fn native_menu_item_frames(
+    converter: CoordinateConverter,
+    bands: &[NSRect],
+) -> Option<Vec<NSRect>> {
     if objc2::available!(macos = 27.0) {
-        let bands = screens
-            .iter()
-            .filter_map(|screen| {
-                let frame = screen.frame();
-                let bottom = screen.visibleFrame().max().y;
-                converter.convert_rect(NSRect::new(
-                    NSPoint::new(frame.origin.x, bottom),
-                    NSSize::new(frame.size.width, frame.max().y - bottom),
-                ))
-            })
-            .collect::<Vec<_>>();
-        return super::notch::hosted_menu_item_frames(&bands)?
+        return super::notch::hosted_menu_item_frames(bands)?
             .into_iter()
             .map(|frame| converter.convert_rect(frame))
             .collect();
@@ -557,6 +669,76 @@ fn fit_right(interval: NSRect, width: f64) -> Option<NSRect> {
 mod tests {
     use super::*;
     use crate::ui::menu_bar::window_list::WINDOW_PICKER_VIEWPORT_WIDTH as PICKER_WIDTH;
+
+    fn geometry_source(screen_height: f64) -> MenuGeometrySource {
+        MenuGeometrySource {
+            application: None,
+            screen_height,
+            bands: vec![],
+        }
+    }
+
+    fn measured_menus(width: f64) -> NativeMenus {
+        NativeMenus {
+            items: Some(vec![]),
+            width: Some(width),
+        }
+    }
+
+    #[test]
+    fn native_menu_reads_coalesce_and_discard_results_for_a_previous_display() {
+        let mut measurements = MenuMeasurements::default();
+        let first = geometry_source(900.0);
+        let current = geometry_source(1200.0);
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        assert!(measurements.update(&first, || first_rx).is_none());
+        for height in [1000.0, 1100.0, current.screen_height] {
+            assert!(
+                measurements
+                    .update(&geometry_source(height), || panic!("overlapping AX read"))
+                    .is_none()
+            );
+        }
+        assert!(!measurements.ready());
+        assert!(first_tx.send(measured_menus(200.0)).is_ok());
+        assert!(measurements.ready());
+        let (current_tx, current_rx) = tokio::sync::oneshot::channel();
+        assert!(measurements.update(&current, || current_rx).is_none());
+        assert!(!measurements.ready());
+        assert!(current_tx.send(measured_menus(400.0)).is_ok());
+        let menus = measurements
+            .update(&current, || panic!("completion started a polling loop"))
+            .unwrap();
+        assert_eq!(menus.width, Some(400.0));
+        assert!(!measurements.ready());
+        let (_refresh_tx, refresh_rx) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            measurements.update(&current, || refresh_rx).unwrap().width,
+            Some(400.0)
+        );
+        assert!(!measurements.ready());
+    }
+
+    #[test]
+    fn native_menu_reads_recover_after_a_dropped_sender_and_ignore_pre_lock_geometry() {
+        let mut measurements = MenuMeasurements::default();
+        let source = geometry_source(900.0);
+        let (dropped, closed) = tokio::sync::oneshot::channel();
+        drop(dropped);
+        assert!(measurements.update(&source, || closed).is_none());
+        let (before_lock, before_lock_rx) = tokio::sync::oneshot::channel();
+        assert!(measurements.update(&source, || before_lock_rx).is_none());
+        measurements.invalidate();
+        assert!(measurements.update(&source, || panic!("overlapping AX read")).is_none());
+        assert!(before_lock.send(measured_menus(200.0)).is_ok());
+        let (after_unlock, after_unlock_rx) = tokio::sync::oneshot::channel();
+        assert!(measurements.update(&source, || after_unlock_rx).is_none());
+        assert!(after_unlock.send(measured_menus(400.0)).is_ok());
+        assert_eq!(
+            measurements.update(&source, || unreachable!()).unwrap().width,
+            Some(400.0)
+        );
+    }
 
     #[test]
     fn legacy_menu_bar_reserves_only_other_processes_status_windows() {
