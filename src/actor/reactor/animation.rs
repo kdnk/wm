@@ -17,7 +17,7 @@ use crate::layout_engine::systems::scrolling::{PresentedViewport, ViewportPresen
 use crate::layout_engine::{LayoutId, LayoutSystem, LayoutSystemKind, VirtualWorkspaceId};
 use crate::model::hidden_window_placement::{ScrollingDisplayBounds, TilePreview};
 use crate::model::tx_store::WindowTxStore;
-use crate::sys::display_link::DisplayLink;
+use crate::sys::display_link::{DisplayLink, DisplayTick};
 use crate::sys::geometry::{CGRectExt, Round, SameAs};
 use crate::sys::power;
 use crate::sys::screen::SpaceId;
@@ -140,7 +140,72 @@ impl FrameBatch {
 struct DisplayPresenter {
     manager: AnimationManager,
     link: DisplayLink,
-    fallback_deadline: Instant,
+    clock: PresentationClock,
+}
+
+struct PresentationClock {
+    deadline: Instant,
+    phase: Option<DisplayPhase>,
+    last_sample: Option<Instant>,
+    immediate: bool,
+}
+
+struct DisplayPhase {
+    target: Instant,
+    period: Duration,
+}
+
+impl PresentationClock {
+    fn new(now: Instant) -> Self {
+        Self {
+            deadline: now,
+            phase: None,
+            last_sample: None,
+            immediate: false,
+        }
+    }
+
+    fn request_immediate_sample(&mut self) { self.immediate = true; }
+
+    fn sample(&mut self, now: Instant, native: Option<(DisplayTick, Instant)>) -> Option<Instant> {
+        const BRIDGE_TOLERANCE: Duration = Duration::from_micros(250);
+
+        let immediate = std::mem::take(&mut self.immediate);
+        let sample = if let Some((tick, target)) = native
+            && self.last_sample.is_none_or(|last| target > last + BRIDGE_TOLERANCE)
+            && let Ok(period) = Duration::try_from_secs_f64(tick.target_timestamp - tick.timestamp)
+            && !period.is_zero()
+        {
+            self.schedule_from(target, period.min(Duration::from_millis(250)));
+            target
+        } else if now >= self.deadline {
+            if let Some(DisplayPhase { target, period }) = self.phase {
+                let next = (target + period).max(now);
+                self.schedule_from(next, period);
+                next
+            } else {
+                now
+            }
+        } else if immediate {
+            self.last_sample.map_or(now, |last| last.max(now))
+        } else {
+            return None;
+        };
+        self.last_sample = Some(sample);
+        Some(sample)
+    }
+
+    fn schedule_from(&mut self, target: Instant, period: Duration) {
+        // The next display-link callback is due near this target and leads the following refresh.
+        self.deadline = target + period / 4;
+        self.phase = Some(DisplayPhase { target, period });
+    }
+
+    fn update_timer_only(&mut self, now: Instant, delay: Duration) {
+        if self.phase.is_none() {
+            self.deadline = now + delay;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1275,7 +1340,7 @@ impl AnimationManager {
             let deadline = displays
                 .values()
                 .filter(|d| d.manager.has_work())
-                .map(|d| d.fallback_deadline)
+                .map(|d| d.clock.deadline)
                 .min();
             let timeout =
                 deadline.map_or(Duration::MAX, |t| t.saturating_duration_since(Instant::now()));
@@ -1318,7 +1383,7 @@ impl AnimationManager {
                             };
                             let entry = displays.entry(display).or_insert_with(|| DisplayPresenter {
                                 manager: Self::new(), link: DisplayLink::for_display(display, wake.clone()),
-                                fallback_deadline: Instant::now(),
+                                clock: PresentationClock::new(Instant::now()),
                             });
                             let mut shared = control.lock();
                             let mut cancelled: Vec<_> = shared.cancelled.iter().copied().collect();
@@ -1339,26 +1404,21 @@ impl AnimationManager {
                             entry.manager.publish_frames(&mut shared, true);
                             entry.manager.retire();
                             entry.link.set_paused(!entry.manager.has_work());
-                            entry.fallback_deadline = Instant::now();
+                            entry.clock.request_immediate_sample();
                         }
                     }
                 }
                 recv(ticks) -> _ => {}
                 default(timeout) => {}
             }
-            let now = Instant::now();
             let mut shared = control.lock();
+            let now = Instant::now();
             let cancelled: Vec<_> = {
                 let mut w: Vec<_> = shared.cancelled.iter().copied().collect();
                 w.sort_unstable();
                 w
             };
-            for DisplayPresenter {
-                manager,
-                link,
-                fallback_deadline: deadline,
-            } in displays.values_mut()
-            {
+            for DisplayPresenter { manager, link, clock } in displays.values_mut() {
                 manager.stop_windows(&cancelled);
                 if !manager.has_work() {
                     manager.retire();
@@ -1366,30 +1426,20 @@ impl AnimationManager {
                     continue;
                 }
                 let native = link.latest();
-                let sample =
-                    native.map(|(_, target)| target).or_else(|| (now >= *deadline).then_some(now));
-                if let Some(sample) = sample {
+                if let Some(sample) = clock.sample(now, native) {
                     let delay =
                         manager.tick_at(sample).unwrap_or(Duration::from_secs_f64(1.0 / 60.0));
-                    // Resume fallback after three missing native refreshes.
-                    *deadline = if let Some((tick, _)) = native {
-                        sample
-                            + Duration::try_from_secs_f64(
-                                3.0 * (tick.target_timestamp - tick.timestamp),
-                            )
-                            .ok()
-                            .filter(|d| !d.is_zero())
-                            .unwrap_or(delay)
-                            .min(Duration::from_millis(250))
-                    } else {
-                        now + delay
-                    };
+                    clock.update_timer_only(now, delay);
                 }
                 manager.publish_frames(&mut shared, false);
                 manager.retire();
             }
-            for d in displays.values() {
-                d.link.set_paused(!d.manager.has_work());
+            for d in displays.values_mut() {
+                let idle = !d.manager.has_work();
+                d.link.set_paused(idle);
+                if idle {
+                    d.clock = PresentationClock::new(now);
+                }
             }
         }
         for d in displays.values_mut() {
@@ -2292,6 +2342,79 @@ mod tests {
     use objc2_core_foundation::{CGPoint, CGSize};
 
     use super::*;
+
+    fn display_tick(target: Instant, period: Duration) -> Option<(DisplayTick, Instant)> {
+        Some((
+            DisplayTick {
+                timestamp: 0.0,
+                target_timestamp: period.as_secs_f64(),
+            },
+            target,
+        ))
+    }
+
+    #[test]
+    fn presentation_clock_covers_a_missing_refresh_and_skips_the_late_native_tick() {
+        let start = Instant::now();
+        let period = Duration::from_millis(16);
+        let target = start + period;
+        let next = target + period;
+        let deadline = target + period / 4;
+        let mut clock = PresentationClock::new(start);
+
+        assert_eq!(clock.sample(start, display_tick(target, period)), Some(target));
+        assert_eq!(clock.sample(deadline - Duration::from_micros(1), None), None);
+        assert_eq!(clock.sample(deadline, None), Some(next));
+        assert_eq!(
+            clock.sample(
+                deadline + Duration::from_millis(1),
+                display_tick(next + Duration::from_micros(100), period)
+            ),
+            None
+        );
+        assert_eq!(clock.deadline, next + period / 4);
+        assert_eq!(
+            clock.sample(next, display_tick(next + period, period)),
+            Some(next + period)
+        );
+    }
+
+    #[test]
+    fn presentation_clock_keeps_native_phase_when_motion_retargets() {
+        let start = Instant::now();
+        let period = Duration::from_millis(16);
+        let target = start + period;
+        let deadline = target + period / 4;
+        let mut clock = PresentationClock::new(start);
+
+        assert_eq!(clock.sample(start, display_tick(target, period)), Some(target));
+        clock.request_immediate_sample();
+        assert_eq!(
+            clock.sample(start + Duration::from_millis(2), None),
+            Some(target)
+        );
+        assert_eq!(clock.deadline, deadline);
+        assert_eq!(clock.sample(deadline, None), Some(target + period));
+    }
+
+    #[test]
+    fn presentation_clock_preserves_timer_only_delay_and_ignores_older_native_samples() {
+        let start = Instant::now();
+        let delay = Duration::from_millis(33);
+        let mut clock = PresentationClock::new(start);
+
+        assert_eq!(clock.sample(start, None), Some(start));
+        clock.update_timer_only(start, delay);
+        assert_eq!(clock.sample(start + delay / 2, None), None);
+        assert_eq!(clock.sample(start + delay, None), Some(start + delay));
+        clock.update_timer_only(start + delay, delay);
+        let older = start + delay - Duration::from_millis(1);
+        assert_eq!(
+            clock.sample(start + delay, display_tick(older, Duration::from_millis(16))),
+            None
+        );
+        assert_eq!(clock.deadline, start + delay * 2);
+    }
 
     fn rect(origin_x: f64, origin_y: f64, width: f64, height: f64) -> CGRect {
         CGRect::new(CGPoint::new(origin_x, origin_y), CGSize::new(width, height))
