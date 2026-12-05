@@ -47,6 +47,7 @@ if a[0]=='api':
     elif '/git/tags/' in endpoint:
         answer={'object':state['tag_objects'][endpoint.rsplit('/',1)[1]]}
     elif endpoint.endswith('/git/refs'):
+        if state.pop('fail_before_tag',False): fail('Tag creation interrupted')
         fields=[a[i+1] for i in range(len(a)-1) if a[i]=='--field']
         fields=dict(field.split('=',1) for field in fields)
         tag=fields['ref'].removeprefix('refs/tags/')

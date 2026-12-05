@@ -16,7 +16,9 @@ From a clean checkout matching local `main` or the pending `release/vVERSION` br
 bun scripts/release.ts 0.19.3
 ```
 
-The command sets the wm version in both Cargo files, runs the local checks, and builds the signed archive. It fast-forwards and pushes `main`, creates the tag, publishes the archive, and verifies the public download in a temporary installation. Run the same command again to resume an interrupted publication or verify an existing release. Verified archives are kept by commit under `~/Library/Caches/wm/releases` (or `$XDG_CACHE_HOME/wm/releases`).
+The command sets the wm version in both Cargo files, runs the local checks, and builds the signed archive. It fast-forwards and pushes `main`, creates the tag, publishes the archive, and verifies the public download in a temporary installation.
+
+Run the same command again to resume an interrupted publication or verify an existing release. Before pushing `main`, the command records which commit it verified for the version. A retry uses that commit and archive even if `main` has advanced. Until publication succeeds, keep both the `vVERSION` symlink and the archive directory named after the commit SHA under `~/Library/Caches/wm/releases` or `$XDG_CACHE_HOME/wm/releases`.
 
 ### Manual procedure
 

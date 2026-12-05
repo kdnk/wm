@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { $, semver } from "bun";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -99,6 +99,22 @@ async function remoteMain() {
   return (await $`gh api repos/kdnk/wm/commits/main --jq .sha`.text()).trim();
 }
 
+function readPinnedCandidate(pin: string) {
+  if (!lstatSync(pin, { throwIfNoEntry: false })) return null;
+  const candidate = readlinkSync(pin);
+  if (!/^[0-9a-f]{40}$/.test(candidate)) throw new Error(`Invalid release candidate at ${pin}.`);
+  return candidate;
+}
+
+function pinCandidate(pin: string, candidate: string) {
+  try {
+    symlinkSync(candidate, pin);
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+    if (readPinnedCandidate(pin) !== candidate) throw new Error(`Another commit is already pinned at ${pin}.`);
+  }
+}
+
 async function prepare(version: string, name: string) {
   await checkTarget();
   const branch = `release/v${version}`;
@@ -125,28 +141,52 @@ async function prepare(version: string, name: string) {
   console.log(`Preparing wm ${version} at ${candidate}`);
   const archive = await packageCandidate(candidate, name, false);
   await assertCheckout(candidate);
-  if (main !== candidate) {
+  return { candidate, archive };
+}
+
+async function assertRemoteMainContains(tag: string, candidate: string) {
+  const comparison = `repos/${repo}/compare/${candidate}...main`;
+  const status = (await $`gh api ${comparison} --jq .status`.text()).trim();
+  if (status !== "ahead" && status !== "identical") throw new Error(`${tag} is outside the history of remote main.`);
+}
+
+async function ensureCandidateOnMain(tag: string, candidate: string) {
+  const main = await remoteMain();
+  if (main === candidate) return;
+  const fastForward = await $`git merge-base --is-ancestor ${main} ${candidate}`.quiet().nothrow();
+  if (fastForward.exitCode === 0) {
+    const branch = `release/${tag}`;
+    const ref = `refs/heads/${branch}`;
+    await $`git merge-base --is-ancestor refs/heads/main ${candidate}`;
+    await assertCheckout(candidate);
     await checkTarget();
     if ((await $`git rev-parse --verify ${ref}`.text()).trim() !== candidate) throw new Error("Release branch moved during verification.");
     await $`but merge ${branch} --ff-only --yes`;
+    if (await remoteMain() === candidate) return;
   }
-  if (await remoteMain() !== candidate) throw new Error("Remote main differs from the verified release commit.");
-  return { candidate, archive };
+  await assertRemoteMainContains(tag, candidate);
 }
 
 async function release(version: string) {
   const tag = `v${version}`;
   const name = `wm-universal-macos-${version}.tar.gz`;
+  const pin = join(cacheRoot, tag);
   let published = await inspect(tag);
+  const pinned = readPinnedCandidate(pin);
+  if (pinned && published.sha && pinned !== published.sha) {
+    throw new Error(`${tag} points to ${published.sha}, but the verified candidate is ${pinned}.`);
+  }
   let verifiedArchive: string | undefined;
   if (published.state !== "published") {
-    const { candidate, archive } = published.sha
-      ? { candidate: published.sha, archive: await packageCandidate(published.sha, name, true) }
+    const reserved = published.sha ?? pinned;
+    const { candidate, archive } = reserved
+      ? { candidate: reserved, archive: await packageCandidate(reserved, name, true) }
       : await prepare(version, name);
+    if (!reserved) pinCandidate(pin, candidate);
     if (published.sha) {
-      const comparison = `repos/${repo}/compare/${candidate}...main`;
-      const status = (await $`gh api ${comparison} --jq .status`.text()).trim();
-      if (status !== "ahead" && status !== "identical") throw new Error(`${tag} is outside the history of remote main.`);
+      await assertRemoteMainContains(tag, candidate);
+    } else {
+      await ensureCandidateOnMain(tag, candidate);
     }
     verifiedArchive = archive;
     await $`python3 scripts/release.py tag ${remoteArgs} --sha ${candidate} --tag ${tag}`;

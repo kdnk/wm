@@ -17,6 +17,7 @@ TAG = "v" + VERSION
 ARCHIVE = f"wm-universal-macos-{VERSION}.tar.gz"
 BASE = "a" * 40
 CANDIDATE = "b" * 40
+NEWER = "c" * 40
 
 
 def fixture_command(command, args):
@@ -27,7 +28,7 @@ def fixture_command(command, args):
         if args[:2] == ["api", "repos/kdnk/wm/commits/main"]:
             print(state["main"])
         elif args[:2] == ["api", f"repos/kdnk/wm/compare/{CANDIDATE}...main"]:
-            print("identical" if state["main"] == CANDIDATE else "ahead")
+            print({BASE: "behind", CANDIDATE: "identical", NEWER: "ahead"}[state["main"]])
         elif args[:2] == ["release", "download"]:
             destination = Path(args[args.index("--dir") + 1])
             destination.mkdir(parents=True, exist_ok=True)
@@ -48,6 +49,10 @@ def fixture_command(command, args):
         elif args[0] == "merge":
             assert args[1] == state["branch"]
             assert "--ff-only" in args
+            if state.pop("fail_before_push", False):
+                state_path.write_text(json.dumps(state))
+                print("Push interrupted", file=sys.stderr)
+                return 1
             state.update(main=CANDIDATE, branch="main")
         elif args[0] not in ["status", "diff"]:
             raise AssertionError(args)
@@ -72,7 +77,11 @@ def fixture_command(command, args):
             revision, file = args[-1].split(":", 1)
             assert revision in [state["head"], state["main"], BASE, CANDIDATE]
             print(Path(file).read_text(), end="")
-        elif args[0] not in ["status", "diff", "merge-base", "ls-files"]:
+        elif args[:2] == ["merge-base", "--is-ancestor"]:
+            commits = [BASE, CANDIDATE, NEWER]
+            ancestry = [state["main"] if ref == "refs/heads/main" else ref for ref in args[2:]]
+            return int(commits.index(ancestry[0]) > commits.index(ancestry[1]))
+        elif args[0] not in ["status", "diff", "ls-files"]:
             raise AssertionError(args)
     state["calls"].append([command, *args])
     state_path.write_text(json.dumps(state))
@@ -117,7 +126,7 @@ class ReleaseCommandTests(unittest.TestCase):
         fake_gh.chmod(0o700)
         (self.scripts / "verify-local.sh").write_text('echo checked >> "$HOME/verifications"\n')
         (self.scripts / "package-release.sh").write_text(
-            f'set -eu\ntest "$1" = "{CANDIDATE}"\nmkdir -p "$2"\n'
+            f'set -eu\ntest "$1" = "{CANDIDATE}" || test "$1" = "{NEWER}"\nmkdir -p "$2"\n'
             f'printf "verified fixture" > "$2/{ARCHIVE}"\necho packaged >> "$HOME/builds"\n')
         (self.scripts / "install-release.py").write_text(
             'import os,sys\nfrom pathlib import Path\n'
@@ -176,6 +185,51 @@ class ReleaseCommandTests(unittest.TestCase):
         self.assertEqual(state["releases"], [])
         self.assertFalse((self.temp / "builds").exists())
 
+    def test_interrupted_tag_creation_keeps_verified_commit_after_main_advances(self):
+        state = json.loads(self.state.read_text())
+        state["fail_before_tag"] = True
+        self.state.write_text(json.dumps(state))
+        result = self.invoke(VERSION, success=False)
+        self.assertIn("Tag creation interrupted", result.stderr)
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["main"], CANDIDATE)
+        self.assertEqual(state["tags"], {})
+
+        state.update(main=NEWER, head=NEWER)
+        self.state.write_text(json.dumps(state))
+        self.invoke(VERSION)
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["main"], NEWER)
+        self.assertEqual(state["tags"][TAG]["sha"], CANDIDATE)
+        self.assertFalse(state["releases"][0]["draft"])
+        self.assertEqual((self.temp / "builds").read_text().splitlines(), ["packaged"])
+
+    def test_interrupted_push_can_retry_the_verified_commit(self):
+        state = json.loads(self.state.read_text())
+        state["fail_before_push"] = True
+        self.state.write_text(json.dumps(state))
+        result = self.invoke(VERSION, success=False)
+        self.assertIn("Push interrupted", result.stderr)
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["main"], BASE)
+        self.assertEqual(state["tags"], {})
+
+        cached = self.temp / "cache/wm/releases" / CANDIDATE
+        retained = self.temp / "retained"
+        cached.rename(retained)
+        self.invoke(VERSION, success=False)
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["main"], BASE)
+        self.assertEqual(state["tags"], {})
+        retained.rename(cached)
+
+        self.invoke(VERSION)
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["main"], CANDIDATE)
+        self.assertEqual(state["tags"][TAG]["sha"], CANDIDATE)
+        self.assertFalse(state["releases"][0]["draft"])
+        self.assertEqual((self.temp / "builds").read_text().splitlines(), ["packaged"])
+
     def test_interrupted_draft_requires_its_verified_archive_after_main_advances(self):
         state = json.loads(self.state.read_text())
         state["fail_upload"] = True
@@ -183,8 +237,7 @@ class ReleaseCommandTests(unittest.TestCase):
         self.invoke(VERSION, success=False)
         state = json.loads(self.state.read_text())
         self.assertTrue(state["releases"][0]["draft"])
-        newer = "c" * 40
-        state.update(main=newer, head=newer)
+        state.update(main=NEWER, head=NEWER)
         self.state.write_text(json.dumps(state))
         cached = self.temp / "cache/wm/releases" / CANDIDATE
         retained = self.temp / "retained"
@@ -196,7 +249,7 @@ class ReleaseCommandTests(unittest.TestCase):
         retained.rename(cached)
         self.invoke(VERSION)
         state = json.loads(self.state.read_text())
-        self.assertEqual(state["main"], newer)
+        self.assertEqual(state["main"], NEWER)
         self.assertEqual(state["tags"][TAG]["sha"], CANDIDATE)
         self.assertFalse(state["releases"][0]["draft"])
         self.assertEqual((self.temp / "builds").read_text().splitlines(), ["packaged"])
