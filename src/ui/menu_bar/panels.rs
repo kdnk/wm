@@ -190,6 +190,7 @@ struct DisplayPresentation {
 }
 
 const MENU_WIDTH_RETRY_GRACE: Duration = Duration::from_millis(250);
+const MENU_PLACEMENT_GRACE: Duration = Duration::from_millis(500);
 
 struct MenuWidthSnapshot<A> {
     application: A,
@@ -291,6 +292,30 @@ struct NativeMenus {
 }
 
 #[derive(Default)]
+struct MenuPlacementGrace {
+    first_missing_width: Option<Instant>,
+}
+
+impl MenuPlacementGrace {
+    fn allows_reuse(
+        &mut self,
+        same_bands: bool,
+        menus: Option<&NativeMenus>,
+        now: Instant,
+    ) -> bool {
+        if !same_bands || menus.is_some_and(|menus| menus.width.is_some()) {
+            self.first_missing_width = None;
+            return false;
+        }
+        if menus.is_some() {
+            self.first_missing_width.get_or_insert(now);
+        }
+        self.first_missing_width
+            .is_none_or(|missing| now.duration_since(missing) < MENU_PLACEMENT_GRACE)
+    }
+}
+
+#[derive(Default)]
 struct MenuMeasurements {
     reading: Option<(
         Option<MenuGeometrySource>,
@@ -341,6 +366,7 @@ pub(super) struct DisplayPanels {
     generation: u64,
     measurements: MenuMeasurements,
     menu_widths: MenuWidthSnapshots<Retained<NSRunningApplication>>,
+    placement_grace: MenuPlacementGrace,
 }
 impl DisplayPanels {
     pub(super) fn invalidate_controls(&mut self) { self.generation += 1; }
@@ -353,6 +379,7 @@ impl DisplayPanels {
         self.displays.clear();
         self.menu_widths.clear();
         self.measurements.invalidate();
+        self.placement_grace = MenuPlacementGrace::default();
     }
 
     pub(super) fn update(
@@ -375,6 +402,7 @@ impl DisplayPanels {
         if !unlocked || displays.is_empty() {
             self.menu_widths.clear();
             self.measurements.invalidate();
+            self.placement_grace = MenuPlacementGrace::default();
         } else {
             self.menu_widths
                 .entries
@@ -421,6 +449,7 @@ impl DisplayPanels {
         let mut items = None;
         let mut native_menu_width = None;
         let mut keep_intervals = false;
+        let mut measurement_pending = false;
         if unlocked
             && !displays.is_empty()
             && let Some(source) = MenuGeometrySource::current(&screens)
@@ -443,19 +472,15 @@ impl DisplayPanels {
                 );
                 rx
             });
+            let now = Instant::now();
+            keep_intervals = self.placement_grace.allows_reuse(same_bands, menus, now);
+            measurement_pending = menus.is_none();
             if let Some(menus) = menus {
-                items = menus.items.as_ref();
+                items = menus.items.as_deref();
                 native_menu_width =
                     source.application.as_ref().filter(|app| !app.isTerminated()).and_then(|app| {
-                        self.menu_widths.resolve(
-                            app.processIdentifier(),
-                            app,
-                            menus.width,
-                            Instant::now(),
-                        )
+                        self.menu_widths.resolve(app.processIdentifier(), app, menus.width, now)
                     });
-            } else {
-                keep_intervals = same_bands;
             }
         }
         for display in displays {
@@ -520,10 +545,16 @@ impl DisplayPanels {
                         .and_then(|width| super::notch::left_menu_domain(area.left, width))
                 }),
             ];
-            if !(eligible && same_space && keep_intervals) {
-                entry.intervals = domains.map(|domain| {
-                    domain.filter(|_| eligible).and_then(|domain| {
-                        items.and_then(|items| free_menu_interval(frame, domain, items))
+            let can_reuse = eligible && same_space && keep_intervals;
+            if !(can_reuse && measurement_pending) {
+                let previous = if can_reuse && native_menu_width.is_none() {
+                    entry.intervals
+                } else {
+                    [None, None]
+                };
+                entry.intervals = items.filter(|_| eligible).map_or([None, None], |items| {
+                    std::array::from_fn(|index| {
+                        resolve_menu_interval(frame, domains[index], items, previous[index])
                     })
                 });
             }
@@ -655,6 +686,25 @@ fn free_menu_interval(screen: NSRect, domain: NSRect, items: &[NSRect]) -> Optio
     ))
 }
 
+fn resolve_menu_interval(
+    screen: NSRect,
+    domain: Option<NSRect>,
+    items: &[NSRect],
+    previous: Option<NSRect>,
+) -> Option<NSRect> {
+    if let Some(domain) = domain {
+        return free_menu_interval(screen, domain, items);
+    }
+    let previous = previous?;
+    let band = NSRect::new(
+        previous.origin,
+        NSSize::new(screen.max().x - previous.origin.x, previous.size.height),
+    );
+    let mut interval = free_menu_interval(screen, band, items)?;
+    interval.size.width = interval.size.width.min(previous.size.width);
+    Some(interval)
+}
+
 fn fit_right(interval: NSRect, width: f64) -> Option<NSRect> {
     (width.is_finite() && width > 0.0 && width <= interval.size.width).then_some(NSRect::new(
         NSPoint::new(
@@ -669,6 +719,54 @@ fn fit_right(interval: NSRect, width: f64) -> Option<NSRect> {
 mod tests {
     use super::*;
     use crate::ui::menu_bar::window_list::WINDOW_PICKER_VIEWPORT_WIDTH as PICKER_WIDTH;
+
+    #[test]
+    fn menu_bar_placement_keeps_a_verified_interval_while_the_menu_width_is_unavailable() {
+        let screen = NSRect::new(NSPoint::ZERO, NSSize::new(1920.0, 1080.0));
+        let previous = NSRect::new(NSPoint::new(400.0, 1049.0), NSSize::new(1000.0, 31.0));
+        let status = |x| NSRect::new(NSPoint::new(x, 1049.0), NSSize::new(24.0, 31.0));
+
+        assert_eq!(
+            resolve_menu_interval(screen, None, &[status(1408.0)], Some(previous)),
+            Some(previous),
+        );
+        assert_eq!(
+            resolve_menu_interval(screen, None, &[status(1308.0)], Some(previous)),
+            Some(NSRect::new(previous.origin, NSSize::new(900.0, 31.0))),
+        );
+        assert_eq!(
+            resolve_menu_interval(screen, None, &[status(1508.0)], Some(previous)),
+            Some(previous),
+        );
+        assert_eq!(resolve_menu_interval(screen, None, &[], Some(previous)), None);
+
+        let measured_domain = NSRect::new(NSPoint::new(1416.0, 1049.0), NSSize::new(504.0, 31.0));
+        assert_eq!(
+            resolve_menu_interval(screen, Some(measured_domain), &[status(1408.0)], Some(previous)),
+            None,
+        );
+    }
+
+    #[test]
+    fn menu_bar_placement_expires_a_run_of_missing_width_reads() {
+        let mut grace = MenuPlacementGrace::default();
+        let start = Instant::now();
+        let time = |ms| start + Duration::from_millis(ms);
+        let missing = NativeMenus {
+            items: Some(vec![]),
+            width: None,
+        };
+
+        assert!(grace.allows_reuse(true, None, start));
+        assert!(grace.allows_reuse(true, Some(&missing), time(100)));
+        assert!(grace.allows_reuse(true, Some(&missing), time(350)));
+        assert!(grace.allows_reuse(true, None, time(599)));
+        assert!(!grace.allows_reuse(true, Some(&missing), time(600)));
+        assert!(!grace.allows_reuse(true, None, time(650)));
+        assert!(!grace.allows_reuse(true, Some(&measured_menus(200.0)), time(700)));
+        assert!(grace.allows_reuse(true, Some(&missing), time(800)));
+        assert!(!grace.allows_reuse(false, Some(&missing), time(900)));
+    }
 
     fn geometry_source(screen_height: f64) -> MenuGeometrySource {
         MenuGeometrySource {
