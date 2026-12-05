@@ -17,7 +17,7 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGError, CGWindowID, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
-    kCGWindowLayer, kCGWindowName, kCGWindowOwnerName, kCGWindowOwnerPID,
+    kCGWindowLayer, kCGWindowName, kCGWindowOwnerName,
 };
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -1257,50 +1257,39 @@ pub fn make_key_window(pid: pid_t, wsid: WindowServerId) -> Result<(), CGError> 
 }
 
 fn has_ordered_attached_child(pid: pid_t, target: WindowServerId) -> bool {
-    let ids: Vec<_> = get_windows_raw::<CFDictionary<CFString, CFType>>(
-        CGWindowListOption::OptionAll,
-        kCGNullWindowID,
-    )
-    .iter()
-    .filter(|entry| get_num(entry, unsafe { kCGWindowOwnerPID }) == Some(i64::from(pid)))
-    .filter_map(|entry| get_num(&entry, unsafe { objc2_core_graphics::kCGWindowNumber }))
-    .filter_map(|id| u32::try_from(id).ok())
-    .map(WindowServerId::new)
-    .collect();
-    let Some(query) = WindowIterator::new(&ids) else {
+    let Some(ids) = NonNull::new(unsafe { SLSCopyAssociatedWindows(*G_CONNECTION, target.0) })
+    else {
         return false;
     };
-    is_parent_of_ordered_attachment(
-        target,
-        std::iter::from_fn(|| {
-            while query.advance().is_some() {
-                if query.pid() != pid {
-                    continue;
-                }
-                let id = WindowServerId::new(query.window_id());
-                let parent = query.parent_id();
-                return Some((
-                    parent,
-                    SLSWindowTags::from_bits_retain(query.tags()),
-                    parent != 0 && window_is_ordered_in(id),
-                ));
-            }
-            None
-        }),
-    )
+    let ids = unsafe { CFRetained::from_raw(ids) };
+    if ids.is_empty() {
+        return false;
+    }
+    let Some(query) = WindowIterator::new_from_cfarray(CFRetained::as_ptr(&ids).as_ptr(), 0) else {
+        return false;
+    };
+    std::iter::from_fn(|| query.advance()).any(|window| {
+        window.pid() == pid
+            && is_ordered_focus_attachment(
+                target,
+                window.parent_id(),
+                SLSWindowTags::from_bits_retain(window.tags()),
+                || window_is_ordered_in(WindowServerId::new(window.window_id())),
+            )
+    })
 }
 
-fn is_parent_of_ordered_attachment(
+fn is_ordered_focus_attachment(
     target: WindowServerId,
-    windows: impl IntoIterator<Item = (u32, SLSWindowTags, bool)>,
+    parent: u32,
+    tags: SLSWindowTags,
+    ordered: impl FnOnce() -> bool,
 ) -> bool {
-    windows.into_iter().any(|(parent, tags, ordered)| {
-        parent != 0
-            && parent == target.as_u32()
-            && tags.contains(SLSWindowTags::ATTACHED)
-            && !is_attached_sharing_indicator(tags, parent)
-            && ordered
-    })
+    parent != 0
+        && parent == target.as_u32()
+        && tags.contains(SLSWindowTags::ATTACHED)
+        && !is_attached_sharing_indicator(tags, parent)
+        && ordered()
 }
 
 fn dispatch_key_window_activation(
@@ -1439,7 +1428,9 @@ mod tests {
             let calls = std::cell::RefCell::new(Vec::new());
             super::dispatch_key_window_activation(
                 target,
-                super::is_parent_of_ordered_attachment(target, windows),
+                windows.into_iter().any(|(parent, tags, ordered)| {
+                    super::is_ordered_focus_attachment(target, parent, tags, || ordered)
+                }),
                 || {
                     calls.borrow_mut().push(("activate", 0));
                     Ok(())
