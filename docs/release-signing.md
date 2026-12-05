@@ -10,6 +10,16 @@ To validate the local identity, run `python3 scripts/setup-release-signing.py --
 
 ## Publish a release
 
+From a clean checkout matching local `main` or the pending `release/vVERSION` branch, run the Bun command with the bare version you intend to publish. Complete the [integration and desktop checks for the changed behavior](verification.md) first.
+
+```sh
+bun scripts/release.ts 0.19.3
+```
+
+The command sets the wm version in both Cargo files, runs the local checks, and builds the signed archive. It fast-forwards and pushes `main`, creates the tag, publishes the archive, and verifies the public download in a temporary installation. Run the same command again to resume an interrupted publication or verify an existing release. Verified archives are kept by commit under `~/Library/Caches/wm/releases` (or `$XDG_CACHE_HOME/wm/releases`).
+
+### Manual procedure
+
 Start with a release commit that sets the root package version in both Cargo files. Set `release_sha` to its full Git SHA, `version` to the bare version, and `release_dir` to a fresh directory outside the checkout. The local packager needs stable Rust with the Apple silicon target, Apple’s Command Line Tools, OpenSSL 3 or later, and a trusted `rcodesign` on PATH.
 
 1. Verify the exact candidate with `bash scripts/verify-local.sh` and the [checks for the changed behavior](verification.md). Run these from a checkout matching the candidate.
@@ -59,6 +69,7 @@ When updating a running service, save the layout and record the original window 
 ```sh
 python3 tests/release-signing-setup-test.py
 python3 tests/release-workflow-test.py
+python3 tests/release-command-test.py
 python3 tests/install-release-test.py
 ```
 

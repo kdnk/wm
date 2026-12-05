@@ -26,6 +26,7 @@ python3 tests/motion-content-verifier-test.py
 python3 scripts/check-fork-notices.py
 python3 tests/release-signing-setup-test.py
 python3 tests/release-workflow-test.py
+python3 tests/release-command-test.py
 python3 tests/install-release-test.py
 run_cargo stable test --locked --manifest-path cgs/Cargo.toml --lib exact_capture -- --test-threads=1
 run_cargo stable test --locked --workspace --exclude cgs -- --test-threads=1

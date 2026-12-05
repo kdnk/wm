@@ -13,6 +13,7 @@
 - Build and sign releases locally. GitHub Actions is disabled for this repository. Publish the verified archive through GitHub Releases, using an immutable tag at the exact candidate SHA.
 - Invoking `$release` to release wm counts as an explicit request to push the verified release commit to `kdnk/wm`'s `main`, create the version tag, and publish the signed archive. A preparation-only request ends before the push.
 - Before reporting publication complete, download the public asset, compare it byte for byte with the verified archive, and run the installer in a temporary prefix. Confirm the installed version and the tag’s source SHA.
+- Resolve the temporary directory to its physical path before passing a prefix to the release installer. The installer rejects symlinked path components, including `/var` on macOS.
 - Release binaries target Apple silicon only. Preserve the legacy `wm-universal-macos-VERSION.tar.gz` asset name for existing installers.
 - Keep archive and signature failures from replacing installed binaries.
 - Stop a running service with its matching installed `wm` before replacing the binary. The CLI and daemon must agree on the checkpoint request that saves the layout before shutdown.

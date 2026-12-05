@@ -27,6 +27,12 @@ When the user omits the version, choose the highest bump required by the changes
 
 Reuse an available pending bump if it fits. An existing tag reserves its version for its exact commit. Retry that commit or choose a higher version for changed source. Resolve a conflicting user-specified version before publishing.
 
+## Run the versioned release command
+
+For a full publication from a clean checkout matching local `main` or the pending `release/vVERSION` branch, complete the integration and desktop checks for the changed behavior, then run `bun scripts/release.ts VERSION` with the chosen bare version. The command handles the version commit, local checks, signed packaging, fast-forward push, tag, publication, and public download verification. Rerun the same command after an interruption. Use the manual steps below for preparation-only work or a candidate that includes dependent branches.
+
+After the command verifies the public download, follow **Install the published version** unless the user requested publication only.
+
 ## Prepare and verify
 
 1. Use a dedicated GitButler branch in the existing checkout. For a dependent branch, use `but branch new NAME --above BASE`. Change the root package version in `Cargo.toml` and the matching `wm` entry in `Cargo.lock`. Preserve other package versions and dependency resolution.

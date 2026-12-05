@@ -98,6 +98,25 @@ def has_asset(release, name):
     return any(asset.get("name") == name for asset in release["assets"])
 
 
+def inspect_release(args):
+    sha = tag_commit(args.repo, args.tag)
+    release = find_release(args.repo, args.tag)
+    if release is None:
+        return {"sha": sha, "state": "unpublished"}
+    if sha is None:
+        raise ReleaseError("The release has no source tag; inspect it before retrying.")
+    if release["draft"]:
+        return {"sha": sha, "state": "draft"}
+    name = f"wm-universal-macos-{args.tag[1:]}.tar.gz"
+    assets = [item for item in release["assets"] if item["name"] == name]
+    if len(assets) != 1 or assets[0]["size"] <= 0:
+        raise ReleaseError("The published release must have exactly one nonempty wm archive.")
+    digest = assets[0].get("digest") or ""
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ReleaseError("GitHub did not return a SHA-256 digest for the published archive.")
+    return {"sha": sha, "state": "published", "digest": digest, "url": release["html_url"]}
+
+
 def plan(args):
     version = package_version(args.sha)
     result = {"release": True, "sha": args.sha, "tag": "v" + version, "version": version}
@@ -152,7 +171,7 @@ def publish(args):
     matches = [item for item in uploaded["assets"] if item["name"] == asset.name]
     if not uploaded["draft"] or len(matches) != 1 or matches[0]["size"] != asset.stat().st_size:
         raise ReleaseError("The draft archive was not uploaded completely; release remains unpublished.")
-    if matches[0].get("digest") not in (None, expected_digest):
+    if matches[0].get("digest") != expected_digest:
         raise ReleaseError("The uploaded archive digest differs; release remains unpublished.")
     run("gh", "release", "edit", args.tag, "--repo", args.repo, "--draft=false",
         "--prerelease=" + str(prerelease).lower())
@@ -172,14 +191,21 @@ def main():
     tagging = subparsers.add_parser("tag")
     publishing = subparsers.add_parser("publish")
     publishing.add_argument("--asset", type=Path, required=True)
-    for command in [planning, tagging, publishing]:
+    inspecting = subparsers.add_parser("inspect")
+    for command in [planning, tagging, publishing, inspecting]:
         command.add_argument("--repo", required=True)
+    for command in [planning, tagging, publishing]:
         command.add_argument("--sha", required=True)
-    for command in [tagging, publishing]:
+    for command in [tagging, publishing, inspecting]:
         command.add_argument("--tag", required=True)
     args = parser.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repo):
         raise ReleaseError("Use owner/repository for --repo.")
+    if hasattr(args, "tag") and not re.fullmatch("v" + VERSION, args.tag):
+        raise ReleaseError("The release tag must be v followed by a package version.")
+    if args.command == "inspect":
+        print(json.dumps(inspect_release(args)))
+        return
     if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
         raise ReleaseError("The release source must be a full commit SHA.")
     if args.command == "plan":
@@ -192,8 +218,6 @@ def main():
                     value = result[key]
                     output.write(f"{key}={str(value).lower() if isinstance(value, bool) else value}\n")
     else:
-        if not args.tag.startswith("v") or not re.fullmatch(VERSION, args.tag[1:]):
-            raise ReleaseError("The release tag must be v followed by a package version.")
         if args.tag != "v" + package_version(args.sha):
             raise ReleaseError("The release tag must match Cargo.toml at the source commit.")
         result = create_tag(args) if args.command == "tag" else publish(args)
