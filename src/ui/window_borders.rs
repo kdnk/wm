@@ -28,6 +28,16 @@ pub struct WindowBorders {
 }
 
 impl WindowBorders {
+    pub(crate) fn hide_tiles(&mut self, ids: &[WindowServerId]) {
+        for id in ids {
+            if let Some(border) = self.borders.get_mut(id)
+                && let Err(error) = border.hide()
+            {
+                tracing::debug!(?id, %error, "could not hide tile border");
+            }
+        }
+    }
+
     pub fn sync(
         &mut self,
         targets: &[BorderTarget],

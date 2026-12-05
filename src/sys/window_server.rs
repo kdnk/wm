@@ -618,6 +618,7 @@ fn get_visible_windows_raw<T: Type>() -> CFRetained<CFArray<T>> {
 }
 
 pub(crate) struct OnScreenWindow {
+    pub pid: pid_t,
     pub id: WindowServerId,
     pub frame: CGRect,
     pub layer: i32,
@@ -638,6 +639,7 @@ pub(crate) fn on_screen_windows_front_to_back() -> Vec<OnScreenWindow> {
                 return None;
             }
             Some(OnScreenWindow {
+                pid: i32::try_from(get_num(&window, unsafe { kCGWindowOwnerPID })?).ok()?,
                 id: WindowServerId::new(id),
                 frame,
                 layer: i32::try_from(get_num(&window, unsafe { kCGWindowLayer })?).ok()?,

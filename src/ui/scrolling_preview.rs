@@ -20,9 +20,11 @@ use objc2_foundation::NSObjectProtocol;
 use objc2_quartz_core::CALayer;
 use tokio::sync::{Notify, watch};
 
+use super::width_capture::WidthPreviews;
 use crate::actor::app::WindowId;
 use crate::actor::reactor::{Event, Sender};
-use crate::actor::scrolling_preview::{Backing, Scene, Slice};
+use crate::actor::scrolling_preview::{Backing, Scene, Slice, WidthRequests};
+use crate::actor::window_borders;
 use crate::sys::geometry::{CGRectExt, IsWithin};
 use crate::sys::screen::{CoordinateConverter, SpaceId};
 use crate::sys::timer::Timer;
@@ -46,13 +48,13 @@ define_class!(
     }
 );
 
-struct Surface {
-    window: Retained<NSPanel>,
-    root: Retained<CALayer>,
+pub(super) struct Surface {
+    pub(super) window: Retained<NSPanel>,
+    pub(super) root: Retained<CALayer>,
 }
 
 impl Surface {
-    fn new(frame: CGRect, view: &NSView, level: isize, mtm: MainThreadMarker) -> Self {
+    pub(super) fn new(frame: CGRect, view: &NSView, level: isize, mtm: MainThreadMarker) -> Self {
         let window = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
             frame,
@@ -239,7 +241,12 @@ fn capture_request(slice: &Slice, width_backing_size: &mut Option<CGSize>) -> Pr
 }
 
 impl Previews {
-    fn set_scene(&mut self, scene: &Scene) -> PreviewResult<()> {
+    fn set_scene(
+        &mut self,
+        scene: &Scene,
+        widths: &WidthRequests,
+        overlays: &mut WidthPreviews,
+    ) -> PreviewResult<()> {
         self.sources.retain(|(space, wid, wsid), source| {
             let keep = scene
                 .get(space)
@@ -290,6 +297,7 @@ impl Previews {
             }
         }
         self.underlays.retain(|space, _| scene.contains_key(space));
+        overlays.configure(widths, &mut requests, &mut self.captures);
         self.captures.set_sources(&requests)
     }
 
@@ -435,7 +443,14 @@ impl Previews {
     }
 }
 
-pub(crate) async fn run(mut scenes: watch::Receiver<Scene>, tx: Sender) {
+pub(crate) async fn run(
+    mut scenes: watch::Receiver<Scene>,
+    tx: Sender,
+    mut requests: watch::Receiver<WidthRequests>,
+    width_wake: Arc<Notify>,
+    borders: window_borders::WidthBorders,
+) {
+    let mut overlays = WidthPreviews::new(borders);
     let mtm = MainThreadMarker::new().expect("scrolling previews require the main thread");
     let wake = Arc::new(Notify::new());
     let mut previews = None;
@@ -445,33 +460,44 @@ pub(crate) async fn run(mut scenes: watch::Receiver<Scene>, tx: Sender) {
     let mut scene = scenes.borrow_and_update().clone();
     let mut scene_changed = true;
     loop {
-        if scene.values().all(Vec::is_empty) {
+        let widths = requests.borrow_and_update().clone();
+        overlays.retain(&widths);
+        let active_widths = widths.values().any(|r| !r.ticket.is_finished());
+        if !active_widths && scene.values().all(Vec::is_empty) {
             previews = None;
             if waiting_to_retry {
                 retry_timer.set_next_fire(Duration::MAX);
                 waiting_to_retry = false;
             }
-        } else if !waiting_to_retry {
+        } else if waiting_to_retry {
+            for request in widths.values().filter(|r| !r.ticket.is_finished()) {
+                request.ticket.finish();
+            }
+        } else {
             let active = match previews {
                 Some(ref mut active) => Ok(active),
                 None => {
                     scene_changed = true;
                     let pending = wake.clone();
-                    PreviewCaptureSession::new(move || pending.notify_one()).map(|captures| {
-                        previews.insert(Previews {
-                            captures,
-                            sources: BTreeMap::new(),
-                            underlays: BTreeMap::new(),
-                            recent_samples: VecDeque::new(),
-                        })
-                    })
+                    PreviewCaptureSession::with_public_discovery(move || pending.notify_one()).map(
+                        |captures| {
+                            previews.insert(Previews {
+                                captures,
+                                sources: BTreeMap::new(),
+                                underlays: BTreeMap::new(),
+                                recent_samples: VecDeque::new(),
+                            })
+                        },
+                    )
                 }
             };
             match active.and_then(|active| {
                 if scene_changed {
-                    active.set_scene(&scene)?;
+                    active.set_scene(&scene, &widths, &mut overlays)?;
                 }
-                active.render(&scene, mtm, &tx)
+                active.render(&scene, mtm, &tx)?;
+                overlays.present(&widths, &active.captures, mtm);
+                Ok(())
             }) {
                 Ok(()) => last_error = None,
                 Err(error) => {
@@ -485,6 +511,10 @@ pub(crate) async fn run(mut scenes: watch::Receiver<Scene>, tx: Sender) {
                         }
                         last_error = Some(kind);
                     }
+                    overlays.clear();
+                    for request in widths.values().filter(|r| !r.ticket.is_finished()) {
+                        request.ticket.finish();
+                    }
                     previews = None;
                     retry_timer.set_next_fire(Duration::from_secs(5));
                     waiting_to_retry = true;
@@ -495,6 +525,9 @@ pub(crate) async fn run(mut scenes: watch::Receiver<Scene>, tx: Sender) {
             .as_ref()
             .and_then(|p| p.underlays.values().filter_map(|u| u.handoff).min());
         scene_changed = tokio::select! {
+            updated = requests.changed() => { if updated.is_err() { return; } true },
+            _ = width_wake.notified() => true,
+            _ = async { Timer::sleep(Duration::from_millis(16)).await }, if overlays.has_placed(&widths) => false,
             _ = async { Timer::sleep(handoff.unwrap().saturating_duration_since(Instant::now())).await }, if handoff.is_some() => false,
             changed = scenes.changed() => {
                 if changed.is_err() { return; }

@@ -54,6 +54,13 @@ impl PreviewCaptureSession {
         })
     }
 
+    /// Capture using only the public SCShareableContent window inventory.
+    pub fn with_public_discovery(wake: impl Fn() + Send + Sync + 'static) -> PreviewResult<Self> {
+        let mut session = Self::new(wake)?;
+        session.captures.public_discovery_only = true;
+        Ok(session)
+    }
+
     pub fn set_sources(&mut self, sources: &[PreviewSource]) -> PreviewResult<()> {
         if !super::valid_sources(sources) {
             return Err(PreviewError::InvalidScene);

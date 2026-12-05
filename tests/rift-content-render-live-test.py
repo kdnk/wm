@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # Modified by kdnk for wm on 2026-11-15. Original attribution is preserved in LICENSE.
+from contextlib import nullcontext
 import argparse
 import ctypes
 import importlib.util
@@ -149,6 +150,8 @@ def fixture(label):
             painter.setFont(QFont("Menlo", 13))
             text = "Resize content probe. Text layout follows the actual content width. " * 100
             painter.drawText(self.rect().adjusted(20, 60, -30, -30), Qt.TextFlag.TextWordWrap, text)
+            if os.environ.get("WM_FIXTURE_WIDTH_MARK") and self.window.windowTitle() == label + "-0":
+                painter.fillRect(0, self.height() // 2 - 32, self.width(), 64, QColor("#f818c0"))
             painter.end()
             self.painted_size = [self.width(), self.height()]
             event("paint_end", self.window, generation=self.generation, content_size=self.painted_size,
@@ -249,6 +252,8 @@ def fixture(label):
     app.exec()
 
 def run(args):
+    from width_motion_strip import check_widths, record_widths, scheduled_commands
+
     spec = importlib.util.spec_from_file_location(
         "wm_focus_check", Path(__file__).with_name("rift-settings-focus-live-test.py")
     )
@@ -284,7 +289,7 @@ def run(args):
         child = subprocess.Popen(
             [str(args.qt_python), "-u", str(Path(__file__).resolve()), "--fixture", label],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-            env=dict(os.environ, PYTHONPATH=str(args.qt_packages.resolve())),
+            env=dict(os.environ, WM_FIXTURE_WIDTH_MARK="1", PYTHONPATH=str(args.qt_packages.resolve())),
         )
 
         def reply():
@@ -313,23 +318,29 @@ def run(args):
         focus(target)
         time.sleep(1)
 
+        display = next(d for d in query("displays") if d["uuid"] == active["display_uuid"])
+        screen = display["frame"]
+        region = ",".join(str(round(v)) for v in (screen["origin"]["x"], screen["origin"]["y"],
+                                                   screen["size"]["width"], screen["size"]["height"]))
+
         def scene(name, operations, axis, returns_to_start=False):
-            recorder = None
-            if args.video_dir:
-                args.video_dir.mkdir(parents=True, exist_ok=True)
-                recorder = subprocess.Popen([
-                    '/usr/sbin/screencapture', '-x', '-v', '-V', '2', '-l',
-                    str(target['window_server_id']), str(args.video_dir / (name + '.mov')),
-                ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                time.sleep(0.25)
-            initial = command("start")
-            events = []
-            for delay, operation in operations:
-                time.sleep(delay)
-                events.append({"time_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW), "command": operation})
-                execute(*operation)
-            time.sleep(1)
-            records = command("trace")
+            initial_frame = command("frames")["frames"][target["title"]]
+            with record_widths(initial_frame) if axis == 2 else nullcontext() as strip:
+                recorder = None
+                if args.video_dir:
+                    args.video_dir.mkdir(parents=True, exist_ok=True)
+                    recorder = subprocess.Popen([
+                        "/usr/sbin/screencapture", "-x", "-v", "-V", "2",
+                        *(["-R", region] if axis == 2 else ["-l", str(target["window_server_id"])]), str(args.video_dir / (name + '.mov')),
+                    ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                    time.sleep(0.25)
+                initial = command("start")
+                events = []
+                for operation in scheduled_commands(operations, from_dispatch=strip is not None):
+                    events.append({"time_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW), "command": operation})
+                    execute(*operation)
+                time.sleep(1)
+                records = command("trace")
             samples = [r for r in records if r["kind"] == "sample"]
             current = windows()
             video_result = None
@@ -348,8 +359,12 @@ def run(args):
                     assert video_result["returncode"] == 0, (
                         f"{name}: fixture video failed: {video_result['stderr']}"
                     )
-                assert high - low > 10, f"{name}: fixture geometry did not change"
-                assert len(interior) >= 3, f"{name}: resize jumped without intermediate native sizes"
+                if strip is not None:
+                    record["painted_strip"] = strip
+                    check_widths(strip, initial_frame, samples[-1]["frames"][target["title"]], returns_to_start)
+                else:
+                    assert high - low > 10, f"{name}: fixture geometry did not change"
+                    assert len(interior) >= 3, f"{name}: resize jumped without intermediate native sizes"
                 if returns_to_start:
                     initial_size = initial["frames"][target["title"]][axis]
                     assert abs(values[-1] - initial_size) <= 1, (
@@ -423,7 +438,7 @@ if __name__ == "__main__":
         parser.add_argument("--qt-python", type=Path, default=Path("/Applications/Anki.app/Contents/Frameworks/Python.framework/Versions/3.13/bin/python3.13"))
         parser.add_argument("--qt-packages", type=Path, default=Path("/Applications/Anki.app/Contents/Resources/app_packages"))
         parser.add_argument("--output", type=Path, help="Save native samples and command timestamps, including failures.")
-        parser.add_argument("--video-dir", type=Path, help="Capture fixture window only during each scene.")
+        parser.add_argument("--video-dir", type=Path, help="Record the display region for column motion and the fixture window for row motion.")
         args = parser.parse_args()
         if not args.qt_python.is_file() or not args.qt_packages.is_dir():
             parser.error("Provide --qt-python and --qt-packages for an installed PyQt6 runtime")

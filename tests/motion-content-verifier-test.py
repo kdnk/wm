@@ -35,6 +35,33 @@ def resize_trace(widths=(450, 500, 550, 600)):
     return initial, records
 
 
+class WidthStripTests(unittest.TestCase):
+    def check(self, widths, final, reverse=False):
+        from width_motion_strip import check_widths
+        check_widths({"widths": widths, "display_x": [200, 1500]},
+                     [200, 30, 400, 500], [200, 30, final, 500], reverse)
+
+    def test_accepts_composited_growth_and_reversal(self):
+        self.check([400, 415, 432, 460, 500], 500)
+        self.check([400, 420, 440, 453, 432, 415, 400], 400, True)
+
+    def test_rejects_endpoint_jump_and_stationary_reversal(self):
+        with self.assertRaisesRegex(AssertionError, "intermediate"):
+            self.check([400, 400, 500, 500], 500)
+        with self.assertRaisesRegex(AssertionError, "intermediate"):
+            self.check([400, 400, 400, 400], 400, True)
+
+    def test_rejects_a_reversal_that_snaps_back(self):
+        with self.assertRaisesRegex(AssertionError, "one leg"):
+            self.check([400, 415, 432, 460, 500, 400], 400, True)
+
+    def test_rejects_dropped_stripe_or_wrong_endpoint(self):
+        with self.assertRaisesRegex(AssertionError, "disappeared"):
+            self.check([400, 415, 0, 460, 500], 500)
+        with self.assertRaisesRegex(AssertionError, "endpoint"):
+            self.check([400, 415, 432, 460, 500], 550)
+
+
 class ContentVerifierTests(unittest.TestCase):
     def test_accepts_painting_through_intermediate_sizes(self):
         initial, records = resize_trace()

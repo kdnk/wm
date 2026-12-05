@@ -979,6 +979,7 @@ pub(super) struct Captures {
     discovery: Arc<Mutex<Discovery>>,
     direct: Arc<Mutex<DirectDiscovery>>,
     direct_used: bool,
+    pub(super) public_discovery_only: bool,
     queue: DispatchRetained<DispatchQueue>,
     controls: DispatchRetained<DispatchQueue>,
     wake: Arc<Wake>,
@@ -1003,6 +1004,7 @@ impl Captures {
             discovery: Arc::default(),
             direct: Arc::default(),
             direct_used: false,
+            public_discovery_only: false,
             queue: DispatchQueue::new("cgs.preview.capture", None),
             controls: DispatchQueue::new("cgs.preview.control", None),
             wake,
@@ -1208,6 +1210,7 @@ impl Captures {
         if self.windows.is_none()
             && !self.requested.is_empty()
             && !matches!(self.discovery.lock().unwrap().result, Some(Ok(_)))
+            && !self.public_discovery_only
             && direct_discovery_supported()
         {
             let mut direct = self.direct.lock().unwrap();

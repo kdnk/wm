@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # Modified by kdnk for wm on 2026-11-14. Original attribution is preserved in LICENSE.
+from contextlib import nullcontext
 import argparse
 import ctypes
 import importlib.util
@@ -15,7 +16,7 @@ import uuid
 
 def fixture(label):
     from PyQt6.QtCore import QTimer, Qt
-    from PyQt6.QtWidgets import QApplication, QMainWindow
+    from PyQt6.QtWidgets import QApplication, QMainWindow, QWidget
 
     app = QApplication([])
     app.setApplicationName("Wm motion fixture")
@@ -51,6 +52,10 @@ def fixture(label):
         window.setWindowTitle(f"{label}-{index}")
         window.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        if index == 0:
+            stripe = QWidget()
+            stripe.setStyleSheet("background: #f818c0")
+            window.setCentralWidget(stripe)
         window.resize(640, 480)
         window.show()
         native = message(int(window.winId()), "window")
@@ -105,6 +110,8 @@ def fixture(label):
 
 
 def run(args):
+    from width_motion_strip import check_widths, record_widths, scheduled_commands
+
     spec = importlib.util.spec_from_file_location(
         "wm_focus_check", Path(__file__).with_name("rift-settings-focus-live-test.py")
     )
@@ -170,14 +177,15 @@ def run(args):
         time.sleep(1)
 
         def scene(name, operations, axis, returns_to_start=False):
-            initial = command("start")["frames"][target["title"]][axis]
-            events = []
-            for delay, operation in operations:
-                time.sleep(delay)
-                events.append({"time_ns": time.monotonic_ns(), "command": operation})
-                execute(*operation)
-            time.sleep(1)
-            samples = command("trace")
+            initial_frame = command("frames")["frames"][target["title"]]
+            with record_widths(initial_frame) if axis == 2 else nullcontext() as strip:
+                initial = command("start")["frames"][target["title"]][axis]
+                events = []
+                for operation in scheduled_commands(operations, from_dispatch=strip is not None):
+                    events.append({"time_ns": time.monotonic_ns(), "command": operation})
+                    execute(*operation)
+                time.sleep(1)
+                samples = command("trace")
             current = windows()
             record = {"name": name, "events": events, "samples": samples, "windows": current}
             report["scenes"].append(record)
@@ -185,8 +193,12 @@ def run(args):
             low, high = min(values), max(values)
             interior = {round(v, 1) for v in values if low + 1 < v < high - 1}
             try:
-                assert high - low > 10, f"{name}: fixture geometry did not change"
-                assert len(interior) >= 3, f"{name}: resize jumped without intermediate native sizes"
+                if strip is not None:
+                    record["painted_strip"] = strip
+                    check_widths(strip, initial_frame, samples[-1]["frames"][target["title"]], returns_to_start)
+                else:
+                    assert high - low > 10, f"{name}: fixture geometry did not change"
+                    assert len(interior) >= 3, f"{name}: resize jumped without intermediate native sizes"
                 if returns_to_start:
                     assert abs(values[-1] - initial) <= 1, (
                         f"{name}: reversal ended at {values[-1]}, expected {initial}"
@@ -206,7 +218,7 @@ def run(args):
                     assert all(all(abs(a - b) <= 1 for a, b in zip(item, actual)) for item in tail), (
                         f"{name}: native geometry did not settle after the last target"
                     )
-                print(f"PASS {name}: intermediate native sizes and settled target", flush=True)
+                print(f"PASS {name}: intermediate {'painted' if strip else 'native'} sizes and settled target", flush=True)
             except AssertionError as error:
                 report["failures"].append(str(error))
                 print(f"FAIL {error}", flush=True)
