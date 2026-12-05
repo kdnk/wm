@@ -3731,8 +3731,9 @@ mod frame_tests {
                 width_clamp_screen: None,
             };
             let mut accepted = full;
-            for width in [750., 500., 750., 1000.] {
-                let next = rect(screen.max().x - width, 50., width, 800.);
+            for width in [750., 630.75, 500., 630.75, 750., 1000.] {
+                let x = ((screen.max().x - width) * 2.).round() / 2.;
+                let next = rect(x, 50., width, 800.);
                 write_interactive_frame(
                     &target,
                     &mut accepted,

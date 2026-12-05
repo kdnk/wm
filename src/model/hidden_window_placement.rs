@@ -52,8 +52,10 @@ impl ScrollingDisplayBounds {
     }
 
     pub(crate) fn resize_origin(self, frame: CGRect) -> Option<CGPoint> {
+        // The viewport rounds the origin to a backing pixel but keeps the animated
+        // width fractional. A flush edge can overshoot by half a point at 1×.
         (frame.origin.x < self.screen.origin.x
-            || (self.right && frame.max().x > self.screen.max().x))
+            || (self.right && frame.max().x > self.screen.max().x + 0.5))
             .then_some(CGPoint::new(
                 if self.right {
                     self.screen.origin.x
@@ -280,6 +282,18 @@ mod tests {
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
         CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+    }
+
+    #[test]
+    fn shared_edge_resize_allows_origin_rounding_before_parking() {
+        let screen = rect(-1800., 40., 1800., 1129.);
+        let right = rect(0., 40., 1000., 800.);
+        let bounds = ScrollingDisplayBounds::for_screen(screen, &[right]).unwrap();
+        assert_eq!(bounds.resize_origin(rect(-900., 40., 900.5, 1129.)), None);
+        assert_eq!(
+            bounds.resize_origin(rect(-900., 40., 900.75, 1129.)),
+            Some(screen.origin)
+        );
     }
 
     #[test]
