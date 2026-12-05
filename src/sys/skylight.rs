@@ -482,6 +482,8 @@ unsafe extern "C" {
         windows: *mut CFArray<CFNumber>,
     ) -> *mut CFArray<CFNumber>;
 
+    pub fn SLSNewConnection(zero: c_int, connection: *mut c_int) -> CGError;
+    pub fn SLSReleaseConnection(connection: c_int) -> CGError;
     pub fn SLSGetConnectionIDForPSN(
         cid: cid_t,
         psn: *const ProcessSerialNumber,

@@ -314,7 +314,7 @@ unsafe fn set_window_query_value<T: Type>(query: *mut CFType, key: usize, value:
 }
 
 /// Run a native, server-side window query and return its z-ordered iterator.
-fn window_query_run(filter: &WindowQueryFilter<'_>) -> Option<WindowIterator> {
+fn window_query_run(connection: c_int, filter: &WindowQueryFilter<'_>) -> Option<WindowIterator> {
     let keys = (*WINDOW_QUERY_KEYS)?;
     let uses_explicit_spaces = !filter.spaces.is_empty();
     if (uses_explicit_spaces && keys.spaces == 0)
@@ -353,7 +353,7 @@ fn window_query_run(filter: &WindowQueryFilter<'_>) -> Option<WindowIterator> {
         }
     }
 
-    let result = unsafe { SLSWindowQueryRun(*G_CONNECTION, query, filter.query_flags) };
+    let result = unsafe { SLSWindowQueryRun(connection, query, filter.query_flags) };
     let iterator = if result.is_null() {
         std::ptr::null_mut()
     } else {
@@ -1033,6 +1033,20 @@ pub fn try_space_window_list_for_connection(
     Some(windows)
 }
 
+struct FocusQueryConnection(c_int);
+
+impl FocusQueryConnection {
+    fn open() -> Option<Self> {
+        let mut connection = 0;
+        cg_ok(unsafe { SLSNewConnection(0, &mut connection) }).ok()?;
+        Some(Self(connection))
+    }
+}
+
+impl Drop for FocusQueryConnection {
+    fn drop(&mut self) { unsafe { SLSReleaseConnection(self.0) }; }
+}
+
 /// Resolve the actual key window on `space` from WindowServer state.
 ///
 /// The key-focus process can differ briefly from the globally frontmost process,
@@ -1042,6 +1056,12 @@ pub fn try_space_window_list_for_connection(
 /// reactor's tracked-window state so callers can use it to trigger discovery of
 /// a newly materialized native tab.
 pub fn key_focused_window(space: SpaceId) -> Option<WindowId> {
+    // A query on AppKit's connection can hold its transaction lock while waiting
+    // for AppKit to commit the very frame that will release the query.
+    thread_local! {
+        static CONNECTION: Option<FocusQueryConnection> = FocusQueryConnection::open();
+    }
+    let connection = CONNECTION.with(|conn| conn.as_ref().map_or_else(|| *G_CONNECTION, |c| c.0));
     let mut psn = ProcessSerialNumber::default();
     let mut fallback = 0u8;
     if cg_ok(unsafe { SLPSGetKeyFocusProcess(&mut psn, &mut fallback) }).is_err() {
@@ -1049,7 +1069,7 @@ pub fn key_focused_window(space: SpaceId) -> Option<WindowId> {
     }
 
     let mut owner = 0;
-    if unsafe { SLSGetConnectionIDForPSN(*G_CONNECTION, &psn, &mut owner) } != 0 || owner == 0 {
+    if unsafe { SLSGetConnectionIDForPSN(connection, &psn, &mut owner) } != 0 || owner == 0 {
         return None;
     }
 
@@ -1065,7 +1085,7 @@ pub fn key_focused_window(space: SpaceId) -> Option<WindowId> {
             | SLSWindowTags::MINIATURIZED)
             .bits(),
     };
-    let query = window_query_run(&filter)?;
+    let query = window_query_run(connection, &filter)?;
     let candidate = key_window_in_z_order(std::iter::from_fn(|| {
         let window = query.advance()?;
         Some((
