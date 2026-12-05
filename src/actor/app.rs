@@ -4,7 +4,7 @@
 //!
 //! These APIs support reading and writing window states like position and size.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt::Debug;
 use std::num::NonZeroU32;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -34,7 +34,7 @@ use crate::sys::axuielement::{AX_STANDARD_WINDOW_SUBROLE, AXUIElement, Error as 
 use crate::sys::enhanced_ui::EnhancedUi;
 use crate::sys::event;
 use crate::sys::executor::Executor;
-use crate::sys::geometry::{IsWithin, SameAs};
+use crate::sys::geometry::{CGRectExt, IsWithin, SameAs};
 use crate::sys::observer::Observer;
 use crate::sys::process::ProcessInfo;
 use crate::sys::timer::Timer;
@@ -814,11 +814,13 @@ struct AppWindowState {
     last_animation_frame: Option<(CGRect, FrameAuthority, FrameSource)>,
     // Latest observed or intended geometry; only a hint for choosing AX setters.
     last_known_frame: CGRect,
+    width_clamp_screen: Cell<Option<CGRect>>,
     frame_source: FrameSource,
 }
 
 /// The AX geometry operations used to place a window.
 trait FrameTarget {
+    fn width_clamp_screen(&self) -> Option<&Cell<Option<CGRect>>> { None }
     fn scrolling_bounds(&self) -> Option<ScrollingDisplayBounds> { None }
     fn frame(&self) -> Result<CGRect, AxError>;
     fn set_position(&self, origin: CGPoint) -> Result<(), AxError>;
@@ -841,9 +843,12 @@ impl FrameTarget for AXUIElement {
 struct AuthorizedFrameTarget<'a, T> {
     target: &'a T,
     authority: &'a FrameAuthority,
+    width_clamp_screen: Option<&'a Cell<Option<CGRect>>>,
 }
 
 impl<T: FrameTarget> FrameTarget for AuthorizedFrameTarget<'_, T> {
+    fn width_clamp_screen(&self) -> Option<&Cell<Option<CGRect>>> { self.width_clamp_screen }
+
     fn scrolling_bounds(&self) -> Option<ScrollingDisplayBounds> { self.authority.1 }
 
     fn frame(&self) -> Result<CGRect, AxError> { self.target.frame() }
@@ -915,6 +920,23 @@ fn horizontal_resize_order(
         .then_some(moving_right)
 }
 
+fn move_before_clamped_growth(
+    elem: &impl FrameTarget,
+    current: CGRect,
+    target: CGRect,
+    bounds: ScrollingDisplayBounds,
+) -> bool {
+    let screen = bounds.screen;
+    elem.width_clamp_screen().and_then(Cell::get) == Some(screen)
+        && current.size.width < target.size.width
+        && current.origin.y == target.origin.y
+        && current.size.height == target.size.height
+        && (current.max().x - screen.max().x).abs() <= 1.
+        && (target.max().x - screen.max().x).abs() <= 1.
+        && screen.contains_rect(current)
+        && screen.contains_rect(target)
+}
+
 fn right_edge_resize_midpoint(
     current: CGRect,
     target: CGRect,
@@ -951,7 +973,13 @@ fn write_frame(
     let shrinks = target.size.width < current.size.width - 0.5
         || target.size.height < current.size.height - 0.5;
     let move_first = bounds
-        .and_then(|bounds| horizontal_resize_order(current, target, bounds))
+        .and_then(|bounds| {
+            if move_before_clamped_growth(elem, current, target, bounds) {
+                Some(true)
+            } else {
+                horizontal_resize_order(current, target, bounds)
+            }
+        })
         .unwrap_or_else(|| {
             // macOS can clamp a growing window before it reaches its destination.
             grows
@@ -1023,8 +1051,9 @@ fn reconcile_frame(
     if mode == FrameMode::Full
         && planned.position
         && planned.size
-        && let Some(middle) =
-            bounds.and_then(|bounds| right_edge_resize_midpoint(hint, target, bounds))
+        && let Some(middle) = bounds
+            .filter(|b| !move_before_clamped_growth(elem, hint, target, *b))
+            .and_then(|bounds| right_edge_resize_midpoint(hint, target, bounds))
     {
         // A coalesced width change can put the window's center on the adjacent
         // display between setters. Two shorter resizes keep it on this display.
@@ -1085,6 +1114,13 @@ fn reconcile_frame(
         before_write(resize);
         failed = write_frame(elem, frame, target, resize, bounds)?;
         frame = elem.frame()?;
+        if clamped_at_old_origin
+            && !failed.any()
+            && (frame.size.width - target.size.width).abs() <= 1.
+            && let Some(clamp) = elem.width_clamp_screen()
+        {
+            clamp.set(bounds.map(|b| b.screen));
+        }
     }
     // The accepted size may differ (Terminal character cells, app minima).
     // Reuse the readback already required by reconciliation, never requested size.
@@ -1451,6 +1487,7 @@ impl State {
             &AuthorizedFrameTarget {
                 target: &window.elem,
                 authority: &authority,
+                width_clamp_screen: Some(&window.width_clamp_screen),
             },
             &mut window.last_known_frame,
             frame,
@@ -1679,6 +1716,7 @@ impl State {
                             &AuthorizedFrameTarget {
                                 target: &elem,
                                 authority: &authority,
+                                width_clamp_screen: None,
                             },
                             hint,
                             desired,
@@ -1820,6 +1858,7 @@ impl State {
                             &AuthorizedFrameTarget {
                                 target: &elem,
                                 authority: &authority,
+                                width_clamp_screen: None,
                             },
                             frame,
                             target,
@@ -2513,6 +2552,7 @@ impl State {
             animation_authority: Default::default(),
             last_animation_frame: None,
             last_known_frame: info.frame,
+            width_clamp_screen: Cell::default(),
             frame_source: FrameSource::Ordinary,
         });
         debug_assert!(old.is_none(), "Duplicate window id {wid:?}");
@@ -3077,6 +3117,7 @@ mod frame_tests {
         min_size: CGSize,
         size_step: f64,
         first_max_width: Cell<Option<f64>>,
+        max_right: Cell<Option<f64>>,
         placements: RefCell<Vec<CGRect>>,
         // Like WindowServer, keeps the bottom edge on this display by moving
         // the window up, but never above the display's top.
@@ -3119,7 +3160,8 @@ mod frame_tests {
                     size.width
                 }
                 .max(self.min_size.width)
-                .min(self.first_max_width.take().unwrap_or(f64::INFINITY)),
+                .min(self.first_max_width.take().unwrap_or(f64::INFINITY))
+                .min(self.max_right.get().map_or(f64::INFINITY, |x| x - self.frame.get().origin.x)),
                 size.height.max(self.min_size.height),
             );
             self.place(CGRect::new(self.frame.get().origin, size));
@@ -3169,6 +3211,44 @@ mod frame_tests {
         let accepted =
             reconcile_frame(&window, from, target, FrameMode::Full, bounds, |_| {}).unwrap();
         assert_eq!(accepted, target);
+    }
+
+    #[test]
+    fn a_window_that_clamps_growth_moves_before_resizing_on_the_same_screen() {
+        let window = FakeWindow::default();
+        let observed = Cell::new(None);
+        for left in [0., 1200.] {
+            let screen = rect(left, 0., 1000., 800.);
+            let authority = FrameAuthority(None, ScrollingDisplayBounds::for_screen(screen, &[]));
+            let elem = AuthorizedFrameTarget {
+                target: &window,
+                authority: &authority,
+                width_clamp_screen: Some(&observed),
+            };
+            window.max_right.set(Some(screen.max().x));
+            let mut accepted = rect(left + 500., 0., 500., 800.);
+            window.frame.set(accepted);
+            for width in [600., 800.] {
+                let target = rect(screen.max().x - width, 0., width, 800.);
+                write_interactive_frame(
+                    &elem,
+                    &mut accepted,
+                    target,
+                    true,
+                    FrameSource::Viewport,
+                    || {},
+                );
+                assert_eq!(accepted, target);
+                assert_eq!(observed.get(), Some(screen));
+                let expected = if width == 600. {
+                    &["size", "position", "frame", "size", "frame"][..]
+                } else {
+                    &["position", "size", "frame"][..]
+                };
+                assert_eq!(window.calls.take(), expected);
+                assert!(window.placements.take().iter().all(|f| screen.contains_rect(*f)));
+            }
+        }
     }
 
     #[test]
@@ -3345,6 +3425,7 @@ mod frame_tests {
             let target = AuthorizedFrameTarget {
                 target: &window,
                 authority: &authority,
+                width_clamp_screen: None,
             };
             let mut accepted = hint;
             write_interactive_frame(
@@ -3420,6 +3501,7 @@ mod frame_tests {
             let target = AuthorizedFrameTarget {
                 target: &window,
                 authority: &authority,
+                width_clamp_screen: None,
             };
             let requested = rect(x, 1726., 997., 800.);
             let mut accepted = reconcile_frame(
@@ -3468,6 +3550,7 @@ mod frame_tests {
             let target = AuthorizedFrameTarget {
                 target: &window,
                 authority: &authority,
+                width_clamp_screen: None,
             };
             let mut accepted = window.frame.get();
             for width in [997., 1103., 733., 499., 900.] {
@@ -3519,6 +3602,7 @@ mod frame_tests {
                 let target = AuthorizedFrameTarget {
                     target: &window,
                     authority: &authority,
+                    width_clamp_screen: None,
                 };
                 let mut accepted = window.frame.get();
                 for (index, y) in [30., 20., 10., 0.].into_iter().enumerate() {
@@ -3558,6 +3642,7 @@ mod frame_tests {
         let target = AuthorizedFrameTarget {
             target: &window,
             authority: &authority,
+            width_clamp_screen: None,
         };
         let mut accepted = window.frame.get();
         for (requested, expected) in [(50., 30.), (20., 20.), (50., 20.), (0., 0.), (30., 0.)] {
@@ -3585,6 +3670,7 @@ mod frame_tests {
         let target = AuthorizedFrameTarget {
             target: &window,
             authority: &authority,
+            width_clamp_screen: None,
         };
         let accepted = reconcile_frame(
             &target,
@@ -3611,6 +3697,7 @@ mod frame_tests {
         let target = AuthorizedFrameTarget {
             target: &window,
             authority: &authority,
+            width_clamp_screen: None,
         };
         let mut accepted = from;
         write_interactive_frame(&target, &mut accepted, to, true, FrameSource::Viewport, || {});
@@ -3641,6 +3728,7 @@ mod frame_tests {
             let target = AuthorizedFrameTarget {
                 target: &window,
                 authority: &authority,
+                width_clamp_screen: None,
             };
             let mut accepted = full;
             for width in [750., 500., 750., 1000.] {
@@ -3683,6 +3771,7 @@ mod frame_tests {
         let target = AuthorizedFrameTarget {
             target: &window,
             authority: &authority,
+            width_clamp_screen: None,
         };
         let mut accepted = full;
         for next in [half, full] {
@@ -3747,6 +3836,7 @@ mod frame_tests {
         let target = AuthorizedFrameTarget {
             target: &window,
             authority: &authority,
+            width_clamp_screen: None,
         };
         let mut accepted = from;
         write_interactive_frame(&target, &mut accepted, to, true, FrameSource::Viewport, || {});
@@ -3772,6 +3862,7 @@ mod frame_tests {
         let target = AuthorizedFrameTarget {
             target: &window,
             authority: &authority,
+            width_clamp_screen: None,
         };
         let mut accepted = from;
         write_interactive_frame(&target, &mut accepted, to, true, FrameSource::Viewport, || {});
@@ -3804,6 +3895,7 @@ mod frame_tests {
                 let target = AuthorizedFrameTarget {
                     target: &window,
                     authority: &authority,
+                    width_clamp_screen: None,
                 };
                 let mut accepted = window.frame.get();
                 write_interactive_frame(
@@ -3837,6 +3929,7 @@ mod frame_tests {
             let target = AuthorizedFrameTarget {
                 target: &window,
                 authority: &authority,
+                width_clamp_screen: None,
             };
             let mut accepted = from;
             write_interactive_frame(
@@ -3889,6 +3982,7 @@ mod frame_tests {
         let fenced = AuthorizedFrameTarget {
             target: &window,
             authority: &authority,
+            width_clamp_screen: None,
         };
         write_interactive_frame(
             &fenced,

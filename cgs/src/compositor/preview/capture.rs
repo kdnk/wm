@@ -1048,6 +1048,40 @@ impl Captures {
         self.slots.clear();
     }
 
+    pub fn refresh_snapshot(&mut self, window_id: u32, process_id: i32) {
+        if self
+            .requested
+            .iter()
+            .any(|p| p.window_id == window_id && p.process_id != process_id)
+        {
+            return;
+        }
+        // A completed one-shot slot may still be waiting for its retirement wake.
+        if let Some(index) = self.slots.iter().position(|s| {
+            s.request.window_id == window_id
+                && s.request.process_id == process_id
+                && s.frame.is_some()
+        }) {
+            let mut slot = self.slots.swap_remove(index);
+            let mailbox = slot.mailbox.lock().unwrap();
+            self.retired.0 += mailbox.sequence;
+            self.retired.1 += mailbox.replaced;
+            drop(mailbox);
+            cache_frame(&mut self.cached, &mut slot, &mut self.unavailable);
+        }
+        let Some(frame) = self
+            .cached
+            .iter_mut()
+            .find(|f| f.window_id == window_id && f.process_id == process_id)
+        else {
+            return;
+        };
+        frame.refresh = true;
+        self.unavailable.remove(&window_id);
+        self.reconcile = true;
+        self.wake.notify();
+    }
+
     pub fn refresh(&mut self) {
         self.native_sizes.clear();
         self.unavailable.clear();

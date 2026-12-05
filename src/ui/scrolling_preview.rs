@@ -14,7 +14,7 @@ use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSEvent, NSNormalWindowLevel, NSPanel, NSView,
     NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
 };
-use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID};
 use objc2_foundation::NSObjectProtocol;
 use objc2_quartz_core::CALayer;
@@ -192,6 +192,7 @@ struct Source {
     since: Instant,
     sample: Option<PreviewSurfaceFrame>,
     previous_sample_at: Option<Instant>,
+    width_backing_size: Option<CGSize>,
     backs_motion: bool,
     panel: Option<Panel>,
 }
@@ -203,15 +204,37 @@ struct Previews {
     sources: BTreeMap<(SpaceId, WindowId, WindowServerId), Source>,
 }
 
-fn capture_policy(slice: &Slice) -> (CaptureMode, i32) {
-    if slice.clip.is_some() {
+fn capture_request(slice: &Slice, width_backing_size: &mut Option<CGSize>) -> PreviewSource {
+    let visible = slice.backing.filter(|tile| !slice.screen.intersection(&tile.crop).is_empty());
+    let cropped =
+        visible.filter(|tile| tile.crop != tile.frame && slice.in_motion && slice.clip.is_none());
+    let size = if let Some(tile) = cropped {
+        *width_backing_size.get_or_insert(tile.crop.size)
+    } else {
+        *width_backing_size = None;
+        slice.frame.size
+    };
+    let (mode, priority) = if slice.clip.is_some() {
         (CaptureMode::Live, 2)
-    } else if slice.backing.is_none_or(|b| slice.screen.intersection(&b.crop).is_empty()) {
+    } else if visible.is_none() {
         (CaptureMode::Snapshot, -1)
+    } else if cropped.is_some() {
+        (CaptureMode::Snapshot, 1)
     } else if slice.in_motion {
         (CaptureMode::Live, 1)
     } else {
         (CaptureMode::Snapshot, 0)
+    };
+    PreviewSource {
+        window_id: slice.wsid.as_u32(),
+        process_id: slice.wid.pid,
+        mode,
+        resolution: CaptureResolution::Exact {
+            width: (size.width * slice.scale).round().max(1.) as usize,
+            height: (size.height * slice.scale).round().max(1.) as usize,
+        },
+        priority,
+        frame_interval: Duration::from_secs_f64(1. / 60.),
     }
 }
 
@@ -234,38 +257,36 @@ impl Previews {
         let mut requests = Vec::new();
         for (&space, slices) in scene {
             for slice in slices {
-                self.sources.entry((space, slice.wid, slice.wsid)).or_insert_with(|| {
-                    let alpha =
-                        window_server::WindowIterator::new(&[slice.wsid]).and_then(|iter| {
-                            iter.advance().filter(|w| w.pid() == slice.wid.pid).map(|w| w.alpha())
-                        });
-                    let previous_sample_at = self
-                        .recent_samples
-                        .iter()
-                        .rfind(|&&(wid, wsid, _)| {
-                            wid == slice.wid && wsid == slice.wsid && alpha.is_some()
-                        })
-                        .map(|entry| entry.2);
-                    Source {
-                        since: Instant::now(),
-                        sample: None,
-                        previous_sample_at,
-                        backs_motion: alpha.is_some_and(|alpha| alpha >= 1.),
-                        panel: None,
-                    }
-                });
-                let (mode, priority) = capture_policy(slice);
-                requests.push(PreviewSource {
-                    window_id: slice.wsid.as_u32(),
-                    process_id: slice.wid.pid,
-                    mode,
-                    resolution: CaptureResolution::Exact {
-                        width: (slice.frame.size.width * slice.scale).round().max(1.) as usize,
-                        height: (slice.frame.size.height * slice.scale).round().max(1.) as usize,
-                    },
-                    priority,
-                    frame_interval: Duration::from_secs_f64(1. / 60.),
-                });
+                let source =
+                    self.sources.entry((space, slice.wid, slice.wsid)).or_insert_with(|| {
+                        let alpha =
+                            window_server::WindowIterator::new(&[slice.wsid]).and_then(|iter| {
+                                iter.advance()
+                                    .filter(|w| w.pid() == slice.wid.pid)
+                                    .map(|w| w.alpha())
+                            });
+                        let previous_sample_at = self
+                            .recent_samples
+                            .iter()
+                            .rfind(|&&(wid, wsid, _)| {
+                                wid == slice.wid && wsid == slice.wsid && alpha.is_some()
+                            })
+                            .map(|entry| entry.2);
+                        Source {
+                            since: Instant::now(),
+                            sample: None,
+                            previous_sample_at,
+                            width_backing_size: None,
+                            backs_motion: alpha.is_some_and(|alpha| alpha >= 1.),
+                            panel: None,
+                        }
+                    });
+                let was_resizing = source.width_backing_size.is_some();
+                let request = capture_request(slice, &mut source.width_backing_size);
+                if !was_resizing && source.width_backing_size.is_some() && source.backs_motion {
+                    self.captures.refresh_snapshot(request.window_id, request.process_id);
+                }
+                requests.push(request);
             }
         }
         self.underlays.retain(|space, _| scene.contains_key(space));
@@ -491,9 +512,52 @@ pub(crate) async fn run(mut scenes: watch::Receiver<Scene>, tx: Sender) {
 
 #[cfg(test)]
 mod tests {
-    use objc2_core_foundation::CGSize;
-
     use super::*;
+
+    #[test]
+    fn a_width_toggle_and_its_reversal_share_one_snapshot_until_live_clipping_or_settlement() {
+        let wide = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 800.));
+        let narrow = CGRect::new(CGPoint::new(500., 0.), CGSize::new(500., 800.));
+        let mut slice = Slice {
+            wid: WindowId::new(1, 1),
+            wsid: WindowServerId::new(1),
+            screen: wide,
+            frame: narrow,
+            backing: Some(Backing { frame: wide, crop: narrow }),
+            clip: None,
+            scale: 2.,
+            in_motion: true,
+        };
+        let mut backing_size = None;
+        let snapshot = capture_request(&slice, &mut backing_size);
+        assert_eq!(snapshot.mode, CaptureMode::Snapshot);
+        assert_eq!(snapshot.resolution, CaptureResolution::Exact {
+            width: 1000,
+            height: 1600
+        });
+        for width in [600., 850., 1000., 750.] {
+            slice.frame = CGRect::new(CGPoint::new(1000. - width, 0.), CGSize::new(width, 800.));
+            assert_eq!(capture_request(&slice, &mut backing_size), snapshot);
+        }
+        let partial = slice.frame;
+        slice.backing = Some(Backing { frame: wide, crop: partial });
+        assert_eq!(capture_request(&slice, &mut backing_size), snapshot);
+        slice.clip = Some(narrow);
+        let clipped = capture_request(&slice, &mut backing_size);
+        assert_eq!(clipped.mode, CaptureMode::Live);
+        assert_eq!(clipped.resolution, CaptureResolution::Exact {
+            width: 1500,
+            height: 1600
+        });
+        assert!(backing_size.is_none());
+        slice.clip = None;
+        slice.frame = wide;
+        slice.in_motion = false;
+        assert_eq!(
+            capture_request(&slice, &mut backing_size).resolution,
+            CaptureResolution::Exact { width: 2000, height: 1600 }
+        );
+    }
 
     #[test]
     fn visible_tiles_get_capture_capacity_before_offscreen_snapshots() {
@@ -508,25 +572,27 @@ mod tests {
             scale: 1.,
             in_motion: false,
         };
-        let (idle_mode, idle) = capture_policy(&tile);
+        let mut backing_size = None;
+        let idle = capture_request(&tile, &mut backing_size);
         tile.in_motion = true;
-        let (moving_mode, moving) = capture_policy(&tile);
+        let moving = capture_request(&tile, &mut backing_size);
         tile.frame.origin.x = 900.;
         tile.clip = Some(tile.screen.intersection(&tile.frame));
-        let (clipped_mode, clipped) = capture_policy(&tile);
+        let clipped = capture_request(&tile, &mut backing_size);
         tile.frame.origin.x = 1000.;
         tile.clip = None;
-        assert_eq!(capture_policy(&tile), (moving_mode, moving));
+        assert_eq!(capture_request(&tile, &mut backing_size), moving);
         tile.backing = Some(Backing::whole(tile.frame));
-        let (outside_mode, outside) = capture_policy(&tile);
+        let outside = capture_request(&tile, &mut backing_size);
         assert_eq!(
-            (clipped_mode, moving_mode),
+            (clipped.mode, moving.mode),
             (CaptureMode::Live, CaptureMode::Live)
         );
         assert_eq!(
-            (idle_mode, outside_mode),
+            (idle.mode, outside.mode),
             (CaptureMode::Snapshot, CaptureMode::Snapshot)
         );
-        assert!(clipped > moving && moving > idle && idle > outside && outside < 0);
+        assert!(clipped.priority > moving.priority && moving.priority > idle.priority);
+        assert!(idle.priority > outside.priority && outside.priority < 0);
     }
 }

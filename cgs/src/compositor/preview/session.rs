@@ -86,6 +86,11 @@ impl PreviewCaptureSession {
         self.captures.update_surfaces()
     }
 
+    /// Refresh the named snapshot while continuing to present its previous pixels.
+    pub fn refresh_snapshot(&mut self, window_id: u32, process_id: i32) {
+        self.captures.refresh_snapshot(window_id, process_id);
+    }
+
     pub fn captured_frame(&self, window_id: u32) -> Option<PreviewSurfaceFrame> {
         let (process_id, frame) = self.captures.captured_frame(window_id)?;
         Some(PreviewSurfaceFrame { window_id, process_id, frame })
