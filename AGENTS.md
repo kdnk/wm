@@ -22,7 +22,10 @@
 
 ## Verification
 
+- Reproduce a reported defect and trace it to the first incorrect decision or state. Fix the code responsible for that behavior. If a proposed change only hides the symptom, keep investigating. Verify the fix by repeating the original reproduction.
+- When a trace identifies a likely cause, tell the user what the trace showed and which check will confirm it. Report the result of that check separately.
 - For fast-swipe checks, capture rendered frames during the swipe and reversal. Use distinct tile colors and an empty-workspace wallpaper sample to detect gaps both between windows and at the display edge. Confirm the tiles actually moved during the capture.
+- To check keyboard focus animation, use the configured shortcut to bring an offscreen tile into view and reverse before it settles. Measure keypress to first visible motion separately from pauses mid-scroll. Include wm’s backing in the recording, check exposed pixels against its visibility and capture status, and verify the selected window after each burst.
 - To compare three-finger scroll startup, bind horizontal scrolling and vertical workspace switching to the same finger count. Replay the same contact positions and timestamps from the same strip offset. Measure both the first nonzero motion sample and the first visible tile movement.
 - Use the [local checks](docs/verification.md#local-checks) to choose commands for your change. `bash scripts/verify-local.sh` covers tests, the minimum Rust version, and nightly formatting. Run `bash scripts/verify-integration.sh` as well when the guide calls for an integration check. Do not add GitHub Actions test jobs for pushes, pull requests, or releases.
 - Run the `sys::close_window` and wm-client tests after changing close behavior, then use the native close fixture in the guide.
