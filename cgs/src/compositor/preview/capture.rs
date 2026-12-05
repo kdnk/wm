@@ -528,6 +528,11 @@ impl Drop for Slot {
 }
 
 impl Slot {
+    fn reservation(&self, dimensions: (usize, usize)) -> usize {
+        let stream = self.control.is_some();
+        capture_bytes(dimensions, stream).max(capture_bytes(self.dimensions, stream))
+    }
+
     fn drive(&mut self) {
         let Some(control) = &self.control else { return };
         let mut m = self.mailbox.lock().unwrap();
@@ -827,13 +832,14 @@ fn open_source(
     );
     setup_us[0] = begin.elapsed().as_micros() as u64;
     let dimensions = capture_dimensions(&request, native.unwrap_or(native_dimensions), None);
-    if dimensions.0 == 0 || dimensions.1 == 0 || capture_bytes(dimensions) > 256 * 1024 * 1024 {
+    let bytes = capture_bytes(dimensions, request.mode == CaptureMode::Live);
+    if dimensions.0 == 0 || dimensions.1 == 0 || bytes > 256 * 1024 * 1024 {
         return Err(format!(
             "capture memory limit: {}x{}, {} reserved bytes",
-            dimensions.0, dimensions.1, capture_bytes(dimensions),
+            dimensions.0, dimensions.1, bytes,
         ));
     }
-    if !lease.reserve(capture_bytes(dimensions)) {
+    if !lease.reserve(bytes) {
         return Err("process capture memory limit".into());
     }
     let mailbox = Arc::new(Mutex::new(Mailbox {
@@ -1344,9 +1350,8 @@ impl Captures {
     fn reconcile(&mut self) -> PreviewResult<()> {
         self.capacity_limit = 0;
         let windows = self.windows.as_ref().unwrap();
-        // Reserve eight surface-sized buffers per admitted source (queue, latest,
-        // in-flight reads and texture-view cache), including 64-byte row alignment.
-        // GPU reads of the previous scene may briefly outlive active admission.
+        // Admission counts hosted capture surfaces. Frames retired into the cache
+        // are limited separately by SESSION_FRAME_BYTES.
         let mut budget = 256usize * 1024 * 1024;
         let mut desired = Vec::with_capacity(8);
         let pending = self
@@ -1482,34 +1487,17 @@ impl Captures {
                 });
                 continue;
             }
-            let native_dimensions = self
+            let slot = self
                 .slots
                 .iter()
-                .find(|s| {
-                    s.request.window_id == request.window_id
-                        && s.request.process_id == request.process_id
-                })
-                .unwrap()
-                .native_dimensions;
-            let previous = self
-                .slots
-                .iter()
-                .find(|s| s.request.window_id == request.window_id)
-                .unwrap()
-                .dimensions;
-            let previous_priority = self
-                .slots
-                .iter()
-                .find(|s| s.request.window_id == request.window_id)
-                .unwrap()
-                .request
-                .priority;
+                .find(|s| s.request.window_id == request.window_id && s.request.process_id == request.process_id)
+                .unwrap();
             let dimensions = capture_dimensions(
                 request,
-                self.native_sizes.get(&request.window_id).copied().unwrap_or(native_dimensions),
-                Some((previous, previous_priority)),
+                self.native_sizes.get(&request.window_id).copied().unwrap_or(slot.native_dimensions),
+                Some((slot.dimensions, slot.request.priority)),
             );
-            let bytes = capture_bytes(dimensions).max(capture_bytes(previous));
+            let bytes = slot.reservation(dimensions);
             if dimensions.0 == 0 || dimensions.1 == 0 || bytes > 256 * 1024 * 1024 {
                 self.unavailable.insert(request.window_id, "capture memory limit".into());
                 continue;
@@ -1556,7 +1544,7 @@ impl Captures {
             if let Some(slot) =
                 self.slots.iter_mut().find(|s| s.request.window_id == request.window_id)
             {
-                if slot._lease.reserve(capture_bytes(dimensions)) {
+                if slot._lease.reserve(slot.reservation(dimensions)) {
                     slot.request = request;
                     slot.desired = dimensions;
                 } else {
@@ -1783,8 +1771,7 @@ impl Captures {
             s.captured_frames += m.sequence;
             s.replaced_frames += m.replaced;
             s.latest_frame_bytes += slot.frame.as_ref().map_or(0, |f| f.bytes);
-            s.reserved_capture_bytes +=
-                capture_bytes(slot.desired).max(capture_bytes(slot.dimensions));
+            s.reserved_capture_bytes += slot.reservation(slot.desired);
             s.last_capture_to_gpu_us = s.last_capture_to_gpu_us.max(m.capture_to_gpu_us);
             s.first_frame_us = s.first_frame_us.max(m.first_frame_us);
             s.last_callback_us = s.last_callback_us.max(m.last_callback_us);
@@ -1821,13 +1808,15 @@ impl Captures {
 }
 static CLEAR: std::sync::LazyLock<CFRetained<objc2_core_graphics::CGColor>> =
     std::sync::LazyLock::new(|| objc2_core_graphics::CGColor::new_generic_rgb(0., 0., 0., 0.));
-fn capture_bytes((width, height): (usize, usize)) -> usize {
+fn capture_bytes((width, height): (usize, usize), stream: bool) -> usize {
+    // A screenshot returns one IOSurface. A stream also retains its queue,
+    // bootstrap frame, in-flight samples and texture views.
     width
         .checked_mul(4)
         .and_then(|n| n.checked_add(63))
         .map(|n| n / 64 * 64)
         .and_then(|n| n.checked_mul(height))
-        .and_then(|n| n.checked_mul(8))
+        .and_then(|n| n.checked_mul(if stream { 8 } else { 1 }))
         .unwrap_or(usize::MAX)
 }
 fn capture_dimensions(
@@ -1879,11 +1868,28 @@ mod exact_capture_tests {
         let old = source(CaptureResolution::Exact { width: 2560, height: 1410 });
         let target = source(CaptureResolution::Exact { width: 5120, height: 1410 });
         let filter_extent = (5120, 2818);
-        assert!(capture_bytes(filter_extent) > 256 * 1024 * 1024);
+        assert!(capture_bytes(filter_extent, true) > 256 * 1024 * 1024);
         assert_eq!(capture_dimensions(&old, filter_extent, None), (2560, 1410));
         assert_eq!(capture_dimensions(&target, filter_extent, None), (5120, 1410));
-        assert_eq!(capture_bytes((2560, 1410)), 115_507_200);
-        assert_eq!(capture_bytes((5120, 1410)), 231_014_400);
+        assert_eq!(capture_bytes((2560, 1410), true), 115_507_200);
+        assert_eq!(capture_bytes((5120, 1410), true), 231_014_400);
+    }
+
+    #[test]
+    fn exact_capture_can_bootstrap_three_retina_tiles_with_a_live_stream() {
+        let size = (3840, 2098);
+        let stream = capture_bytes(size, true);
+        let snapshot = capture_bytes(size, false);
+        let lease = StreamLease::acquire(false).unwrap();
+        assert!(lease.reserve(stream));
+        let second_stream = StreamLease::acquire(false).unwrap();
+        assert!(second_stream.reserve(capture_bytes((2560, 1600), true)));
+        let screenshots: Vec<_> = (0..3).map(|_| StreamLease::acquire(false).unwrap()).collect();
+        for screenshot in &screenshots {
+            assert!(screenshot.reserve(snapshot));
+        }
+        assert!(snapshot * 3 <= 256 * 1024 * 1024);
+        assert_eq!(stream, snapshot * 8);
     }
 
     #[test]
