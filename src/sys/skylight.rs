@@ -398,12 +398,6 @@ unsafe extern "C" {
         event: u32,
         data: *mut c_void,
     ) -> i32;
-    pub fn SLSRemoveConnectionNotifyProc(
-        cid: cid_t,
-        callback: extern "C" fn(u32, *mut c_void, usize, *mut c_void, cid_t),
-        event: u32,
-        data: *mut c_void,
-    ) -> i32;
     pub fn SLSRegisterNotifyProc(
         callback: extern "C" fn(u32, *mut c_void, usize, *mut c_void, cid_t),
         event: u32,

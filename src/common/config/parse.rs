@@ -13,7 +13,7 @@ use crate::sys::hotkey::Hotkey;
 impl Config {
     pub fn read(path: &Path) -> anyhow::Result<Config> {
         let buf = std::fs::read_to_string(path)?;
-        Self::parse(&buf)
+        Ok(ConfigDocument::load(&buf)?.1)
     }
 
     pub fn default() -> Config { Self::parse(include_str!("../../../wm.default.toml")).unwrap() }

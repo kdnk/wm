@@ -14,8 +14,7 @@ use parking_lot::{Mutex, RwLock};
 use tracing::{debug, trace, warn};
 
 use super::skylight::{
-    CGSEventType, SLSRegisterConnectionNotifyProc, SLSRemoveConnectionNotifyProc,
-    SLSRequestNotificationsForWindows, cid_t,
+    CGSEventType, SLSRegisterConnectionNotifyProc, SLSRequestNotificationsForWindows, cid_t,
 };
 use crate::actor;
 use crate::common::collections::{HashMap, HashSet};
@@ -83,19 +82,6 @@ pub fn init(event: CGSEventType) -> i32 {
         warn!("failed to register event {} (raw={}), res={}", event, raw, res);
     }
 
-    res
-}
-
-pub fn unsubscribe(event: CGSEventType) -> i32 {
-    let contexts = CALLBACK_CTXS.read();
-    let Some(context) = contexts.get(&event) else { return 0 };
-    let data = std::ptr::from_ref(&**context).cast_mut().cast::<c_void>();
-    let res = unsafe {
-        SLSRemoveConnectionNotifyProc(*G_CONNECTION, connection_callback, event.into(), data)
-    };
-    if res == 0 {
-        REGISTERED_EVENTS.lock().remove(&event);
-    }
     res
 }
 

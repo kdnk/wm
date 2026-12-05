@@ -38,8 +38,17 @@ impl ConfigDocument {
 
     /// Parse and validate once, returning the runtime config alongside the document.
     pub fn load(text: &str) -> anyhow::Result<(Self, Config)> {
-        let config = Config::parse(text)?;
-        Ok((Self { document: text.parse()? }, config))
+        let mut document: DocumentMut = text.parse()?;
+        if let Some(ui) = document
+            .get_mut("settings")
+            .and_then(|settings| settings.get_mut("ui"))
+            .and_then(Item::as_table_like_mut)
+        {
+            ui.remove("window_borders");
+        }
+        let document = Self { document };
+        let config = document.runtime()?;
+        Ok((document, config))
     }
 
     pub fn read(path: &Path) -> anyhow::Result<Self> {

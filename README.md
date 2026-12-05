@@ -94,22 +94,6 @@ is required.
 Run `wm --validate` to check the saved layout at `~/.wm/layout.ron` without
 starting wm or requiring Accessibility access.
 
-## Show window borders
-
-To have wm draw rounded borders, enable them in `~/.config/wm/config.toml`.
-The colors use `0xAARRGGBB`, and the width is in points.
-
-```toml
-[settings.ui.window_borders]
-enabled = true
-width = 4.0
-active_color = 0xff9457eb
-inactive_color = 0xff23262c
-```
-
-If you run JankyBorders through Homebrew, stop it with `brew services stop borders`
-and remove any startup command or keybinding that restarts it.
-
 ## Close a window
 
 ```sh

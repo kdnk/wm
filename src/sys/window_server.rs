@@ -16,9 +16,8 @@ use objc2_core_foundation::{
     CGSize, Type, kCFBooleanTrue,
 };
 use objc2_core_graphics::{
-    CGError, CGRectMakeWithDictionaryRepresentation, CGWindowID, CGWindowListCopyWindowInfo,
-    CGWindowListOption, kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer,
-    kCGWindowName, kCGWindowNumber, kCGWindowOwnerName, kCGWindowOwnerPID,
+    CGError, CGWindowID, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
+    kCGWindowLayer, kCGWindowName, kCGWindowOwnerName, kCGWindowOwnerPID,
 };
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -204,22 +203,6 @@ impl WindowIterator {
 
     #[inline]
     pub fn bounds(&self) -> CGRect { unsafe { SLSWindowIteratorGetBounds(self.iter) } }
-
-    pub(crate) fn corner_radius(&self) -> Option<f64> {
-        type CornerRadii = unsafe extern "C" fn(*mut CFType) -> *mut CFArray<CFNumber>;
-        static CORNER_RADII: Lazy<Option<CornerRadii>> = Lazy::new(|| {
-            let symbol = NonNull::new(unsafe {
-                dlsym(RTLD_DEFAULT, c"SLSWindowIteratorGetCornerRadii".as_ptr())
-            })?;
-            Some(unsafe {
-                std::mem::transmute::<*mut std::ffi::c_void, CornerRadii>(symbol.as_ptr())
-            })
-        });
-        let radii = NonNull::new(unsafe { (*CORNER_RADII)?(self.iter) })?;
-        // Despite the Get name, SkyLight returns an owned array.
-        let radii = unsafe { CFRetained::from_raw(radii) };
-        radii.get(0)?.as_f64().filter(|r| r.is_finite() && *r > 0.0)
-    }
 
     #[inline]
     pub fn alpha(&self) -> f32 { unsafe { SLSWindowIteratorGetAlpha(self.iter) } }
@@ -615,35 +598,6 @@ fn get_visible_windows_raw<T: Type>() -> CFRetained<CFArray<T>> {
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         kCGNullWindowID,
     )
-}
-
-pub(crate) struct OnScreenWindow {
-    pub id: WindowServerId,
-    pub frame: CGRect,
-    pub layer: i32,
-}
-
-pub(crate) fn on_screen_windows_front_to_back() -> Vec<OnScreenWindow> {
-    get_visible_windows_raw::<CFDictionary<CFString, CFType>>()
-        .iter()
-        .filter_map(|window| {
-            let alpha = window.get(unsafe { kCGWindowAlpha })?.downcast::<CFNumber>().ok()?;
-            if alpha.as_f64()? <= 0.0 {
-                return None;
-            }
-            let id = u32::try_from(get_num(&window, unsafe { kCGWindowNumber })?).ok()?;
-            let bounds = window.get(unsafe { kCGWindowBounds })?.downcast::<CFDictionary>().ok()?;
-            let mut frame = CGRect::ZERO;
-            if !unsafe { CGRectMakeWithDictionaryRepresentation(Some(&bounds), &mut frame) } {
-                return None;
-            }
-            Some(OnScreenWindow {
-                id: WindowServerId::new(id),
-                frame,
-                layer: i32::try_from(get_num(&window, unsafe { kCGWindowLayer })?).ok()?,
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]

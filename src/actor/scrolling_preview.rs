@@ -34,8 +34,7 @@ pub(crate) type Scene = BTreeMap<SpaceId, Vec<Slice>>;
 
 #[derive(Clone, Debug)]
 pub struct Publisher(watch::Sender<Scene>);
-#[derive(Clone)]
-pub struct Observer(pub(super) watch::Receiver<Scene>);
+pub struct Observer(watch::Receiver<Scene>);
 
 pub fn channel() -> (Publisher, Observer) {
     let (tx, rx) = watch::channel(Scene::new());

@@ -25,7 +25,6 @@ These checks run in a macOS GUI session and use their own fixture windows. They 
 | Menu placement | `cargo run --locked --example menu-bar-window-list-check -- --live-placement` | With Accessibility access and space in the main display’s menu bar, verify that wm shows a workspace panel there. |
 | Menu interaction | `cargo run --locked --example menu-bar-window-list-check -- --interactive` | Check icon order, offscreen click-to-focus, workspace switching, overflow, and the wm controls menu. |
 | Menu motion | `cargo build --locked --example menu-bar-window-list-check`, then `python3 tests/menu-motion-live-test.py --output NEW_DIRECTORY` | With Screen Recording access, retain the video of focus and workspace reversals and drag-start settlement. |
-| Native window borders | `cargo run --locked --example window-borders-check` | With Screen Recording access, check composited borders and hit testing. For flicker, record the affected window and compare border pixels with WindowServer stacking order during the same interaction. |
 | Native close button | `cargo build --locked --example close-window-check`, then `python3 tests/close-window-live-test.py` | Grant Accessibility access. Verify that the native close button closes the disposable two-tab window. The fixture identifies the window by PID and unique title. |
 
 ### Checks with a running daemon
@@ -48,7 +47,7 @@ For picker dismissal, use three half-width columns. Focus IntelliJ in the middle
 
 For picker drags, measure the dialog's offset from its editor after mouse-up. IntelliJ can move the dialog a shorter distance than the pointer. Scroll away and back to check that wm restores the measured offset, including after a drag at a display edge. Check parking against the actual display edge because IntelliJ can clamp a fully offscreen AX position to a visible strip.
 
-For synthetic drags, identify fixture windows by PID and title. Confirm the intended fixture with WindowServer hit testing at the click point before posting mouse-down. A border can overlap the fixture in the window list while ignoring mouse input. Verify that the drag commits a layout change and that the test restores runtime settings, workspace, and cursor position even on failure.
+For synthetic drags, identify fixture windows by PID and title. Confirm the intended fixture with WindowServer hit testing at the click point before posting mouse-down. Verify that the drag commits a layout change and that the test restores runtime settings, workspace, and cursor position even on failure.
 
 For native title-bar drags between stacked displays, keep `mouse_follows_focus` enabled when checking pointer jumps. Sample the actual WindowServer pointer position while the button is held through the crossing. Check that the tile stays on the source while dragging. Release just past the shared edge while the window center is still on the source display. Try both directions and a drag that crosses the edge and returns before release.
 

@@ -19,7 +19,6 @@ pub mod reactor;
 pub mod scrolling_preview;
 pub mod spaces;
 pub mod stack_line;
-pub mod window_borders;
 pub mod window_notify;
 pub mod wm_controller;
 

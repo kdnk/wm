@@ -19,7 +19,6 @@ mod replay;
 pub mod transaction_manager;
 mod transient_focus;
 mod utils;
-mod window_borders;
 
 #[cfg(test)]
 pub(crate) mod testing;
@@ -552,7 +551,6 @@ pub struct Reactor {
     mouse_raise_token: tokio_util::sync::CancellationToken,
     active_spaces: HashSet<SpaceId>,
     startup_ready: Option<oneshot::Sender<()>>,
-    borders_tx: Option<actor::window_borders::Publisher>,
     preview_tx: Option<actor::scrolling_preview::Publisher>,
     pub animation_tx: Option<AnimationSender>,
     viewport_gesture: Option<gesture::ViewportSession>,
@@ -578,7 +576,6 @@ impl Reactor {
         broadcast_tx: BroadcastSender,
         menu_tx: menu_bar::Sender,
         stack_line_tx: stack_line::Sender,
-        borders_tx: actor::window_borders::Publisher,
         preview_tx: actor::scrolling_preview::Publisher,
         window_notify: Option<(crate::actor::window_notify::Sender, WindowTxStore)>,
         one_space: bool,
@@ -596,7 +593,6 @@ impl Reactor {
             one_space,
         );
         reactor.startup_ready = Some(ready_tx);
-        reactor.borders_tx = Some(borders_tx);
         reactor.preview_tx = Some(preview_tx);
         reactor.drag_manager.native_motion_active = native_motion_active;
         reactor.communication_manager.input_tx = Some(input_tx);
@@ -713,7 +709,6 @@ impl Reactor {
             mouse_raise_token: Default::default(),
             active_spaces: HashSet::default(),
             startup_ready: None,
-            borders_tx: None,
             preview_tx: None,
             animation_tx: None,
             viewport_gesture: None,
@@ -1550,17 +1545,6 @@ impl Reactor {
     fn handle_event_traced(&mut self, event: Event) { self.handle_event_inner(event) }
 
     fn handle_event_inner(&mut self, event: Event) {
-        let border_visibility_changed = matches!(
-            event,
-            Event::WindowServerHidden(_)
-                | Event::WindowServerUnhidden(_)
-                | Event::WindowMinimized(_)
-                | Event::WindowDeminiaturized(_)
-                | Event::SpaceStateChanged(_)
-                | Event::TopologyInvalidated(_)
-                | Event::MissionControlNativeEntered
-                | Event::MissionControlNativeExited
-        );
         let transient_count = self.transient_focus.windows.len();
         self.observe_transient_lifecycle(&event);
         let menu_window = self.menu_manager.menu_state.window();
@@ -1604,9 +1588,6 @@ impl Reactor {
                 }
             }
             Err(error) => warn!(%error, "reactor workflow failed"),
-        }
-        if border_visibility_changed {
-            self.publish_window_borders();
         }
         self.retire_presentations();
         self.drag_manager.sync_motion_gate();
@@ -3491,11 +3472,6 @@ impl Reactor {
         }
         let overview_notified =
             outcome.wm_events.iter().any(|e| matches!(e, WmEvent::OverviewChanged));
-        let border_inventory_changed = outcome.service_config_update.is_some()
-            || outcome.refresh_window_notifications
-            || !outcome.layout_responses.is_empty()
-            || outcome.arrange.passes > 0
-            || !outcome.topology_reassignments.is_empty();
         let overview_inventory_changed = outcome.refresh_window_notifications
             || outcome.broadcast_selection_changed
             || outcome.focused_window_broadcast.is_some()
@@ -3883,9 +3859,6 @@ impl Reactor {
         self.event_outcome_phase_trace.push("ui");
         if outcome.refresh_window_notifications {
             self.refresh_window_notifications();
-        }
-        if border_inventory_changed {
-            self.publish_window_borders();
         }
         if outcome.refresh_focus_follows_mouse {
             self.update_focus_follows_mouse_state();

@@ -8,22 +8,38 @@ use crate::layout_engine::{LayoutCommand, ResizeOrientation};
 use crate::sys::hotkey::Modifiers;
 
 #[test]
-fn window_borders_are_opt_in_and_accept_argb_colors() {
-    let section = "[settings.ui.window_borders]";
-    let defaults = Config::parse("[settings]\n[keys]").unwrap();
-    assert!(!defaults.settings.ui.window_borders.enabled);
-    let cfg = Config::parse(&format!(
-        "{section}\nenabled = true\nactive_color = 0x809457eb\n[keys]"
-    ))
-    .unwrap();
-    let border = cfg.settings.ui.window_borders;
-    assert!(border.enabled);
-    assert_eq!(border.active_color, 0x809457eb);
-    assert_eq!(border.width, 4.0);
-    for width in ["0.0", "-1.0", "65.0", "nan", "inf"] {
-        let text = format!("{section}\nwidth = {width}\n[keys]");
-        let error = ConfigDocument::load(&text).err().expect("invalid border width");
-        assert!(error.to_string().contains("window_borders.width"), "{error}");
+fn legacy_window_borders_are_removed_on_load_and_cannot_be_reenabled() {
+    for enabled in [true, false] {
+        let text = format!(
+            r#"
+            [settings.ui.window_borders]
+            enabled = {enabled}
+            width = 4.0
+            active_color = 0x809457eb
+
+            [settings.ui.menu_bar]
+            show_window_list = true
+
+            [keys]
+            "#
+        );
+        let (mut document, config) = ConfigDocument::load(&text).unwrap();
+        assert!(config.settings.ui.menu_bar.show_window_list);
+        let settings = serde_json::to_value(&config.settings).unwrap();
+        assert!(settings["ui"].get("window_borders").is_none());
+        assert!(!document.to_string().contains("window_borders"));
+        let before = document.to_string();
+        for (key, value) in [
+            ("settings.ui.window_borders.enabled", serde_json::json!(true)),
+            (
+                "settings.ui",
+                serde_json::json!({"window_borders": {"enabled": true}}),
+            ),
+        ] {
+            let error = document.set(key, &value).unwrap_err();
+            assert!(error.to_string().contains("window_borders"), "{error}");
+            assert_eq!(document.to_string(), before);
+        }
     }
 }
 
