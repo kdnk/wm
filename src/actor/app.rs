@@ -34,7 +34,7 @@ use crate::sys::axuielement::{AX_STANDARD_WINDOW_SUBROLE, AXUIElement, Error as 
 use crate::sys::enhanced_ui::EnhancedUi;
 use crate::sys::event;
 use crate::sys::executor::Executor;
-use crate::sys::geometry::SameAs;
+use crate::sys::geometry::{IsWithin, SameAs};
 use crate::sys::observer::Observer;
 use crate::sys::process::ProcessInfo;
 use crate::sys::timer::Timer;
@@ -1063,13 +1063,24 @@ fn reconcile_frame(
         failed.size |= fix_failed.size;
         frame = elem.frame()?;
     }
-    // AppKit can apply the old display's size limit to the first resize after a move.
-    if mode == FrameMode::DisplayTransfer
-        && !failed.any()
+    // A growing window can hit the display's right edge at its old origin.
+    // Once AX has moved it left, retry the width that now fits.
+    let clamped_at_old_origin = mode == FrameMode::Full
+        && planned.size
+        && planned.position
+        && hint.origin.x > target.origin.x
+        && frame.origin.is_within(1., target.origin)
+        && frame.size.width + 1. < target.size.width
+        && bounds.is_some_and(|bounds| {
+            (hint.origin.x + frame.size.width - bounds.screen.max().x).abs() <= 1.
+                && target.max().x <= bounds.screen.max().x + 1.
+        });
+    // AppKit can also apply the old display's size limit after a transfer.
+    let clamped_on_transfer = mode == FrameMode::DisplayTransfer
         && frame.origin.same_as(target.origin)
         && (frame.size.width + 0.5 < target.size.width
-            || frame.size.height + 0.5 < target.size.height)
-    {
+            || frame.size.height + 0.5 < target.size.height);
+    if !failed.any() && (clamped_at_old_origin || clamped_on_transfer) {
         let resize = FrameWrites { size: true, position: false };
         before_write(resize);
         failed = write_frame(elem, frame, target, resize, bounds)?;
@@ -3142,6 +3153,22 @@ mod frame_tests {
             window.scrolling_bounds(),
             |_| {},
         )
+    }
+
+    #[test]
+    fn a_width_clamped_at_the_old_right_edge_finishes_growing_after_the_move() {
+        let screen = rect(416., 1120., 1800., 1129.);
+        let from = rect(1118., 1120., 994., 1129.);
+        let target = rect(666.5, 1120., 1549.5, 1129.);
+        let bounds = ScrollingDisplayBounds::for_screen(screen, &[screen]);
+        let window = FakeWindow {
+            frame: Cell::new(from),
+            first_max_width: Cell::new(Some(1098.)),
+            ..Default::default()
+        };
+        let accepted =
+            reconcile_frame(&window, from, target, FrameMode::Full, bounds, |_| {}).unwrap();
+        assert_eq!(accepted, target);
     }
 
     #[test]
