@@ -504,6 +504,12 @@ pub(crate) enum LayoutSaveKind {
     Master,
 }
 
+struct CommandFocus {
+    target: WindowId,
+    superseded: HashSet<WindowId>,
+    token: std::sync::Weak<tokio_util::sync::CancellationToken>,
+}
+
 pub struct Reactor {
     pub config: Config,
     reduce_motion: bool,
@@ -524,6 +530,7 @@ pub struct Reactor {
     last_focused_editor: HashMap<pid_t, WindowId>,
     last_unmanaged_focus: Option<WindowId>,
     pending_mouse_focus: Option<(WindowId, Instant)>,
+    command_focus: Option<CommandFocus>,
     overview_focus: Option<(SpaceId, WindowId, Instant)>,
     mouse_focus_warp_requested_at: Option<u64>,
     pointer_focus_intent: Option<(WindowServerId, Instant)>,
@@ -638,6 +645,7 @@ impl Reactor {
             last_focused_editor: HashMap::default(),
             last_unmanaged_focus: None,
             pending_mouse_focus: None,
+            command_focus: None,
             overview_focus: None,
             mouse_focus_warp_requested_at: None,
             pointer_focus_intent: None,
@@ -1896,12 +1904,16 @@ impl Reactor {
                 return Ok(EventOutcome::default());
             }
             Event::PointerFocusIntent(window, captured) => {
+                if window.is_some() {
+                    self.cancel_command_focus();
+                }
                 self.pointer_focus_targets.clear();
                 self.pointer_focus_intent = window.map(|window| (window, captured));
                 self.suppress_auto_workspace_switch_until_input = false;
                 return Ok(EventOutcome::no_change());
             }
             Event::NativeMouseDown(hit) => {
+                self.cancel_command_focus();
                 self.drag_manager.native_press = hit.and_then(|(server, frame)| {
                     let window = self.state.windows.tracked_window_id(server)?;
                     let space = self.assigned_space_for_window_id(window)?;
@@ -2045,6 +2057,8 @@ impl Reactor {
                             .then_some(window)
                         })
                     };
+                    let activation_window =
+                        activation_window.filter(|window| self.accept_native_focus(*window));
                     outcome.absorb(self.auto_switch_to_window_workspace(activation_window));
                     outcome.focused_window = activation_window;
                     if self.config.settings.mouse_follows_focus
@@ -2095,6 +2109,9 @@ impl Reactor {
                 return Ok(EventOutcome::focus_changed(None, should_update_notifications));
             }
             Event::WindowServerFocusChanged(window, reported_space) => {
+                if !self.accept_native_focus(window) {
+                    return Ok(EventOutcome::default());
+                }
                 let previous_dialog = self.last_unmanaged_focus.take();
                 if self.window_needs_inventory(window) {
                     // Recover stale admission before the cached-layout-focus
@@ -2989,6 +3006,7 @@ impl Reactor {
                     &self.mouse_raise_token,
                 )?;
                 if !outcome.raise_requests.is_empty() {
+                    self.cancel_command_focus();
                     let started = Instant::now();
                     self.pending_mouse_focus = window.map(|window| (window, started));
                     self.workspace_switch_manager.pending_focus_mouse_warp = None;
@@ -3635,7 +3653,11 @@ impl Reactor {
             self.send_layout_event(event);
         }
         for (response, workspace_switch_space) in outcome.layout_responses {
-            self.handle_layout_response(response, workspace_switch_space);
+            self.handle_layout_response(
+                response,
+                workspace_switch_space,
+                outcome.explicit_focus_target,
+            );
         }
         // The input tap captured a modifier drag's button and always reports its real release,
         // so none is inferred from button state for it.
@@ -3720,15 +3742,15 @@ impl Reactor {
                 .try_send(raise_manager::Event::MouseRaisesCancelled);
         }
         for request in outcome.raise_requests {
-            if let Err(error) = self.communication_manager.raise_manager_tx.try_send(request) {
-                warn!(%error, "failed to send raise request");
-            }
+            self.send_raise_request(request, outcome.explicit_focus_target);
         }
 
         #[cfg(test)]
         self.event_outcome_phase_trace.push("focus");
+        let focused_window =
+            outcome.focused_window.filter(|window| self.accept_native_focus(*window));
         if let Some((space, window)) =
-            focus_service::resolve(outcome.focused_window, |wid| self.best_space_for_window_id(wid))
+            focus_service::resolve(focused_window, |wid| self.best_space_for_window_id(wid))
         {
             self.send_layout_event(LayoutEvent::WindowFocused(space, window));
         }
@@ -5161,6 +5183,10 @@ impl Reactor {
                 self.transient_focus.ax(id, wid.pid, info, space);
             }
         }
+        let admitted_focus = self.main_window().filter(|window| {
+            self.state.windows.is_admitted(*window)
+                && self.state.windows.workspace_for_window(*window).is_some()
+        });
         let refreshed_windows: Vec<_> = new.iter().map(|(wid, _)| *wid).collect();
         let observed_windows = new
             .into_iter()
@@ -5173,7 +5199,6 @@ impl Reactor {
             observed_windows,
         );
         outcome.absorb(process_outcome);
-        let new_window_ids: Vec<_> = new_windows.iter().map(|(wid, _)| *wid).collect();
         window_discovery::update_window_states(&mut self.state, new_windows);
         for id in native_spaces.keys() {
             if let Some(wid) = self.state.windows.tracked_window_id(*id) {
@@ -5200,9 +5225,6 @@ impl Reactor {
             }
         }
         outcome.absorb(self.reconcile_native_fullscreen_exits(false));
-        let has_admitted_windows = new_window_ids
-            .iter()
-            .any(|wid| self.state.windows.window(*wid).is_some_and(WindowState::is_admitted));
 
         let window_spaces = self
             .state
@@ -5232,9 +5254,11 @@ impl Reactor {
             .filter_map(|screen| screen.space)
             .filter(|space| self.is_space_active(*space))
             .collect();
-        let focused_window = self
-            .focused_window_for_discovery(pid, &window_spaces)
-            .filter(|(_, wid)| !has_admitted_windows || new_window_ids.contains(wid));
+        let native_focus = self.focused_window_for_discovery(pid, &window_spaces);
+        let focused_window = native_focus.filter(|(_, wid)| {
+            Some(*wid) != admitted_focus
+                || self.layout_manager.layout_engine.focused_window().is_none()
+        });
         outcome.absorb(window_discovery::emit_layout_events(
             &mut self.state,
             &mut self.layout_manager,
@@ -5247,7 +5271,7 @@ impl Reactor {
                 focused_window,
             },
         ));
-        self.preserve_suspended_dialog_owners(&mut outcome.layout_events, focused_window);
+        self.preserve_suspended_dialog_owners(&mut outcome.layout_events, native_focus);
         self.apply_event_outcome(outcome);
         self.refresh_dialog_parents(&refreshed_windows);
     }
@@ -6043,7 +6067,7 @@ impl Reactor {
         }
         let geometry_changed = response.changed;
         self.prepare_refocus_after_layout_event(&event_clone);
-        self.handle_layout_response(response, workspace_switch_space);
+        self.handle_layout_response(response, workspace_switch_space, None);
         if geometry_changed
             && (!self.is_in_drag() || matches!(event_clone, LayoutEvent::WindowRemoved(_)))
         {
@@ -6645,6 +6669,7 @@ impl Reactor {
         &mut self,
         response: layout::EventResponse,
         workspace_switch_space: Option<SpaceId>,
+        command_target: Option<WindowId>,
     ) {
         let workspace_switch_space = response.workspace_space.or(workspace_switch_space);
         if let Some(space) = response.workspace_space {
@@ -6864,14 +6889,60 @@ impl Reactor {
         });
 
         let msg = raise_manager::Event::RaiseRequest(RaiseRequest {
+            command_focus: None,
             raise_windows: windows_by_app_and_screen.into_values().collect(),
             focus_window: focus_window_with_warp,
             app_handles,
             focus_quiet,
         });
 
+        self.send_raise_request(msg, command_target);
+    }
+
+    fn send_raise_request(&mut self, mut msg: raise_manager::Event, target: Option<WindowId>) {
+        if let raise_manager::Event::RaiseRequest(request) = &mut msg
+            && let Some(target) = target
+            && request.focus_window.is_some_and(|(window, _)| window == target)
+        {
+            let mut superseded = HashSet::default();
+            if let Some(previous) = self.command_focus.take() {
+                if let Some(token) = previous.token.upgrade() {
+                    superseded = previous.superseded;
+                    token.cancel();
+                }
+                superseded.insert(previous.target);
+            }
+            superseded
+                .extend(self.main_window_tracker.window_server_focus().or(self.main_window()));
+            superseded.remove(&target);
+            let token = Arc::new(tokio_util::sync::CancellationToken::new());
+            self.command_focus = Some(CommandFocus {
+                target,
+                superseded,
+                token: Arc::downgrade(&token),
+            });
+            request.command_focus = Some(token);
+        }
         if let Err(e) = self.communication_manager.raise_manager_tx.try_send(msg) {
             warn!("Failed to send raise request to raise manager: {}", e);
+        }
+    }
+
+    fn accept_native_focus(&mut self, window: WindowId) -> bool {
+        let Some(intent) = &self.command_focus else { return true };
+        if window == intent.target {
+            return true;
+        }
+        if intent.token.upgrade().is_some() && intent.superseded.contains(&window) {
+            return false;
+        }
+        self.cancel_command_focus();
+        true
+    }
+
+    fn cancel_command_focus(&mut self) {
+        if let Some(token) = self.command_focus.take().and_then(|intent| intent.token.upgrade()) {
+            token.cancel();
         }
     }
 

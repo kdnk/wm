@@ -18,6 +18,60 @@ use crate::sys::window_server::WindowServerId;
 mod display_recovery;
 
 #[test]
+fn rapid_focus_navigation_owns_selection_until_the_native_raise_finishes() {
+    let (mut apps, mut reactor) = test_context();
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1000., 1000.));
+    let space = SpaceId::new(1);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(3));
+    let mut windows = [1, 2, 3].map(|idx| WindowId::new(1, idx));
+    windows.sort_by(|a, b| apps.windows[a].frame.mid().x.total_cmp(&apps.windows[b].frame.mid().x));
+    let [left, middle, right] = windows;
+    let (raise_tx, mut raise_rx) = actor::channel();
+    reactor.communication_manager.raise_manager_tx = raise_tx;
+    reactor.handle_event(Event::WindowServerFocusChanged(left, space));
+
+    reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
+    assert_eq!(
+        reactor.layout_manager.layout_engine.focused_window(),
+        Some(middle)
+    );
+    reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
+    assert_eq!(
+        reactor.layout_manager.layout_engine.focused_window(),
+        Some(right)
+    );
+    reactor.handle_event(Event::WindowServerFocusChanged(middle, space));
+    assert_eq!(reactor.main_window_tracker.window_server_focus(), Some(middle));
+    assert_eq!(
+        reactor.layout_manager.layout_engine.focused_window(),
+        Some(right)
+    );
+    reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Left));
+    assert_eq!(
+        reactor.layout_manager.layout_engine.focused_window(),
+        Some(middle)
+    );
+
+    reactor.handle_event(Event::NativeMouseDown(None));
+    reactor.handle_event(Event::WindowServerFocusChanged(left, space));
+    assert_eq!(reactor.layout_manager.layout_engine.focused_window(), Some(left));
+    reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Right));
+    reactor.handle_event(Event::WindowServerFocusChanged(right, space));
+    assert_eq!(
+        reactor.layout_manager.layout_engine.focused_window(),
+        Some(right)
+    );
+
+    reactor.handle_test_layout_command(LayoutCommand::MoveFocus(Direction::Left));
+    while raise_rx.try_recv().is_ok() {}
+    reactor.handle_event(Event::WindowServerFocusChanged(right, space));
+    assert_eq!(
+        reactor.layout_manager.layout_engine.focused_window(),
+        Some(right)
+    );
+}
+
+#[test]
 fn reduce_motion_settles_navigation_and_isolates_runtime_preferences() {
     use super::animation::{AnimationManager, AnimationSender};
 
@@ -1518,8 +1572,14 @@ fn discovery_with_new_window_does_not_replay_old_focus() {
     assert_ne!(reactor.layout_manager.layout_engine.focused_window(), Some(old));
 
     reactor.send_layout_event(LayoutEvent::WindowFocused(space, current));
-    reactor.discover_test_windows(1, vec![], vec![old, new]);
-    assert_eq!(reactor.layout_manager.layout_engine.focused_window(), Some(old));
+    let info = reactor.state.windows.window(old).unwrap().info.clone();
+    for refreshed in [vec![], vec![(old, info)]] {
+        reactor.discover_test_windows(1, refreshed, vec![old, new]);
+        assert_eq!(
+            reactor.layout_manager.layout_engine.focused_window(),
+            Some(current)
+        );
+    }
 
     let newest = WindowId::new(1, 3);
     let newest_wsid = WindowServerId::new(10_003);
@@ -4189,6 +4249,7 @@ fn handle_layout_response_groups_windows_by_app_and_screen() {
             ..crate::layout_engine::EventResponse::default()
         },
         None,
+        None,
     );
     let msg = raise_manager_rx.try_recv().expect("Should have sent an event").1;
     match msg {
@@ -4229,6 +4290,7 @@ fn handle_layout_response_includes_handles_for_raise_and_focus_windows() {
             boundary_hit: None,
             ..crate::layout_engine::EventResponse::default()
         },
+        None,
         None,
     );
     let msg = raise_manager_rx.try_recv().expect("Should have sent an event").1;
@@ -4577,7 +4639,7 @@ fn pending_removal_refocus_during_auto_switch_uses_workspace_selection() {
         .workspace_switch_manager
         .start_workspace_switch(WorkspaceSwitchOrigin::Auto);
 
-    reactor.handle_layout_response(layout::EventResponse::default(), None);
+    reactor.handle_layout_response(layout::EventResponse::default(), None, None);
 
     let (_, request) = raise_rx.try_recv().expect("pending removal must refocus the survivor");
     let raise_manager::Event::RaiseRequest(request) = request else {
@@ -4619,7 +4681,7 @@ fn empty_layout_response_during_auto_switch_does_not_refocus_cursor() {
         .workspace_switch_manager
         .start_workspace_switch(WorkspaceSwitchOrigin::Auto);
 
-    reactor.handle_layout_response(layout::EventResponse::default(), None);
+    reactor.handle_layout_response(layout::EventResponse::default(), None, None);
 
     assert!(
         input_rx.try_recv().is_err(),
@@ -14363,6 +14425,7 @@ fn hover_focus_layout_response_preserves_pointer() {
                 focus_window: Some(target),
                 ..layout::EventResponse::default()
             },
+            None,
             None,
         );
         let mut raise_warps = Vec::new();

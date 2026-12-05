@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::fmt::Debug;
 use std::num::NonZeroU32;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -2104,6 +2104,17 @@ impl From<AxError> for RaiseError {
     fn from(value: AxError) -> Self { Self::AXError(value) }
 }
 
+async fn lock_for_raise(
+    token: &CancellationToken,
+) -> Result<tokio::sync::MutexGuard<'static, ()>, RaiseError> {
+    static RAISE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    select! {
+        biased;
+        _ = token.cancelled() => Err(RaiseError::RaiseCancelled),
+        guard = RAISE_LOCK.lock() => Ok(guard),
+    }
+}
+
 impl State {
     async fn handle_raise_request(
         this_ref: &RefCell<Self>,
@@ -2132,9 +2143,7 @@ impl State {
 
         check_cancel()?;
 
-        static MUTEX: LazyLock<parking_lot::Mutex<()>> =
-            LazyLock::new(|| parking_lot::Mutex::new(()));
-        let mut mutex_guard = Some(MUTEX.lock());
+        let mut mutex_guard = Some(lock_for_raise(token).await?);
         check_cancel()?;
         let mut this = this_ref.borrow_mut();
 
@@ -3184,6 +3193,60 @@ mod frame_tests {
 
     fn rect(x: f64, y: f64, w: f64, h: f64) -> CGRect {
         CGRect::new(CGPoint::new(x, y), CGSize::new(w, h))
+    }
+
+    #[test]
+    fn pending_focus_leaves_the_app_free_to_move_and_can_be_cancelled() {
+        let (locked, ready) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let holder = thread::spawn(move || {
+            Executor::run(async move {
+                let _guard = lock_for_raise(&CancellationToken::new()).await.unwrap();
+                locked.send(()).unwrap();
+                let _ = held.recv_timeout(Duration::from_secs(2));
+            });
+        });
+        ready.recv().unwrap();
+        Executor::run(async move {
+            let wid = WindowId::new(2, 1);
+            let target = rect(50., 10., 300., 200.);
+            let (app, mut requests) = AppThreadHandle::channel();
+            app.send_interactive_frame(
+                wid,
+                target,
+                false,
+                TransactionId::default(),
+                FrameSource::Viewport,
+            );
+            let token = CancellationToken::new();
+            let pending = lock_for_raise(&token);
+            tokio::pin!(pending);
+            let request = select! {
+                biased;
+                _ = &mut pending => panic!("another app's focus blocked animation delivery"),
+                request = requests.recv() => request.unwrap().1,
+            };
+            let Request::InteractiveFramesPending(queue) = request else {
+                panic!("expected viewport frame")
+            };
+            let window = FakeWindow::default();
+            queue.drain_with(|id, frame, set_size, _, source, _, _| {
+                assert_eq!(id, wid);
+                write_interactive_frame(
+                    &window,
+                    &mut CGRect::default(),
+                    frame,
+                    set_size,
+                    source,
+                    || {},
+                );
+            });
+            assert_eq!(window.frame.get().origin, target.origin);
+            token.cancel();
+            assert!(matches!(pending.await, Err(RaiseError::RaiseCancelled)));
+            release.send(()).unwrap();
+        });
+        holder.join().unwrap();
     }
 
     fn reconcile(window: &FakeWindow, target: CGRect) -> Result<CGRect, AxError> {

@@ -1,5 +1,6 @@
 // Modified by kdnk for wm on 2026-11-14. Original attribution is preserved in LICENSE.
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use objc2_core_foundation::CGPoint;
@@ -37,6 +38,7 @@ pub struct RaiseRequest {
     pub focus_window: Option<(WindowId, Option<CGPoint>)>,
     pub app_handles: HashMap<i32, AppThreadHandle>,
     pub focus_quiet: Quiet,
+    pub command_focus: Option<Arc<CancellationToken>>,
 }
 
 pub struct RaiseManager {
@@ -56,6 +58,7 @@ struct ActiveSequence {
     focus_batch: Option<(pid_t, Vec<WindowId>, Option<CGPoint>, Quiet)>,
     app_handles: HashMap<i32, AppThreadHandle>,
     raise_token: CancellationToken,
+    command_focus: Option<Arc<CancellationToken>>,
     started_at: Instant,
     timed_out: bool,
     focusing: bool,
@@ -139,7 +142,10 @@ impl RaiseManager {
             self.active_sequence = None;
         }
         let new_focus = match &msg {
-            Event::RaiseRequest(request) => request.focus_window.is_some(),
+            Event::RaiseRequest(request) => {
+                request.focus_window.is_some()
+                    && !request.command_focus.as_ref().is_some_and(|token| token.is_cancelled())
+            }
             Event::MouseRaiseRequest(request, token) => {
                 !token.is_cancelled()
                     && request.focus_window.is_some()
@@ -205,7 +211,11 @@ impl RaiseManager {
                         // the app rejects it as cancelled and never reports
                         // completion, blocking the manager permanently.
                         sequence.raise_token.cancel();
-                        sequence.raise_token = CancellationToken::new();
+                        sequence.raise_token = sequence
+                            .command_focus
+                            .as_deref()
+                            .map(CancellationToken::child_token)
+                            .unwrap_or_default();
                         // Restart the timeout window so the focus phase gets its
                         // own timeout. Otherwise a hung focus raise could never
                         // time out again and would block all future raises.
@@ -244,6 +254,7 @@ impl RaiseManager {
             focus_window,
             app_handles,
             focus_quiet,
+            command_focus,
         }: RaiseRequest,
         mouse_token: Option<CancellationToken>,
     ) {
@@ -252,7 +263,11 @@ impl RaiseManager {
 
         // Send all raise requests with completion notification
         let mut pending_raises = HashSet::default();
-        let raise_token = mouse_token.map(|token| token.child_token()).unwrap_or_default();
+        let raise_token = command_focus
+            .as_deref()
+            .or(mouse_token.as_ref())
+            .map(CancellationToken::child_token)
+            .unwrap_or_default();
         if raise_token.is_cancelled() {
             return;
         }
@@ -302,6 +317,7 @@ impl RaiseManager {
                 focus_batch,
                 app_handles,
                 raise_token,
+                command_focus,
                 started_at: Instant::now(),
                 timed_out: false,
                 focusing: false,
@@ -394,6 +410,7 @@ mod tests {
         focus_quiet: Quiet,
     ) -> Event {
         Event::RaiseRequest(RaiseRequest {
+            command_focus: None,
             raise_windows: raise_windows.into_iter().map(|w| vec![w]).collect(),
             focus_window,
             app_handles,
@@ -433,6 +450,46 @@ mod tests {
                 false
             }
         })
+    }
+
+    #[test]
+    fn superseded_keyboard_focus_never_reaches_the_app_even_when_the_manager_was_busy() {
+        let mut manager = RaiseManager::new();
+        let (handles, mut rx) = create_test_app_handles();
+        let [previous, latest] = [1, 2].map(|idx| WindowId::new(1, idx));
+        let request = |window, token| {
+            Event::RaiseRequest(RaiseRequest {
+                raise_windows: Vec::new(),
+                focus_window: Some((window, None)),
+                app_handles: handles.clone(),
+                focus_quiet: Quiet::No,
+                command_focus: Some(token),
+            })
+        };
+        let obsolete = Arc::new(CancellationToken::new());
+        let earlier = request(previous, obsolete.clone());
+        obsolete.cancel();
+        manager.handle_message(earlier);
+
+        let current = Arc::new(CancellationToken::new());
+        let ongoing = Arc::downgrade(&current);
+        manager.handle_message(request(latest, current));
+        let requests = collect_requests(&mut rx);
+        let [Request::Raise(windows, _, seq, _)] = requests.as_slice() else {
+            panic!("only the final focus request should reach the app: {requests:?}");
+        };
+        assert_eq!(windows, &[latest]);
+        assert!(ongoing.upgrade().is_some());
+        manager.handle_message(Event::RaiseCompleted {
+            window_id: previous,
+            sequence_id: seq - 1,
+        });
+        assert!(ongoing.upgrade().is_some());
+        manager.handle_message(Event::RaiseCompleted {
+            window_id: latest,
+            sequence_id: *seq,
+        });
+        assert!(ongoing.upgrade().is_none());
     }
 
     #[test]
@@ -690,6 +747,7 @@ mod tests {
         let request = |window| {
             Event::MouseRaiseRequest(
                 RaiseRequest {
+                    command_focus: None,
                     raise_windows: vec![],
                     focus_window: Some((window, None)),
                     app_handles: handles.clone(),
@@ -1061,6 +1119,7 @@ mod tests {
                 vec![WindowId::new(1, 5), WindowId::new(1, 6)],
             ];
             let raise_request = Event::RaiseRequest(RaiseRequest {
+                command_focus: None,
                 raise_windows: batched_windows,
                 focus_window: Some((WindowId::new(1, 7), None)),
                 app_handles,
@@ -1139,6 +1198,7 @@ mod tests {
         // A second hover is queued behind the active one.
         manager.handle_message(Event::MouseRaiseRequest(
             RaiseRequest {
+                command_focus: None,
                 raise_windows: vec![vec![hover]],
                 focus_window: Some((hover, None)),
                 app_handles: handles.clone(),
