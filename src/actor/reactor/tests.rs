@@ -2584,6 +2584,86 @@ fn unrelated_native_resize_does_not_steal_a_cross_display_drag() {
 }
 
 #[test]
+fn native_membership_before_ax_move_keeps_the_pressed_tile_until_release() {
+    use crate::actor::drag::{MouseButton, PreviewAnchor};
+    let (mut reactor, window, server, left, right, _, right_screen) =
+        reactor_with_window_on_space1_two_displays();
+    let observed = window_server::window_frame(server).unwrap();
+    let start = CGRect::new(right_screen.origin, observed.size);
+    reactor.reassign_window_to_authoritative_space(window, right, false);
+    reactor.handle_event(Event::NativeMouseDown(Some((server, start))));
+    let point = CGPoint::new(observed.min().x + 120., observed.min().y + 12.);
+    window_server::set_cursor_location_override(Some(point));
+    window_server::set_window_spaces_override(server, Some(vec![left.get()]));
+    reactor.reconcile_authoritative_active_window_snapshot(vec![(server, Some(left))], false, &[]);
+    assert_eq!(reactor.assigned_space_for_window_id(window), Some(right));
+    let preview = reactor.drag_manager.actor.preview_target().unwrap();
+    assert!(matches!(preview.anchor, PreviewAnchor::Display(space) if space == left));
+    window_server::set_window_under_cursor_override(Some(None));
+    reactor.handle_event(Event::MouseReleased {
+        button: MouseButton::Left,
+        point,
+    });
+    window_server::set_window_under_cursor_override(None);
+    window_server::set_window_spaces_override(server, None);
+    window_server::set_cursor_location_override(None);
+    assert_eq!(reactor.assigned_space_for_window_id(window), Some(left));
+}
+
+#[test]
+fn content_drag_across_displays_keeps_a_stationary_window_in_place() {
+    use crate::actor::drag::{DragMotion, MouseButton};
+    let (mut reactor, window, server, left, _, _, right_screen) =
+        reactor_with_window_on_space1_two_displays();
+    let frame = window_server::window_frame(server).unwrap();
+    let point = right_screen.mid();
+    reactor.handle_event(Event::NativeMouseDown(Some((server, frame))));
+    reactor.handle_event(Event::DragMotion(DragMotion { point }));
+    assert!(!reactor.drag_manager.actor.is_active());
+    window_server::set_window_under_cursor_override(Some(None));
+    reactor.handle_event(Event::MouseReleased {
+        button: MouseButton::Left,
+        point,
+    });
+    window_server::set_window_under_cursor_override(None);
+    assert_eq!(reactor.assigned_space_for_window_id(window), Some(left));
+}
+
+#[test]
+fn native_drag_tracks_the_pointer_before_finishing_the_first_ax_move() {
+    use std::sync::atomic::Ordering;
+
+    use crate::actor::drag::{DragMotion, PreviewAnchor};
+
+    let (mut reactor, window, _, left, right, start, right_screen) =
+        reactor_with_window_on_space1_two_displays();
+    reactor.send_layout_event(LayoutEvent::WindowAdded(left, window));
+    let moved = CGRect::new(CGPoint::new(start.min().x + 8., start.min().y), start.size);
+    let point = CGPoint::new(start.min().x + 24., start.min().y + 12.);
+    window_server::set_cursor_location_override(Some(point));
+    let outcome = reactor
+        .dispatch_workflow(Event::WindowFrameChanged(
+            window,
+            moved,
+            None,
+            Requested(false),
+            Some(MouseState::Down),
+        ))
+        .unwrap();
+    window_server::set_cursor_location_override(None);
+
+    assert!(
+        reactor.drag_manager.native_motion_active.load(Ordering::Acquire),
+        "a crossing during the first AX move must reach the event tap"
+    );
+    assert_eq!(reactor.drag_manager.actor.pointer(), Some(point));
+    reactor.apply_event_outcome(outcome);
+    reactor.handle_event(Event::DragMotion(DragMotion { point: right_screen.mid() }));
+    let preview = reactor.drag_manager.actor.preview_target().unwrap();
+    assert!(matches!(preview.anchor, PreviewAnchor::Display(space) if space == right));
+}
+
+#[test]
 fn native_drag_across_stacked_displays_commits_only_on_release() {
     use crate::actor::drag::{DragMotion, MouseButton, PreviewAnchor};
 
@@ -13727,6 +13807,67 @@ fn external_application_activation_warps_to_destination() {
 }
 
 #[test]
+fn delayed_native_focus_after_display_drop_preserves_pointer_until_keyboard_input() {
+    use crate::actor::drag::{DragMotion, MouseButton};
+
+    let (mut reactor, dragged, _, source, destination, frame, other_screen) =
+        reactor_with_window_on_space1_two_displays();
+    let sibling = WindowId::new(dragged.pid, 2);
+    reactor.add_test_window(sibling, WindowServerId::new(122), Some(source), frame);
+    let workspace = reactor.test_workspace(source, 0);
+    assert!(reactor.assign_test_window_to_workspace(source, sibling, workspace));
+    for window in [dragged, sibling] {
+        reactor.send_layout_event(LayoutEvent::WindowAdded(source, window));
+    }
+    reactor.handle_event(Event::WindowServerFocusChanged(dragged, source));
+    reactor.config.settings.mouse_follows_focus = true;
+    let point = other_screen.mid();
+    let mut held = reactor.state.windows.window(dragged).unwrap().frame_monotonic;
+    held.origin.x += 30.;
+    reactor.handle_event(Event::WindowFrameChanged(
+        dragged,
+        held,
+        None,
+        Requested(false),
+        Some(MouseState::Down),
+    ));
+    reactor.handle_event(Event::DragMotion(DragMotion { point }));
+    window_server::set_window_under_cursor_override(Some(None));
+    reactor.handle_event(Event::MouseReleased {
+        button: MouseButton::Left,
+        point,
+    });
+    window_server::set_window_under_cursor_override(None);
+    assert_eq!(reactor.assigned_space_for_window_id(dragged), Some(destination));
+
+    let (input_tx, mut input_rx) = actor::channel();
+    reactor.communication_manager.input_tx = Some(input_tx);
+    let mut warped = || {
+        std::iter::from_fn(|| input_rx.try_recv().ok()).any(|(_, request)| {
+            matches!(
+                request,
+                input::Request::FocusPointer(_)
+                    | input::Request::Warp(_)
+                    | input::Request::WarpRelative { .. }
+            )
+        })
+    };
+    reactor.handle_event(Event::WindowServerFocusChanged(sibling, source));
+    assert!(
+        !warped(),
+        "focus returning to the source display after a drop moved the pointer"
+    );
+    reactor.handle_event(Event::WindowServerFocusChanged(dragged, destination));
+    assert!(
+        !warped(),
+        "focus settling on the dropped window moved the pointer"
+    );
+    reactor.handle_event(Event::KeyboardInput);
+    reactor.handle_event(Event::WindowServerFocusChanged(sibling, source));
+    assert!(warped(), "keyboard-driven focus should move the pointer again");
+}
+
+#[test]
 fn same_application_native_focus_warps_to_destination() {
     for mode in [LayoutMode::Scrolling] {
         for ax_first in [false, true] {
@@ -14330,7 +14471,7 @@ fn expired_hover_intent_does_not_suppress_native_focus() {
     reactor.communication_manager.raise_manager_tx = raise_tx;
     reactor.handle_event(Event::MouseMoved(reactor.test_window_server_id(target)));
     reactor
-        .hover_focus_intents
+        .pointer_focus_targets
         .insert(target, Instant::now() - Duration::from_secs(2));
     reactor.handle_event(Event::WindowServerFocusChanged(target, space));
     assert!(

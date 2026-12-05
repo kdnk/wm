@@ -182,8 +182,15 @@ pub fn handle_mouse_up(
             reactor.request_window_transfer(window, space, None)
         };
         outcome.absorb(placement);
-        if source.is_some_and(|source| source != space) {
-            reactor.follow_focused_window_to_its_display(source);
+        if let Some(source) = source.filter(|source| *source != space) {
+            // Native focus can settle on either end of the transfer after mouse-up.
+            let dropped = std::time::Instant::now();
+            reactor.pointer_focus_targets.clear();
+            reactor.pointer_focus_targets.insert(window, dropped);
+            if let Some(survivor) = reactor.layout_manager.layout_engine.selected_window(source) {
+                reactor.pointer_focus_targets.insert(survivor, dropped);
+            }
+            reactor.follow_focused_window_to_its_display(Some(source));
         }
         reactor.request_space_snapshot();
         return Ok(outcome.with_arrange_passes(1));

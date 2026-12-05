@@ -43,6 +43,7 @@ impl AppManager {
 /// Manages drag operations and window swapping
 pub struct DragManager {
     pub actor: crate::actor::drag::DragActor,
+    pub(super) native_press: Option<crate::actor::drag::DragSource>,
     pub native_motion_active: Arc<AtomicBool>,
     pub externally_controlled_window: Option<WindowId>,
     pub(super) preview: Option<crate::ui::drag_preview::DragPreview>,
@@ -66,6 +67,9 @@ impl DragManager {
 
     /// A window leaving Wm's control can no longer be dragged by it.
     pub fn forget_window(&mut self, wid: WindowId) {
+        if self.native_press.is_some_and(|press| press.window == wid) {
+            self.native_press = None;
+        }
         if self.actor.window_removed(wid) && self.externally_controlled_window == Some(wid) {
             self.externally_controlled_window = None;
         }
@@ -74,6 +78,7 @@ impl DragManager {
     }
 
     pub fn reset(&mut self) {
+        self.native_press = None;
         self.actor.cancel();
         self.sync_motion_gate();
         self.release_preview();
@@ -88,6 +93,7 @@ impl DragManager {
             self.release_preview();
         }
         if !config.enabled {
+            self.native_press = None;
             self.externally_controlled_window = None;
         }
         self.sync_preview();

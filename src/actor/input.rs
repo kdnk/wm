@@ -169,6 +169,7 @@ struct State {
     mouse_features_enabled: bool,
     mouse_settings: DragDropSettings,
     captured_button: Option<crate::actor::drag::MouseButton>,
+    native_press_screen: Option<CGRect>,
     drag_motion_publisher: Option<crate::actor::drag::DragMotionPublisher>,
     gesture_settings: super::gesture::Settings,
 }
@@ -193,6 +194,7 @@ impl Default for State {
             mouse_features_enabled: false,
             mouse_settings: DragDropSettings::default(),
             captured_button: None,
+            native_press_screen: None,
             drag_motion_publisher: None,
             gesture_settings: super::gesture::Settings::new(&Config::default()),
         }
@@ -260,10 +262,8 @@ impl Input {
                 | (1u64 << CGEventType::ScrollWheel.0);
         }
         if state.event_processing_enabled && state.mouse_features_enabled {
-            if state.mouse_settings.action1 != MouseAction::None {
-                mask |= (1u64 << CGEventType::LeftMouseDown.0)
-                    | (1u64 << CGEventType::LeftMouseDragged.0);
-            }
+            mask |=
+                (1u64 << CGEventType::LeftMouseDown.0) | (1u64 << CGEventType::LeftMouseDragged.0);
             if state.mouse_settings.action2 != MouseAction::None {
                 mask |= (1u64 << CGEventType::RightMouseDown.0)
                     | (1u64 << CGEventType::RightMouseDragged.0);
@@ -572,7 +572,9 @@ impl Input {
                 if !active {
                     self.overview_buttons.set(0);
                 }
-                self.mission_control_active.set(active);
+                if !self.mission_control_active.replace(active) && active {
+                    self.cancel_captured_drag(&mut state);
+                }
                 if active {
                     // Key releases can precede this asynchronous open acknowledgement.
                     self.finish_overview_hotkey();
@@ -804,7 +806,8 @@ impl Input {
     }
 
     fn cancel_captured_drag(&self, state: &mut State) {
-        if state.captured_button.take().is_some() {
+        let native = state.native_press_screen.take().is_some();
+        if state.captured_button.take().is_some() || native {
             state.drag_motion_publisher = None;
             self.events_tx.send(Event::DragCancel);
         }
@@ -922,7 +925,11 @@ impl Input {
                 if event_type == CGEventType::KeyDown {
                     self.events_tx.send(Event::KeyboardInput);
                 }
-                if matches!(event_type, CGEventType::KeyDown | CGEventType::FlagsChanged) {
+                let modifier_pressed = event_type == CGEventType::FlagsChanged
+                    && key_code_from_event(event).is_some_and(|key| {
+                        modifier_key_is_active(CGEvent::flags(Some(event)), key)
+                    });
+                if event_type == CGEventType::KeyDown || modifier_pressed {
                     let state = self.state.borrow();
                     if state.event_processing_enabled && state.mouse_follows_focus {
                         self.events_tx.send(Event::PointerFocusIntent(None, Instant::now()));
@@ -1029,7 +1036,16 @@ impl Input {
                     .unwrap_or_else(|| CGEvent::location(Some(event)));
                 let mut state = self.state.borrow_mut();
                 let captured = state.captured_button == Some(button);
-                if captured || self.native_motion_active.load(Ordering::Acquire) {
+                let mut crossed = false;
+                if button == crate::actor::drag::MouseButton::Left
+                    && state.native_press_screen.is_some_and(|screen| !screen.contains(point))
+                    && let Some(screen) =
+                        self.warp_screens.borrow().iter().copied().find(|s| s.contains(point))
+                {
+                    state.native_press_screen = Some(screen);
+                    crossed = true;
+                }
+                if captured || crossed || self.native_motion_active.load(Ordering::Acquire) {
                     let publisher =
                         state.drag_motion_publisher.get_or_insert_with(Default::default);
                     if publisher.publish(crate::actor::drag::DragMotion { point }) {
@@ -1082,15 +1098,35 @@ impl Input {
                     });
                     return false;
                 }
-                if state.event_processing_enabled && state.mouse_follows_focus {
-                    self.events_tx.send(Event::PointerFocusIntent(
-                        window_server::window_under_cursor(),
-                        Instant::now(),
-                    ));
+                let track_drag = button == crate::actor::drag::MouseButton::Left
+                    && state.mouse_features_enabled
+                    && self.warp_screens.borrow().len() > 1;
+                let track_focus = state.event_processing_enabled && state.mouse_follows_focus;
+                if track_drag || track_focus {
+                    let point = CGEvent::location(Some(event));
+                    let window = if track_drag {
+                        window_server::get_window_at_point(point)
+                    } else {
+                        window_server::window_under_cursor()
+                    };
+                    if track_drag {
+                        let hit =
+                            window.and_then(|id| Some((id, window_server::window_frame(id)?)));
+                        state.native_press_screen = hit.and_then(|_| {
+                            self.warp_screens.borrow().iter().copied().find(|s| s.contains(point))
+                        });
+                        self.events_tx.send(Event::NativeMouseDown(hit));
+                    }
+                    if track_focus {
+                        self.events_tx.send(Event::PointerFocusIntent(window, Instant::now()));
+                    }
                 }
                 true
             }
             CGEventType::LeftMouseUp | CGEventType::RightMouseUp => {
+                if event_type == CGEventType::LeftMouseUp {
+                    self.state.borrow_mut().native_press_screen = None;
+                }
                 self.state.borrow_mut().drag_motion_publisher = None;
                 if event_type == CGEventType::LeftMouseUp && self.mission_control_active.get() {
                     self.send_overview(super::mission_control::Event::Input(
@@ -2575,6 +2611,8 @@ mod tests {
             );
         }
         window_server::set_window_under_cursor_override(None);
+        let event = CGEvent::new_keyboard_event(None, 0x3f, true).unwrap();
+        CGEvent::set_flags(Some(&event), CGEventFlags::MaskSecondaryFn);
         for event_type in [CGEventType::KeyDown, CGEventType::FlagsChanged] {
             input.on_event(event_type, &event, None);
             if event_type == CGEventType::KeyDown {
@@ -2585,7 +2623,12 @@ mod tests {
                 "keyboard must clear stale click intent"
             );
         }
-        assert!(events.try_recv().is_err());
+        CGEvent::set_flags(Some(&event), CGEventFlags::empty());
+        input.on_event(CGEventType::FlagsChanged, &event, None);
+        assert!(
+            events.try_recv().is_err(),
+            "releasing a drag modifier must preserve drop intent"
+        );
     }
 
     #[test]
@@ -2624,6 +2667,19 @@ mod tests {
             );
             window_server::set_cursor_location_override(None);
         }
+    }
+
+    #[test]
+    fn opening_overview_cancels_the_native_press_before_taking_mouse_up() {
+        let (input, _, mut events) = input();
+        input.state.borrow_mut().native_press_screen = Some(CGRect::ZERO);
+        let (recovery, _) = tokio::sync::mpsc::unbounded_channel();
+        input.on_request(Request::SetMissionControlActive(true, vec![]), &recovery);
+        input.on_request(Request::SetMissionControlActive(true, vec![]), &recovery);
+        let cancellations = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|(_, event)| matches!(event, Event::DragCancel))
+            .count();
+        assert_eq!(cancellations, 1);
     }
 
     #[test]

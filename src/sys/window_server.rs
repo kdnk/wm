@@ -679,6 +679,13 @@ pub fn get_window(id: WindowServerId) -> Option<WindowServerInfo> {
     get_window_with_transient(id).map(|(info, _)| info)
 }
 
+pub(crate) fn window_frame(id: WindowServerId) -> Option<CGRect> {
+    #[cfg(test)]
+    return get_window(id).map(|window| window.frame);
+    #[cfg(not(test))]
+    return Some(WindowIterator::new(&[id])?.advance()?.bounds());
+}
+
 fn get_num(dict: &CFDictionary<CFString, CFType>, key: &'static CFString) -> Option<i64> {
     dict.get(key)?.downcast::<CFNumber>().ok()?.as_i64()
 }
