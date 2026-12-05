@@ -11,14 +11,14 @@ use super::TransactionId;
 use crate::actor::app::{AppThreadHandle, FrameMode, FrameSource, Request, WindowId, pid_t};
 use crate::actor::gesture::{Context, Control};
 use crate::actor::reactor::Reactor;
-use crate::actor::scrolling_preview::{Publisher, Slice};
+use crate::actor::scrolling_preview::{Backing, Publisher, Slice};
 use crate::common::collections::{HashMap, HashSet};
 use crate::layout_engine::systems::scrolling::{PresentedViewport, ViewportPresentation};
 use crate::layout_engine::{LayoutId, LayoutSystem, LayoutSystemKind, VirtualWorkspaceId};
 use crate::model::hidden_window_placement::{ScrollingDisplayBounds, TilePreview};
 use crate::model::tx_store::WindowTxStore;
 use crate::sys::display_link::DisplayLink;
-use crate::sys::geometry::{Round, SameAs};
+use crate::sys::geometry::{CGRectExt, Round, SameAs};
 use crate::sys::power;
 use crate::sys::screen::SpaceId;
 use crate::sys::window_server::WindowServerId;
@@ -254,6 +254,7 @@ pub(super) struct PresentedCamera {
 pub struct CameraAnimation {
     pub(super) presentation: ViewportPresentation,
     windows: Vec<PresentedWindow>,
+    resize_backing: Option<HashMap<WindowId, Backing>>,
     geometry_started: Instant,
     geometry_progress: f64,
     duration: Duration,
@@ -426,6 +427,7 @@ fn preview_slice(
         wsid,
         screen: bounds.screen,
         frame,
+        backing: Some(Backing::whole(frame)),
         clip,
         scale,
         in_motion,
@@ -572,6 +574,11 @@ impl CameraAnimation {
             self.preview.as_ref().map(|_| &mut slices),
         );
         if let Some(preview) = &self.preview {
+            if let Some(backing) = &self.resize_backing {
+                for slice in &mut slices {
+                    slice.backing = backing.get(&slice.wid).copied();
+                }
+            }
             preview.set(self.identity.space, slices);
         }
         self.active = ongoing || self.windows.iter().any(|window| window.motion.is_some());
@@ -680,10 +687,72 @@ impl CameraAnimation {
                 }
             }
         }
+        self.resize_backing = self.width_resize_backing(offset);
         if let Some(mut old) = previous {
             old.windows.retain(|old| !self.windows.iter().any(|new| new.wid == old.wid));
             old.stop();
         }
+    }
+
+    fn width_resize_backing(&self, offset: f64) -> Option<HashMap<WindowId, Backing>> {
+        let bounds = self.bound?;
+        if self.preview.is_none() || self.gesture.is_some() || self.presentation.gesturing() {
+            return None;
+        }
+        let windows = self.windows.iter().filter(|w| !w.fixed && w.parent_offset.is_none());
+        let mut resizing = windows.clone().filter(|w| {
+            w.motion.is_some_and(|spring| spring.from.size.width != spring.to.size.width)
+        });
+        let selected = resizing.next()?;
+        let endpoints = |w: &PresentedWindow| {
+            let from = self.presentation.logical_frame_at_offset(w.to, self.scale, offset);
+            let from = w.motion.map_or(from, |spring| add_frame(from, spring.from));
+            let to = self.presentation.logical_frame_at_offset(
+                w.to,
+                self.scale,
+                self.presentation.target(),
+            );
+            (from, to)
+        };
+        let (from, to) = endpoints(selected);
+        let anchored = (from.min().x - to.min().x).abs() <= 1. / self.scale
+            || (from.max().x - to.max().x).abs() <= 1. / self.scale;
+        if !anchored
+            || windows.clone().any(|w| {
+                w.motion.is_some_and(|s| {
+                    s.from.origin.y != s.to.origin.y || s.from.size.height != s.to.size.height
+                })
+            })
+            || resizing.any(|w| {
+                let (a, b) = endpoints(w);
+                a.origin.x != from.origin.x
+                    || a.size.width != from.size.width
+                    || b.origin.x != to.origin.x
+                    || b.size.width != to.size.width
+            })
+        {
+            return None;
+        }
+        // Native apps apply position and size independently. Back their gaps with one
+        // coherent strip, using the narrow endpoint and cropping the wider tile into it.
+        let growing = from.size.width < to.size.width;
+        Some(
+            windows
+                .filter_map(|w| {
+                    let (from, to) = endpoints(w);
+                    let (narrow, wide) = if growing { (from, to) } else { (to, from) };
+                    let tile = if narrow.size.width == wide.size.width {
+                        Backing::whole(narrow)
+                    } else {
+                        Backing {
+                            frame: wide,
+                            crop: narrow.intersection(&wide),
+                        }
+                    };
+                    (!tile.crop.intersection(&bounds.screen).is_empty()).then_some((w.wid, tile))
+                })
+                .collect(),
+        )
     }
 
     fn begin(&mut self) {
@@ -1138,6 +1207,7 @@ impl Reactor {
         }));
         let mut next = CameraAnimation {
             presentation,
+            resize_backing: None,
             geometry_started: Instant::now(),
             geometry_progress: 0.0,
             duration: Duration::from_secs_f64(self.config.settings.animation_duration),
@@ -2668,6 +2738,7 @@ mod tests {
                 leased: false,
                 announced: false,
             }],
+            resize_backing: None,
             geometry_started: now,
             geometry_progress: 0.,
             duration: Duration::from_millis(300),
@@ -3508,6 +3579,91 @@ mod tests {
     }
 
     #[test]
+    fn right_anchored_resize_backs_the_narrow_strip_without_a_second_left_title_bar() {
+        let (handle, _rx) = AppThreadHandle::channel();
+        let screen = rect(0., 0., 1000., 800.);
+        for (width, growing) in [(500., true), (500., false), (250., true), (250., false)] {
+            let left = rect(1000. - 2. * width, 0., width, 800.);
+            let right = rect(1000. - width, 0., width, 800.);
+            let full = rect(left.origin.x, 0., 2. * width, 800.);
+            let shifted = rect(left.origin.x - width, 0., width, 800.);
+            let off_right = rect(1000., 0., width, 800.);
+            let (publisher, observer) = crate::actor::scrolling_preview::channel();
+            let mut camera = motion_camera(&handle, right, full);
+            camera.bound = ScrollingDisplayBounds::for_screen(screen, &[screen]);
+            camera.preview = Some(publisher);
+            camera.windows = [(left, shifted), (right, full), (off_right, off_right)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (small, large))| {
+                    let (from, to) = if growing {
+                        (small, large)
+                    } else {
+                        (large, small)
+                    };
+                    let mut window = motion_camera(&handle, from, to).windows.pop().unwrap();
+                    window.wid = WindowId::new(2, i as u32 + 1);
+                    window.wsid = Some(WindowServerId::new(i as u32 + 1));
+                    window
+                })
+                .collect();
+            camera.replace(None);
+            for elapsed in [0, 60, 300] {
+                camera.sample(camera.geometry_started + Duration::from_millis(elapsed));
+                let scene = observer.snapshot();
+                let slices = &scene[&camera.identity.space];
+                assert_eq!(slices.len(), 3);
+                assert_eq!(slices[0].backing, Some(Backing::whole(left)));
+                assert_eq!(slices[1].backing, Some(Backing { frame: full, crop: right }));
+                assert_eq!(slices[2].backing, None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_swipe_during_a_width_resize_keeps_the_backing_on_the_moving_strip() {
+        use crate::layout_engine::systems::ScrollingLayoutSystem;
+
+        let (handle, _rx) = AppThreadHandle::channel();
+        let screen = rect(0., 0., 1000., 800.);
+        let half = rect(500., 0., 500., 800.);
+        let (publisher, observer) = crate::actor::scrolling_preview::channel();
+        let mut camera = motion_camera(&handle, half, screen);
+        let mut system = ScrollingLayoutSystem::new(&Default::default());
+        let layout = system.create_layout();
+        system.add_window_after_selection(layout, camera.windows[0].wid);
+        system.prepare_layout(layout, screen, &Default::default(), &Default::default());
+        system.begin_viewport_gesture(layout, Instant::now());
+        camera.presentation = system.presentation(layout).unwrap().0;
+        let mut config = crate::common::config::Config::default();
+        config.settings.layout.scrolling.gestures.enabled = true;
+        let settings = crate::actor::gesture::Settings::new(&config);
+        let control = Control::new(&config);
+        control.configure(settings, true, Vec::new());
+        let context = Context::new(
+            1,
+            0,
+            camera.identity.space,
+            (true, config.settings.layout.scrolling.gestures.fingers),
+            settings,
+            Duration::ZERO,
+        )
+        .unwrap();
+        camera.gesture = Some((context, control, 0., Duration::ZERO));
+        camera.bound = ScrollingDisplayBounds::for_screen(screen, &[screen]);
+        camera.preview = Some(publisher);
+        camera.windows[0].wsid = Some(WindowServerId::new(1));
+        camera.replace(None);
+        camera.sample(camera.geometry_started + Duration::from_millis(40));
+        let scene = observer.snapshot();
+        let slice = &scene[&camera.identity.space][0];
+        assert!(
+            half.size.width < slice.frame.size.width && slice.frame.size.width < screen.size.width
+        );
+        assert_eq!(slice.backing, Some(Backing::whole(slice.frame)));
+    }
+
+    #[test]
     fn reversing_a_right_anchored_resize_between_ticks_keeps_the_right_edge() {
         let (handle, _rx) = AppThreadHandle::channel();
         let half = rect(500., 0., 500., 800.);
@@ -4012,6 +4168,7 @@ mod tests {
             }));
             CameraAnimation {
                 presentation,
+                resize_backing: None,
                 geometry_started: Instant::now(),
                 geometry_progress: 0.0,
                 duration: Duration::from_secs_f64(0.3),
@@ -4252,6 +4409,7 @@ mod tests {
         let wsid = WindowServerId::new(1);
         let camera = CameraAnimation {
             presentation: system.presentation(layout).unwrap().0,
+            resize_backing: None,
             geometry_started: Instant::now(),
             geometry_progress: 0.0,
             duration: Duration::from_secs_f64(0.3),

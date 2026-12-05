@@ -2,7 +2,7 @@
 use objc2_core_foundation::CGRect;
 use tokio::sync::watch;
 
-use crate::actor::window_notify;
+use crate::actor::{scrolling_preview, window_notify};
 use crate::common::collections::BTreeMap;
 use crate::common::config::WindowBorderSettings;
 use crate::model::hidden_window_placement::HiddenWindowPlacement;
@@ -83,12 +83,24 @@ impl Publisher {
 }
 
 impl Observer {
-    pub async fn run(mut self, notifications: window_notify::Sender) {
+    pub async fn run(
+        mut self,
+        notifications: window_notify::Sender,
+        mut previews: scrolling_preview::Observer,
+    ) {
         let mut renderer = WindowBorders::default();
         let mut subscribed = false;
         let mut last_order = 0;
-        while self.0.changed().await.is_ok() {
+        let mut resizing = None;
+        loop {
+            let focused = self.0.borrow().focused.filter(|_| subscribed);
+            tokio::select! {
+                result = self.0.changed() => if result.is_err() { break },
+                result = previews.0.wait_for(|s| resizing_focus(s, focused) != resizing),
+                    if focused.is_some() => if result.is_err() { break },
+            }
             let scene = self.0.borrow_and_update().clone();
+            resizing = resizing_focus(&previews.0.borrow_and_update(), scene.focused);
             if scene.settings.enabled != subscribed {
                 notifications.send(window_notify::Request::WindowBorders(scene.settings.enabled));
                 subscribed = scene.settings.enabled;
@@ -99,14 +111,17 @@ impl Observer {
                 while let Some(window) = query.advance() {
                     let id = WindowServerId::new(window.window_id());
                     let frame = window.bounds();
+                    let alpha = window.alpha();
                     if let Some(target) = scene.windows.get(&id)
-                        && window.alpha() > 0.0
+                        && alpha > 0.0
                     {
+                        let resizing_tile =
+                            resizing == Some(id) && target.dialog_parent.is_none() && alpha >= 1.0;
                         targets.push(BorderTarget {
                             window: id,
                             frame,
                             dialog_parent: target.dialog_parent,
-                            visible: border_on_screen(target.screen, frame),
+                            visible: !resizing_tile && border_on_screen(target.screen, frame),
                         });
                     }
                 }
@@ -123,6 +138,17 @@ impl Observer {
     }
 }
 
+fn resizing_focus(
+    previews: &scrolling_preview::Scene,
+    focused: Option<WindowServerId>,
+) -> Option<WindowServerId> {
+    focused.filter(|id| {
+        previews.values().flatten().any(|s| {
+            s.wsid == *id && s.in_motion && s.backing.is_some_and(|tile| tile.crop != tile.frame)
+        })
+    })
+}
+
 fn border_on_screen(screen: CGRect, frame: CGRect) -> bool {
     let overlap = CGRectExt::intersection(&screen, &frame);
     overlap.size.width > HiddenWindowPlacement::REVEAL_PX
@@ -134,6 +160,34 @@ mod tests {
     use objc2_core_foundation::{CGPoint, CGSize};
 
     use super::*;
+
+    #[test]
+    fn focused_border_returns_when_a_width_resize_finishes_or_becomes_a_swipe() {
+        use crate::actor::app::WindowId;
+        use crate::actor::scrolling_preview::{Backing, Slice};
+
+        let wide = CGRect::new(CGPoint::ZERO, CGSize::new(800., 600.));
+        let half = CGRect::new(CGPoint::new(400., 0.), CGSize::new(400., 600.));
+        let id = WindowServerId(7);
+        let mut tile = Slice {
+            wid: WindowId::new(1, 1),
+            wsid: id,
+            screen: wide,
+            frame: half,
+            backing: Some(Backing { frame: wide, crop: half }),
+            clip: None,
+            scale: 1.,
+            in_motion: true,
+        };
+        let scene = |tile| BTreeMap::from([(SpaceId::new(1), vec![tile])]);
+        assert_eq!(resizing_focus(&scene(tile), Some(id)), Some(id));
+        assert_eq!(resizing_focus(&scene(tile), Some(WindowServerId(8))), None);
+        tile.in_motion = false;
+        assert_eq!(resizing_focus(&scene(tile), Some(id)), None);
+        tile.in_motion = true;
+        tile.backing = Some(Backing::whole(half));
+        assert_eq!(resizing_focus(&scene(tile), Some(id)), None);
+    }
 
     #[test]
     fn border_wakes_only_for_targets_and_keeps_native_focus_before_discovery() {

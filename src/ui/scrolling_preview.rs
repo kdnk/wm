@@ -22,7 +22,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::actor::app::WindowId;
 use crate::actor::reactor::{Event, Sender};
-use crate::actor::scrolling_preview::{Scene, Slice};
+use crate::actor::scrolling_preview::{Backing, Scene, Slice};
 use crate::sys::geometry::{CGRectExt, IsWithin};
 use crate::sys::screen::{CoordinateConverter, SpaceId};
 use crate::sys::timer::Timer;
@@ -102,21 +102,36 @@ impl Drop for Surface {
 
 fn present_pixels(
     pixels: &mut PreviewLayer,
-    slice: &Slice,
+    scale: f64,
+    tile: Backing,
     bounds: CGRect,
     sample: &PreviewSurfaceFrame,
 ) {
     pixels.set_surface_frame(sample);
     let layer = pixels.layer();
-    if layer.contentsScale() != slice.scale {
-        layer.setContentsScale(slice.scale);
+    if layer.contentsScale() != scale {
+        layer.setContentsScale(scale);
+    }
+    let [x, y, width, height] = sample.texture_coordinates().map(f64::from);
+    let mut uv = CGRect::new(
+        CGPoint::new(x, y),
+        objc2_core_foundation::CGSize::new(width, height),
+    );
+    if tile.crop != tile.frame {
+        uv.origin.x += (tile.crop.origin.x - tile.frame.origin.x) / tile.frame.size.width * width;
+        uv.origin.y += (tile.crop.origin.y - tile.frame.origin.y) / tile.frame.size.height * height;
+        uv.size.width *= tile.crop.size.width / tile.frame.size.width;
+        uv.size.height *= tile.crop.size.height / tile.frame.size.height;
+    }
+    if layer.contentsRect() != uv {
+        layer.setContentsRect(uv);
     }
     let frame = CGRect::new(
         CGPoint::new(
-            slice.frame.origin.x - bounds.origin.x,
-            bounds.max().y - slice.frame.max().y,
+            tile.crop.origin.x - bounds.origin.x,
+            bounds.max().y - tile.crop.max().y,
         ),
-        slice.frame.size,
+        tile.crop.size,
     );
     if layer.frame() != frame {
         layer.setFrame(frame);
@@ -163,13 +178,13 @@ impl Underlay {
         })
     }
 
-    fn draw(&mut self, slice: &Slice, sample: &PreviewSurfaceFrame) {
+    fn draw(&mut self, slice: &Slice, tile: Backing, sample: &PreviewSurfaceFrame) {
         let pixels = self.tiles.entry((slice.wid, slice.wsid)).or_insert_with(|| {
             let pixels = PreviewLayer::new();
             self.surface.root.addSublayer(pixels.layer());
             pixels
         });
-        present_pixels(pixels, slice, slice.screen, sample);
+        present_pixels(pixels, slice.scale, tile, slice.screen, sample);
     }
 }
 
@@ -191,7 +206,7 @@ struct Previews {
 fn capture_policy(slice: &Slice) -> (CaptureMode, i32) {
     if slice.clip.is_some() {
         (CaptureMode::Live, 2)
-    } else if slice.screen.intersection(&slice.frame).is_empty() {
+    } else if slice.backing.is_none_or(|b| slice.screen.intersection(&b.crop).is_empty()) {
         (CaptureMode::Snapshot, -1)
     } else if slice.in_motion {
         (CaptureMode::Live, 1)
@@ -293,11 +308,16 @@ impl Previews {
                         }
                         source.sample = Some(sample);
                     }
-                    if source.backs_motion
-                        && let (Some(sample), Some(underlay)) =
-                            (&source.sample, self.underlays.get_mut(&space))
-                    {
-                        underlay.draw(slice, sample);
+                    if let Some(underlay) = self.underlays.get_mut(&space) {
+                        if let Some(tile) = slice.backing {
+                            if source.backs_motion
+                                && let Some(sample) = &source.sample
+                            {
+                                underlay.draw(slice, tile, sample);
+                            }
+                        } else {
+                            underlay.tiles.remove(&(slice.wid, slice.wsid));
+                        }
                     }
                     let Some(clip) = slice.clip else {
                         source.panel = None;
@@ -312,7 +332,13 @@ impl Previews {
                     let panel =
                         source.panel.get_or_insert_with(|| Panel::new(slice, frame, mtm, tx));
                     panel.surface.set_frame(frame);
-                    present_pixels(&mut panel.pixels, slice, clip, sample);
+                    present_pixels(
+                        &mut panel.pixels,
+                        slice.scale,
+                        Backing::whole(slice.frame),
+                        clip,
+                        sample,
+                    );
                     if !panel.pixels.has_frame() {
                         source.panel = None;
                         continue;
@@ -334,7 +360,7 @@ impl Previews {
                         .tiles
                         .retain(|&(wid, wsid), _| self.sources.contains_key(&(space, wid, wsid)));
                     let visible_pixels = slices.iter().any(|s| {
-                        !s.screen.intersection(&s.frame).is_empty()
+                        s.backing.is_some_and(|b| !s.screen.intersection(&b.crop).is_empty())
                             && underlay
                                 .tiles
                                 .get(&(s.wid, s.wsid))
@@ -477,6 +503,7 @@ mod tests {
             wsid: WindowServerId::new(1),
             screen,
             frame: screen,
+            backing: Some(Backing::whole(screen)),
             clip: None,
             scale: 1.,
             in_motion: false,
@@ -489,6 +516,8 @@ mod tests {
         let (clipped_mode, clipped) = capture_policy(&tile);
         tile.frame.origin.x = 1000.;
         tile.clip = None;
+        assert_eq!(capture_policy(&tile), (moving_mode, moving));
+        tile.backing = Some(Backing::whole(tile.frame));
         let (outside_mode, outside) = capture_policy(&tile);
         assert_eq!(
             (clipped_mode, moving_mode),

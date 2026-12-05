@@ -9,11 +9,22 @@ use crate::sys::screen::SpaceId;
 use crate::sys::window_server::WindowServerId;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Backing {
+    pub frame: CGRect,
+    pub crop: CGRect,
+}
+
+impl Backing {
+    pub fn whole(frame: CGRect) -> Self { Self { frame, crop: frame } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Slice {
     pub wid: WindowId,
     pub wsid: WindowServerId,
     pub screen: CGRect,
     pub frame: CGRect,
+    pub backing: Option<Backing>,
     pub clip: Option<CGRect>,
     pub scale: f64,
     pub in_motion: bool,
@@ -23,7 +34,8 @@ pub(crate) type Scene = BTreeMap<SpaceId, Vec<Slice>>;
 
 #[derive(Clone, Debug)]
 pub struct Publisher(watch::Sender<Scene>);
-pub struct Observer(watch::Receiver<Scene>);
+#[derive(Clone)]
+pub struct Observer(pub(super) watch::Receiver<Scene>);
 
 pub fn channel() -> (Publisher, Observer) {
     let (tx, rx) = watch::channel(Scene::new());
