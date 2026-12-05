@@ -1,9 +1,10 @@
 // Modified by kdnk for wm on 2026-11-15. Original attribution is preserved in LICENSE.
-//! Display cadence for a locked screen. AppKit objects stay on the main thread.
+//! Display cadence for a locked screen. AppKit screen lookup stays on the main thread.
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread;
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
@@ -15,8 +16,10 @@ use objc2_app_kit::NSScreen;
 use objc2_foundation::{NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 use parking_lot::Mutex;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use super::dispatch::DispatchExt;
+use super::executor::Executor;
 use super::screen::{NSScreenExt, ScreenId};
 
 thread_local! {
@@ -24,8 +27,7 @@ thread_local! {
 }
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// One replaceable tick, never a queue. CA and Rust monotonic clocks are bridged
-/// on the presenter, so the main-thread callback only publishes native timing.
+/// The callback publishes only the latest timing. The presenter bridges the Core Animation and Rust clocks.
 #[derive(Clone, Copy, Debug)]
 pub struct DisplayTick {
     pub timestamp: f64,
@@ -48,6 +50,86 @@ struct State {
     latest: Mutex<LatestTick>,
     cancelled: AtomicBool,
     paused: AtomicBool,
+}
+
+struct UnscheduledLink(Retained<CADisplayLink>);
+
+// SAFETY: NSScreen creates the link on main but it has no callbacks until registered.
+// Transfer it once, with no retained alias in wm. Its owner registers it on the
+// current run loop and handles all subsequent link operations on that thread.
+unsafe impl Send for UnscheduledLink {}
+
+enum LinkCommand {
+    Install(u64, Arc<State>, UnscheduledLink),
+    Pause(u64, Arc<State>),
+    Remove(u64),
+}
+
+impl LinkCommand {
+    fn run(self) {
+        LINKS.with(|links| match self {
+            Self::Install(id, state, UnscheduledLink(link)) => {
+                if state.cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                link.setPaused(state.paused.load(Ordering::Acquire));
+                unsafe {
+                    link.addToRunLoop_forMode(&NSRunLoop::currentRunLoop(), NSRunLoopCommonModes)
+                };
+                links.borrow_mut().insert(id, link);
+            }
+            Self::Pause(id, state) => {
+                if let Some(link) = links.borrow().get(&id) {
+                    link.setPaused(state.paused.load(Ordering::Acquire));
+                }
+            }
+            Self::Remove(id) => {
+                if let Some(link) = links.borrow_mut().remove(&id) {
+                    link.invalidate();
+                }
+            }
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LinkRunLoop {
+    Main,
+    Animation(&'static UnboundedSender<LinkCommand>),
+}
+
+impl LinkRunLoop {
+    fn animation() -> Self {
+        static WORKER: OnceLock<Option<UnboundedSender<LinkCommand>>> = OnceLock::new();
+        WORKER
+            .get_or_init(|| {
+                let (tx, mut rx) = unbounded_channel::<LinkCommand>();
+                match thread::Builder::new().name("wm-display-clock".into()).spawn(move || {
+                    Executor::run(async move {
+                        while let Some(command) = rx.recv().await {
+                            command.run();
+                        }
+                    });
+                }) {
+                    Ok(_) => Some(tx),
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not start animation display clock");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+            .map_or(Self::Main, Self::Animation)
+    }
+
+    fn send(self, command: LinkCommand) {
+        match self {
+            Self::Main => queue::main().after_f_s(Time::NOW, command, LinkCommand::run),
+            Self::Animation(worker) => {
+                let _ = worker.send(command);
+            }
+        }
+    }
 }
 
 define_class! {
@@ -73,24 +155,29 @@ define_class! {
     }
 }
 
-/// Sendable lifetime handle; the retained link and its run-loop operations never leave main.
+/// Sendable handle to a display link owned by its run loop.
 pub struct DisplayLink {
     id: u64,
     state: Arc<State>,
+    run_loop: LinkRunLoop,
 }
 
 impl DisplayLink {
     pub fn for_display(display: u32, wake: Sender<()>) -> Self {
-        Self::create(display, move || {
+        Self::create(display, LinkRunLoop::animation(), move || {
             let _ = wake.try_send(());
         })
     }
 
     pub fn for_display_callback(display: u32, wake: impl Fn() + Send + Sync + 'static) -> Self {
-        Self::create(display, wake)
+        Self::create(display, LinkRunLoop::Main, wake)
     }
 
-    fn create(display: u32, wake: impl Fn() + Send + Sync + 'static) -> Self {
+    fn create(
+        display: u32,
+        run_loop: LinkRunLoop,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let state = Arc::new(State {
             wake: Box::new(wake),
@@ -101,8 +188,8 @@ impl DisplayLink {
         });
         queue::main().after_f_s(
             Time::NOW,
-            (id, display, state.clone()),
-            |(id, display, state)| {
+            (id, display, state.clone(), run_loop),
+            |(id, display, state, run_loop)| {
                 if state.cancelled.load(Ordering::Acquire) {
                     return;
                 }
@@ -117,23 +204,20 @@ impl DisplayLink {
                 if !screen.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
                     return;
                 }
-                let paused = state.paused.load(Ordering::Acquire);
-                let target = DisplayLinkTarget::alloc().set_ivars(state);
+                let target = DisplayLinkTarget::alloc().set_ivars(state.clone());
                 let target: Retained<DisplayLinkTarget> = unsafe { msg_send![super(target), init] };
                 // The target is retained by the link. It does not retain the link in return.
                 let link = unsafe { screen.displayLinkWithTarget_selector(&target, sel!(tick:)) };
                 let fps = screen.maximumFramesPerSecond() as f32;
                 link.setPreferredFrameRateRange(CAFrameRateRange::new(30_f32.min(fps), fps, fps));
-                link.setPaused(paused);
-                unsafe {
-                    link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes)
-                };
-                LINKS.with(|links| {
-                    links.borrow_mut().insert(id, link);
-                });
+                let install = LinkCommand::Install(id, state, UnscheduledLink(link));
+                match run_loop {
+                    LinkRunLoop::Main => install.run(),
+                    LinkRunLoop::Animation(_) => run_loop.send(install),
+                }
             },
         );
-        Self { id, state }
+        Self { id, state, run_loop }
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -142,14 +226,7 @@ impl DisplayLink {
         }
         self.state.latest.lock().take();
         self.state.pending.store(false, Ordering::Release);
-        let state = self.state.clone();
-        queue::main().after_f_s(Time::NOW, (self.id, state), |(id, state)| {
-            LINKS.with(|links| {
-                if let Some(link) = links.borrow().get(&id) {
-                    link.setPaused(state.paused.load(Ordering::Acquire));
-                }
-            });
-        });
+        self.run_loop.send(LinkCommand::Pause(self.id, self.state.clone()));
     }
 
     pub fn has_update(&self) -> bool { self.state.pending.load(Ordering::Acquire) }
@@ -176,13 +253,7 @@ impl DisplayLink {
 impl Drop for DisplayLink {
     fn drop(&mut self) {
         self.state.cancelled.store(true, Ordering::Release);
-        queue::main().after_f_s(Time::NOW, self.id, |id| {
-            LINKS.with(|links| {
-                if let Some(link) = links.borrow_mut().remove(&id) {
-                    link.invalidate();
-                }
-            });
-        });
+        self.run_loop.send(LinkCommand::Remove(self.id));
     }
 }
 
