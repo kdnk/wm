@@ -6,6 +6,7 @@ use cgs::compositor::preview::{
     CaptureMode, CaptureResolution, PreviewCaptureSession, PreviewSource, SourceStatus,
 };
 use objc2::MainThreadMarker;
+use objc2_core_foundation::CGSize;
 
 use super::width_transition::WidthOverlay;
 use crate::actor::scrolling_preview::{WidthRequest, WidthRequests};
@@ -14,21 +15,38 @@ use crate::sys::screen::SpaceId;
 
 pub(super) struct WidthPreviews {
     overlays: BTreeMap<SpaceId, WidthOverlay>,
-    preparing: BTreeMap<SpaceId, Preparation>,
+    sessions: BTreeMap<SpaceId, WidthSession>,
     borders: window_borders::WidthBorders,
 }
 
-struct Preparation {
+struct WidthSession {
     first: WidthRequest,
     first_leg: Option<Duration>,
-    samples: BTreeMap<(u32, i32), Instant>,
+    samples: BTreeMap<(u32, i32), CaptureWindow>,
+}
+
+struct CaptureWindow {
+    since: Instant,
+    widest: Option<CGSize>,
+}
+
+impl CaptureWindow {
+    fn resize(&mut self, from: CGSize, to: CGSize) {
+        if from.width == to.width {
+            return;
+        }
+        let size = if from.width > to.width { from } else { to };
+        if self.widest.is_none_or(|old| old.width < size.width) {
+            self.widest = Some(size);
+        }
+    }
 }
 
 impl WidthPreviews {
     pub(super) fn new(borders: window_borders::WidthBorders) -> Self {
         Self {
             overlays: BTreeMap::new(),
-            preparing: BTreeMap::new(),
+            sessions: BTreeMap::new(),
             borders,
         }
     }
@@ -38,12 +56,12 @@ impl WidthPreviews {
             self.borders.set_cover(*space, &[]);
         }
         self.overlays.clear();
-        self.preparing.clear();
+        self.sessions.clear();
     }
 
     pub(super) fn retain(&mut self, requests: &WidthRequests) {
-        self.preparing
-            .retain(|space, _| requests.get(space).is_some_and(|r| !r.ticket.ready_to_place()));
+        self.sessions
+            .retain(|space, _| requests.get(space).is_some_and(|r| !r.ticket.is_finished()));
         self.overlays.retain(|space, _| {
             let keep = requests.get(space).is_some_and(|r| !r.ticket.is_finished());
             if !keep {
@@ -63,51 +81,39 @@ impl WidthPreviews {
             if request.ticket.is_finished() {
                 continue;
             }
-            let placed = request.ticket.is_placed();
-            let mut preparation = (!self.overlays.contains_key(space)).then(|| {
-                let preparation = self.preparing.entry(*space).or_insert_with(|| Preparation {
-                    first: request.clone(),
-                    first_leg: None,
-                    samples: BTreeMap::new(),
-                });
-                if request.started > preparation.first.started {
-                    preparation
-                        .first_leg
-                        .get_or_insert(request.started - preparation.first.started);
-                }
-                preparation
+            let mounted = self.overlays.contains_key(space);
+            let session = self.sessions.entry(*space).or_insert_with(|| WidthSession {
+                first: request.clone(),
+                first_leg: None,
+                samples: BTreeMap::new(),
             });
+            if !mounted && request.started > session.first.started {
+                session.first_leg.get_or_insert(request.started - session.first.started);
+            }
             for tile in &request.plan.tiles {
-                let endpoint =
-                    placed && self.overlays.get(space).is_some_and(|o| o.needs_endpoint(tile.wsid));
-                if !endpoint && self.overlays.contains_key(space) {
-                    continue;
-                }
                 let id = tile.wsid.as_u32();
                 let pid = tile.wid.pid;
-                if let Some(preparation) = preparation.as_deref_mut() {
-                    preparation.samples.entry((id, pid)).or_insert_with(|| {
-                        captures.refresh_snapshot(id, pid);
-                        request.started
-                    });
-                }
-                let size = if endpoint {
-                    tile.native_to.size
+                let window = session.samples.entry((id, pid)).or_insert_with(|| {
+                    captures.refresh_snapshot(id, pid);
+                    CaptureWindow {
+                        since: request.started,
+                        widest: None,
+                    }
+                });
+                window.resize(tile.from.size, tile.native_to.size);
+                let (size, mode) = if mounted {
+                    let Some(size) = window.widest else { continue };
+                    (size, CaptureMode::Live)
                 } else {
-                    tile.from.size
+                    (tile.from.size, CaptureMode::Snapshot)
                 };
-                let scale = if endpoint { request.plan.scale } else { 1. };
                 let source = PreviewSource {
                     window_id: id,
                     process_id: pid,
-                    mode: if endpoint {
-                        CaptureMode::Live
-                    } else {
-                        CaptureMode::Snapshot
-                    },
+                    mode,
                     resolution: CaptureResolution::Exact {
-                        width: (size.width * scale).round().max(1.) as usize,
-                        height: (size.height * scale).round().max(1.) as usize,
+                        width: size.width.round().max(1.) as usize,
+                        height: size.height.round().max(1.) as usize,
                     },
                     priority: 2,
                     frame_interval: Duration::from_secs_f64(1. / 60.),
@@ -130,18 +136,37 @@ impl WidthPreviews {
         for (&space, request) in widths {
             if !request.ticket.ready_to_place() {
                 self.cover(space, request, captures, mtm);
-            } else if request.ticket.is_placed()
-                && let Some(overlay) = self.overlays.get_mut(&space)
-            {
-                overlay.advance(&self.borders.styles);
-                for tile in request.plan.visible_tiles() {
-                    if overlay.needs_endpoint(tile.wsid)
-                        && let Some(frame) = captures.captured_frame(tile.wsid.as_u32())
-                        && frame.received_at() >= request.started
-                    {
+            }
+            let Some(overlay) = self.overlays.get_mut(&space) else {
+                continue;
+            };
+            let Some(session) = self.sessions.get(&space) else {
+                continue;
+            };
+            for tile in &request.plan.tiles {
+                let id = tile.wsid.as_u32();
+                let Some(window) = session.samples.get(&(id, tile.wid.pid)) else {
+                    continue;
+                };
+                let Some(size) = window.widest else { continue };
+                if let Some(frame) = captures.captured_frame(id)
+                    && frame.process_id() == tile.wid.pid
+                    && frame.received_at() >= window.since
+                {
+                    overlay.update_widest(tile.wsid, &frame, size);
+                    if overlay.needs_endpoint(tile.wsid) && frame.received_at() >= request.started {
                         overlay.update_endpoint(tile.wsid, &frame);
                     }
                 }
+            }
+            if request.ticket.is_sampling() && overlay.staging_plan().is_none() {
+                request.ticket.stage_complete();
+            }
+            if request.ticket.is_placed() {
+                if overlay.staging_plan().is_some() {
+                    overlay.retarget(&request.plan, &self.borders.styles);
+                }
+                overlay.advance(&self.borders.styles);
                 if overlay.finished() {
                     self.overlays.remove(&space);
                     self.borders.set_cover(space, &[]);
@@ -167,7 +192,7 @@ impl WidthPreviews {
             cover_borders();
             overlay.retarget(plan, &self.borders.styles)
         } else {
-            let Some(preparation) = self.preparing.get(&space) else {
+            let Some(preparation) = self.sessions.get(&space) else {
                 return;
             };
             let mut samples = Vec::new();
@@ -178,7 +203,7 @@ impl WidthPreviews {
                         && preparation
                             .samples
                             .get(&(id, tile.wid.pid))
-                            .is_some_and(|since| f.received_at() >= *since)
+                            .is_some_and(|w| f.received_at() >= w.since)
                 }) else {
                     if matches!(
                         captures.source_status(id),
@@ -211,7 +236,11 @@ impl WidthPreviews {
             "Width transition preparation complete"
         );
         if covered {
-            request.ticket.covered();
+            if let Some(stage) = self.overlays.get(&space).and_then(|o| o.staging_plan()) {
+                request.ticket.request_stage(stage);
+            } else {
+                request.ticket.covered();
+            }
         } else {
             self.borders.set_cover(space, &[]);
             request.ticket.finish();
@@ -219,12 +248,33 @@ impl WidthPreviews {
     }
 
     pub(super) fn has_placed(&self, requests: &WidthRequests) -> bool {
-        self.overlays
-            .keys()
-            .any(|space| requests.get(space).is_some_and(|r| r.ticket.is_placed()))
+        self.overlays.keys().any(|space| {
+            requests
+                .get(space)
+                .is_some_and(|r| r.ticket.is_placed() || r.ticket.is_sampling())
+        })
     }
 }
 
 impl Drop for WidthPreviews {
     fn drop(&mut self) { self.clear(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rapid_width_replacements_keep_requesting_the_widest_image() {
+        let half = CGSize::new(960., 1048.);
+        let full = CGSize::new(1920., 1048.);
+        let mut window = CaptureWindow {
+            since: Instant::now(),
+            widest: None,
+        };
+        for (from, to) in [(half, full), (half, half), (full, half), (half, full)] {
+            window.resize(from, to);
+            assert_eq!(window.widest, Some(full));
+        }
+    }
 }

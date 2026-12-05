@@ -560,12 +560,46 @@ impl CameraAnimation {
         if let Some(width) = self.width_transition.take() {
             match width {
                 WidthTransition::AwaitingCover { ticket, plan, deadline } => {
-                    if now < deadline && !ticket.ready_to_place() {
+                    if let Some(stage) = ticket.requested_stage() {
+                        for window in &mut self.windows {
+                            let Some(tile) = stage.tiles.iter().find(|tile| tile.wid == window.wid)
+                            else {
+                                continue;
+                            };
+                            if tile.native_to == window.frame {
+                                continue;
+                            }
+                            let resize = tile.native_to.size != window.frame.size;
+                            window.frame = tile.native_to;
+                            frames.extend(
+                                &window.handle,
+                                window.wid.pid,
+                                std::iter::once((
+                                    window.wid,
+                                    window.frame,
+                                    resize,
+                                    window.txid,
+                                    FrameSource::Viewport,
+                                )),
+                            );
+                        }
+                        frames.width_placements.push(ticket.clone());
+                        self.width_transition = Some(WidthTransition::AwaitingCover {
+                            ticket,
+                            plan,
+                            deadline: now + Duration::from_millis(160),
+                        });
+                        return;
+                    }
+                    if now < deadline && (!ticket.ready_to_place() || ticket.is_sampling()) {
                         self.width_transition =
                             Some(WidthTransition::AwaitingCover { ticket, plan, deadline });
                         return;
                     }
-                    let timed_out = now >= deadline && ticket.cancel_if_preparing();
+                    if ticket.is_sampling() {
+                        ticket.stage_complete();
+                    }
+                    let timed_out = now >= deadline && ticket.time_out(now);
                     if timed_out || (ticket.is_finished() && !ticket.is_cancelled()) {
                         let (offset, velocity) = self.native_viewport_motion(self.geometry_started);
                         self.presentation.retarget(offset, velocity, now, self.duration);
@@ -802,7 +836,13 @@ impl CameraAnimation {
         let continuing_native_width = previous.as_ref().is_some_and(|old| {
             old.active && old.resize_backing.is_some() && old.width_transition.is_none()
         });
-        if !continuing_native_width
+        let capture_timed_out = self.resize_backing.is_some()
+            && self
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.continue_after_timeout(self.identity.space, now));
+        if !capture_timed_out
+            && !continuing_native_width
             && let Some(plan) = self.width_plan(offset, pending)
             && let Some(preview) = &self.preview
         {
@@ -3827,6 +3867,52 @@ mod tests {
     }
 
     #[test]
+    fn a_cold_reversal_places_the_wide_capture_once_then_restores_the_latest_width() {
+        for capture_arrives in [true, false] {
+            let (handle, mut rx) = AppThreadHandle::channel();
+            let (preview, _scene) = crate::actor::scrolling_preview::channel();
+            let plans = preview.observe_widths();
+            let full = rect(0., 0., 1000., 800.);
+            let half = rect(500., 0., 500., 800.);
+            let make = |target| {
+                let mut camera = motion_camera(&handle, half, target);
+                camera.windows[0].wsid = Some(WindowServerId::new(1));
+                camera.bound = ScrollingDisplayBounds::for_screen(full, &[full]);
+                camera.preview = Some(preview.clone());
+                camera
+            };
+            let mut outward = make(full);
+            outward.replace(None);
+            let space = outward.identity.space;
+            let wider = plans.borrow()[&space].plan.clone();
+            let mut returning = make(half);
+            returning.replace(Some(outward));
+            let ticket = plans.borrow()[&space].ticket.clone();
+            let start = returning.geometry_started;
+            assert!(rx.try_recv().is_err());
+            ticket.request_stage(&wider);
+            returning.sample(start);
+            assert!(
+                matches!(collect_requests(&mut rx).as_slice(), [Observed::Frame { frame, .. }] if *frame == full)
+            );
+            returning.sample(start + Duration::from_millis(30));
+            assert!(rx.try_recv().is_err());
+            if capture_arrives {
+                ticket.stage_complete();
+            }
+            let elapsed = if capture_arrives { 40 } else { 160 };
+            returning.sample(start + Duration::from_millis(elapsed));
+            assert!(
+                matches!(collect_requests(&mut rx).as_slice(), [Observed::Frame { frame, .. }] if *frame == half)
+            );
+            assert!(ticket.is_placed());
+            ticket.finish();
+            returning.sample(start + Duration::from_millis(200));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn refreshing_or_reversing_a_covered_width_before_placement_uses_only_the_latest_target() {
         let (handle, mut rx) = AppThreadHandle::channel();
         let (preview, _scene) = crate::actor::scrolling_preview::channel();
@@ -3954,6 +4040,39 @@ mod tests {
             matches!(collect_requests(&mut rx).as_slice(), [Observed::Frame {frame,..}] if *frame == full)
         );
         assert!(!camera.active);
+    }
+
+    #[test]
+    fn a_timeout_at_the_original_width_keeps_the_next_key_moving() {
+        let (handle, mut rx) = AppThreadHandle::channel();
+        let (preview, _scene) = crate::actor::scrolling_preview::channel();
+        let plans = preview.observe_widths();
+        let full = rect(0., 0., 1000., 800.);
+        let half = rect(500., 0., 500., 800.);
+        let make = |target| {
+            let mut camera = motion_camera(&handle, half, target);
+            camera.windows[0].wsid = Some(WindowServerId::new(1));
+            camera.bound = ScrollingDisplayBounds::for_screen(full, &[full]);
+            camera.preview = Some(preview.clone());
+            camera
+        };
+        let mut outward = make(full);
+        outward.replace(None);
+        let timeout = outward.geometry_started + Duration::from_millis(160);
+        let mut reversal = make(half);
+        reversal.replace(Some(outward));
+        reversal.sample(timeout);
+        let space = reversal.identity.space;
+        assert!(!reversal.active);
+        assert!(plans.borrow()[&space].ticket.is_cancelled());
+        collect_requests(&mut rx);
+
+        let mut next = make(full);
+        next.replace(None);
+        next.sample(next.geometry_started + Duration::from_millis(40));
+        assert!(matches!(collect_requests(&mut rx).as_slice(),
+            [Observed::Frame {frame,..}] if half.size.width < frame.size.width && frame.size.width < full.size.width));
+        assert!(!preview.continue_after_timeout(space, timeout + Duration::from_millis(161)));
     }
 
     #[test]

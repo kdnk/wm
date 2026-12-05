@@ -22,44 +22,108 @@ use crate::sys::geometry::{CGRectExt, IsWithin};
 use crate::sys::screen::CoordinateConverter;
 use crate::sys::window_server::{self, OnScreenWindow, WindowServerId};
 
-struct StripImage {
-    strips: [PreviewLayer; 3],
-    sample: Option<(PreviewSurfaceFrame, f64)>,
+struct TileImage {
+    leading_clip: Retained<CALayer>,
+    leading: PreviewLayer,
+    trailing: PreviewLayer,
+    texture: Option<([f64; 4], CGSize)>,
 }
 
-impl StripImage {
+impl TileImage {
     fn new(parent: &CALayer, scale: f64) -> Self {
-        let strips = std::array::from_fn(|_| {
-            let pixels = PreviewLayer::new();
+        let leading_clip = CALayer::layer();
+        leading_clip.setAnchorPoint(CGPoint::ZERO);
+        leading_clip.setMasksToBounds(true);
+        parent.addSublayer(&leading_clip);
+        let leading = PreviewLayer::new();
+        let trailing = PreviewLayer::new();
+        for pixels in [&leading, &trailing] {
             pixels.layer().setAnchorPoint(CGPoint::ZERO);
             pixels.layer().setContentsScale(scale);
-            parent.addSublayer(pixels.layer());
-            pixels
-        });
-        Self { strips, sample: None }
+        }
+        leading_clip.addSublayer(leading.layer());
+        parent.addSublayer(trailing.layer());
+        Self {
+            leading_clip,
+            leading,
+            trailing,
+            texture: None,
+        }
     }
 
-    fn crop(&mut self, edge: f64) {
-        let Some((sample, sample_width)) = &self.sample else {
+    fn set_sample(
+        &mut self,
+        frame: &PreviewSurfaceFrame,
+        texture: [f64; 4],
+        size: CGSize,
+        edge: f64,
+    ) {
+        self.leading.set_surface_frame(frame);
+        self.trailing.set_surface_frame(frame);
+        self.set_texture_geometry(texture, size, edge);
+    }
+
+    fn set_texture_geometry(&mut self, texture: [f64; 4], size: CGSize, edge: f64) {
+        self.leading.layer().setFrame(CGRect::new(CGPoint::ZERO, size));
+        self.texture = Some((texture, size));
+        self.crop_trailing(edge);
+    }
+
+    fn crop_trailing(&self, edge: f64) {
+        let Some(([x, y, width, height], size)) = self.texture else {
             return;
         };
-        let [x, y, width, height] = sample.texture_coordinates().map(f64::from);
-        for (pixels, (start, length)) in self.strips.iter_mut().zip(strips(*sample_width, edge)) {
-            pixels.set_surface_frame(sample);
-            pixels.layer().setContentsRect(CGRect::new(
-                CGPoint::new(x + width * start / sample_width, y),
-                CGSize::new(width * length / sample_width, height),
-            ));
-        }
+        let fraction = edge / size.width;
+        self.trailing.layer().setContentsRect(CGRect::new(
+            CGPoint::new(x + width * (1. - fraction), y),
+            CGSize::new(width * fraction, height),
+        ));
+    }
+
+    fn resize(
+        &self,
+        from: CGRect,
+        to: CGRect,
+        edge: f64,
+        duration: f64,
+        easing: &CAMediaTimingFunction,
+    ) {
+        let split = |frame: CGRect| frame.size.width - edge;
+        self.leading_clip.setFrame(CGRect::new(
+            CGPoint::ZERO,
+            CGSize::new(split(to), to.size.height),
+        ));
+        self.trailing.layer().setFrame(CGRect::new(
+            CGPoint::new(split(to), 0.),
+            CGSize::new(edge, to.size.height),
+        ));
+        animate_scalar(
+            &self.leading_clip,
+            "bounds.size.width",
+            split(from),
+            split(to),
+            duration,
+            easing,
+        );
+        animate_scalar(
+            self.trailing.layer(),
+            "position.x",
+            split(from),
+            split(to),
+            duration,
+            easing,
+        );
     }
 }
 
 struct Tile {
     owner: WindowId,
     layer: Retained<CALayer>,
-    source: StripImage,
-    endpoint: StripImage,
-    edge_width: f64,
+    source: TileImage,
+    wider: TileImage,
+    sample_width: f64,
+    rejected_width_sample: Option<(usize, usize)>,
+    edge: f64,
     border: Retained<CALayer>,
 }
 
@@ -71,42 +135,38 @@ impl Tile {
         let sample_width = sample
             .native_pixel_size()
             .map_or(tile.from.size.width, |size| size.0 as f64 / plan.scale);
-        let narrow = tile.from.size.width.min(tile.to.size.width).min(sample_width);
-        let edge_width = edge_width(narrow, plan.scale);
-        // Keep the original pixels under the endpoint sample until the live window takes over.
-        let mut source = StripImage::new(&layer, plan.scale);
-        source.sample = Some((sample.clone(), sample_width));
-        source.crop(edge_width);
-        if source.strips.iter().any(|pixels| !pixels.has_frame()) {
+        let edge = edge_width(
+            tile.from.size.width.min(tile.to.size.width).min(sample_width),
+            plan.scale,
+        );
+        let mut source = TileImage::new(&layer, plan.scale);
+        source.set_sample(
+            sample,
+            sample.texture_coordinates().map(f64::from),
+            CGSize::new(sample_width, tile.from.size.height),
+            edge,
+        );
+        if !source.leading.has_frame() || !source.trailing.has_frame() {
             return None;
         }
-        let endpoint = StripImage::new(&layer, plan.scale);
+        let wider = TileImage::new(&layer, plan.scale);
         let border = CALayer::layer();
         border.setAnchorPoint(CGPoint::ZERO);
         border.setContentsScale(plan.scale);
         layer.addSublayer(&border);
-        let drawing = Self {
+        Some(Self {
             owner: tile.wid,
             layer,
             source,
-            endpoint,
+            wider,
+            sample_width,
+            rejected_width_sample: None,
+            edge,
             border,
-            edge_width,
-        };
-        for image in [&drawing.source, &drawing.endpoint] {
-            for (pixels, (x, width)) in
-                image.strips.iter().zip(strips(tile.from.size.width, edge_width))
-            {
-                pixels.layer().setFrame(CGRect::new(
-                    CGPoint::new(x, 0.),
-                    CGSize::new(width, tile.from.size.height),
-                ));
-            }
-        }
-        Some(drawing)
+        })
     }
 
-    fn resize_strips(
+    fn resize_images(
         &mut self,
         from: CGRect,
         to: CGRect,
@@ -115,26 +175,13 @@ impl Tile {
         easing: &CAMediaTimingFunction,
     ) {
         let cap = edge_width(from.size.width.min(to.size.width), scale);
-        if cap < self.edge_width {
-            self.edge_width = cap;
-            self.source.crop(cap);
-            self.endpoint.crop(cap);
+        if cap < self.edge {
+            self.edge = cap;
+            self.source.crop_trailing(cap);
+            self.wider.crop_trailing(cap);
         }
-        for image in [&self.source, &self.endpoint] {
-            for ((pixels, (x0, w0)), (x1, w1)) in image
-                .strips
-                .iter()
-                .zip(strips(from.size.width, self.edge_width))
-                .zip(strips(to.size.width, self.edge_width))
-            {
-                let layer = pixels.layer();
-                layer.setFrame(CGRect::new(
-                    CGPoint::new(x1, 0.),
-                    CGSize::new(w1, to.size.height),
-                ));
-                animate_scalar(layer, "position.x", x0, x1, duration, easing);
-                animate_scalar(layer, "bounds.size.width", w0, w1, duration, easing);
-            }
+        for image in [&self.source, &self.wider] {
+            image.resize(from, to, self.edge, duration, easing);
         }
     }
 
@@ -175,8 +222,18 @@ pub(super) struct WidthOverlay {
     tiles: BTreeMap<WindowServerId, Tile>,
     awaiting_paint: BTreeSet<WindowServerId>,
     target: WidthPlan,
-    ends: Instant,
-    turn: Option<Instant>,
+    motion: WidthMotion,
+}
+
+enum WidthMotion {
+    Preparing {
+        outbound: Option<(WidthPlan, Duration)>,
+        since: Instant,
+    },
+    Moving {
+        ends: Instant,
+        turn: Option<Instant>,
+    },
 }
 
 impl WidthOverlay {
@@ -204,42 +261,49 @@ impl WidthOverlay {
             tiles: BTreeMap::new(),
             awaiting_paint: BTreeSet::new(),
             target: plan.clone(),
-            ends: Instant::now(),
-            turn: None,
+            motion: WidthMotion::Preparing {
+                outbound: None,
+                since: Instant::now(),
+            },
         };
         if !overlay.prepare(plan, samples) {
             return None;
         }
         let outbound = first.and_then(|(first, dwell)| {
-            (overlay.compatible(first)
-                && first
-                    .tiles
-                    .iter()
-                    .any(|old| plan.tiles.iter().any(|new| new.wid == old.wid && new.to != old.to)))
-            .then(|| first_leg_duration(dwell, plan.duration).map(|delay| (first, delay)))
-            .flatten()
+            (overlay.compatible(first) && targets_differ(first, plan))
+                .then(|| first_leg_duration(dwell, plan.duration).map(|delay| (first, delay)))
+                .flatten()
         });
-        let (initial, turn) = outbound.map_or((plan, None), |(first, delay)| (first, Some(delay)));
+        let initial = outbound.map_or(plan, |(first, _)| first);
         if !overlay.order(initial) {
             return None;
         }
-        overlay.draw(initial, borders, plan.duration);
-        overlay.set_target(plan);
-        let now = Instant::now();
-        overlay.ends = now + plan.duration;
-        overlay.turn = turn.map(|delay| now + delay);
+        overlay.schedule(
+            plan,
+            outbound.map(|(plan, delay)| (plan.clone(), delay)),
+            borders,
+        );
         Some(overlay)
     }
 
     /// Preserve the layers already on screen, including their current animated geometry.
     pub(super) fn retarget(&mut self, plan: &WidthPlan, borders: &BorderPublisher) -> bool {
-        self.turn = None;
         if !self.compatible(plan) || !self.order(plan) {
             return false;
         }
-        self.draw(plan, borders, plan.duration);
-        self.set_target(plan);
-        self.ends = Instant::now() + plan.duration;
+        let outbound = match &self.motion {
+            WidthMotion::Preparing { since, outbound } if targets_differ(&self.target, plan) => {
+                outbound
+                    .clone()
+                    .or_else(|| {
+                        first_leg_duration(since.elapsed(), plan.duration)
+                            .map(|delay| (self.target.clone(), delay))
+                    })
+                    .filter(|(first, _)| targets_differ(first, plan))
+            }
+            _ => None,
+        };
+        self.schedule(plan, outbound, borders);
         true
     }
 
@@ -252,13 +316,89 @@ impl WidthOverlay {
             })
     }
 
+    fn can_draw(&self, plan: &WidthPlan) -> bool {
+        plan.visible_tiles()
+            .all(|tile| tile.to.size.width <= self.tiles[&tile.wsid].sample_width + 1. / plan.scale)
+    }
+
+    fn schedule(
+        &mut self,
+        plan: &WidthPlan,
+        outbound: Option<(WidthPlan, Duration)>,
+        borders: &BorderPublisher,
+    ) {
+        self.set_target(plan);
+        self.motion = WidthMotion::Preparing {
+            outbound,
+            since: Instant::now(),
+        };
+        self.advance(borders);
+        if matches!(self.motion, WidthMotion::Preparing { .. }) {
+            let leg = self.staging_plan().unwrap_or(plan);
+            for tile in leg.visible_tiles() {
+                let available = self.tiles[&tile.wsid].sample_width;
+                if tile.to.size.width > available + 1. / leg.scale {
+                    tracing::debug!(
+                        wsid = tile.wsid.as_u32(),
+                        available,
+                        requested = tile.to.size.width,
+                        "Width transition waiting for wider capture"
+                    );
+                }
+            }
+            self.draw(plan, borders, Duration::ZERO, true);
+        }
+    }
+
     pub(super) fn advance(&mut self, borders: &BorderPublisher) {
         let now = Instant::now();
-        if self.turn.is_some_and(|turn| now >= turn) {
-            self.turn = None;
-            let latest = self.target.clone();
-            self.draw(&latest, borders, self.ends.saturating_duration_since(now));
+        match &self.motion {
+            WidthMotion::Preparing { outbound, .. } => {
+                let (initial, turn) = outbound
+                    .as_ref()
+                    .map_or((&self.target, None), |(plan, delay)| (plan, Some(now + *delay)));
+                if !self.can_draw(initial) {
+                    return;
+                }
+                let initial = initial.clone();
+                let duration = self.target.duration;
+                tracing::debug!(
+                    display = initial.display,
+                    outbound = turn.is_some(),
+                    "Width transition started moving"
+                );
+                self.draw(&initial, borders, duration, false);
+                self.motion = WidthMotion::Moving { ends: now + duration, turn };
+            }
+            WidthMotion::Moving { ends, turn: Some(turn) } if now >= *turn => {
+                let ends = *ends;
+                let latest = self.target.clone();
+                if self.can_draw(&latest) {
+                    self.draw(&latest, borders, ends.saturating_duration_since(now), false);
+                    self.motion = WidthMotion::Moving { ends, turn: None };
+                } else {
+                    self.schedule(&latest, None, borders);
+                }
+            }
+            WidthMotion::Moving { .. } => {}
         }
+    }
+
+    pub(super) fn staging_plan(&self) -> Option<&WidthPlan> {
+        let WidthMotion::Preparing { outbound: Some((first, _)), .. } = &self.motion else {
+            return None;
+        };
+        (!self.can_draw(first)
+            && first.visible_tiles().any(|tile| {
+                tile.to.size.width > self.tiles[&tile.wsid].sample_width + 1. / first.scale
+                    && self
+                        .target
+                        .tiles
+                        .iter()
+                        .find(|t| t.wsid == tile.wsid)
+                        .is_some_and(|last| last.native_to.size.width < tile.native_to.size.width)
+            }))
+        .then_some(first)
     }
 
     fn order(&self, plan: &WidthPlan) -> bool {
@@ -314,7 +454,13 @@ impl WidthOverlay {
         true
     }
 
-    fn draw(&mut self, plan: &WidthPlan, borders: &BorderPublisher, duration: Duration) {
+    fn draw(
+        &mut self,
+        plan: &WidthPlan,
+        borders: &BorderPublisher,
+        duration: Duration,
+        hold: bool,
+    ) {
         let duration = duration.as_secs_f64();
         let easing = CAMediaTimingFunction::functionWithControlPoints(0.2, 0.62, 0.28, 1.);
         with_disabled_actions(|| {
@@ -331,7 +477,11 @@ impl WidthOverlay {
                     displayed.as_deref().unwrap_or(layer).frame()
                 };
                 layer.setHidden(false);
-                let to = panel_frame(tile.to, plan.screen);
+                let to = if hold {
+                    from
+                } else {
+                    panel_frame(tile.to, plan.screen)
+                };
                 layer.setFrame(to);
                 drawing.outline(borders.width_style(tile.wsid), from, to, duration, &easing);
                 animate_scalar(
@@ -350,7 +500,7 @@ impl WidthOverlay {
                     duration,
                     &easing,
                 );
-                drawing.resize_strips(from, to, plan.scale, duration, &easing);
+                drawing.resize_images(from, to, plan.scale, duration, &easing);
             }
         });
         CATransaction::flush();
@@ -360,7 +510,8 @@ impl WidthOverlay {
         self.awaiting_paint = plan
             .visible_tiles()
             .filter(|tile| {
-                tile.from.size.width != tile.to.size.width
+                (tile.from.size.width != tile.to.size.width
+                    || tile.to.size.width > self.tiles[&tile.wsid].sample_width + 1. / plan.scale)
                     && !tile.to.intersection(&plan.screen).is_empty()
             })
             .map(|tile| tile.wsid)
@@ -370,6 +521,17 @@ impl WidthOverlay {
 
     pub(super) fn needs_endpoint(&self, wsid: WindowServerId) -> bool {
         self.awaiting_paint.contains(&wsid)
+    }
+
+    pub(super) fn update_widest(
+        &mut self,
+        wsid: WindowServerId,
+        sample: &PreviewSurfaceFrame,
+        size: CGSize,
+    ) {
+        if self.tiles.get(&wsid).is_some_and(|tile| size.width > tile.sample_width) {
+            self.accept_sample(wsid, sample, size);
+        }
     }
 
     pub(super) fn update_endpoint(
@@ -383,31 +545,92 @@ impl WidthOverlay {
         let Some(tile) = self.target.visible_tiles().find(|t| t.wsid == wsid) else {
             return false;
         };
-        if sample.window_id() != wsid.as_u32()
-            || sample.process_id() != tile.wid.pid
-            || !matches_native_size(
-                sample.native_pixel_size(),
-                tile.native_to.size,
-                self.target.scale,
-            )
-        {
+        let size = tile.native_to.size;
+        if !self.accept_sample(wsid, sample, size) {
             return false;
-        }
-        if Instant::now() < self.ends {
-            let drawing = self.tiles.get_mut(&wsid).expect("visible width transition tile");
-            drawing.endpoint.sample = Some((sample.clone(), tile.native_to.size.width));
-            with_disabled_actions(|| drawing.endpoint.crop(drawing.edge_width));
         }
         self.awaiting_paint.remove(&wsid);
         true
     }
 
-    pub(super) fn finished(&self) -> bool {
-        let now = Instant::now();
-        if self.turn.is_some() || now < self.ends {
+    fn accept_sample(
+        &mut self,
+        wsid: WindowServerId,
+        sample: &PreviewSurfaceFrame,
+        size: CGSize,
+    ) -> bool {
+        let expected = self
+            .staging_plan()
+            .into_iter()
+            .chain(std::iter::once(&self.target))
+            .flat_map(|plan| &plan.tiles)
+            .find(|tile| tile.wsid == wsid && tile.native_to.size == size)
+            .map(|tile| tile.native_to);
+        let drawing = self.tiles.get_mut(&wsid).expect("visible width transition tile");
+        if sample.window_id() != wsid.as_u32() || sample.process_id() != drawing.owner.pid {
             return false;
         }
-        if now >= self.ends + Duration::from_millis(160) {
+        let pixels = sample.native_pixel_size();
+        let texture = if matches_native_size(pixels, size, self.target.scale) {
+            Some(sample.texture_coordinates().map(f64::from))
+        } else if pixels.is_none()
+            && expected.is_some_and(|bounds| {
+                [1., self.target.scale].into_iter().any(|scale| {
+                    let output = (
+                        (size.width * scale).round() as usize,
+                        (size.height * scale).round() as usize,
+                    );
+                    sample.unpadded_snapshot_at(bounds, output)
+                })
+            })
+        {
+            Some([0., 0., 1., 1.])
+        } else {
+            None
+        };
+        let Some(texture) = texture else {
+            let rejected = pixels.unwrap_or_default();
+            if size.width > drawing.sample_width && drawing.rejected_width_sample != Some(rejected)
+            {
+                drawing.rejected_width_sample = Some(rejected);
+                tracing::debug!(
+                    wsid = wsid.as_u32(),
+                    ?pixels,
+                    width = size.width,
+                    height = size.height,
+                    scale = self.target.scale,
+                    "Width capture has different native dimensions"
+                );
+            }
+            return false;
+        };
+        if size.width > drawing.sample_width {
+            with_disabled_actions(|| drawing.wider.set_sample(sample, texture, size, drawing.edge));
+            drawing.sample_width = size.width;
+            tracing::debug!(
+                wsid = wsid.as_u32(),
+                width = size.width,
+                ?pixels,
+                "Width transition accepted wider capture"
+            );
+        }
+        true
+    }
+
+    pub(super) fn finished(&self) -> bool {
+        let now = Instant::now();
+        let ends = match &self.motion {
+            WidthMotion::Preparing { since, .. } => {
+                return now.duration_since(*since)
+                    >= self.target.duration + Duration::from_millis(160);
+            }
+            WidthMotion::Moving { turn: Some(_), .. } => return false,
+            WidthMotion::Moving { ends, .. } => *ends,
+        };
+        if now < ends {
+            return false;
+        }
+        if now >= ends + Duration::from_millis(160) {
             tracing::debug!("Width transition handed off at its native placement deadline");
             return true;
         }
@@ -426,6 +649,13 @@ impl WidthOverlay {
     }
 }
 
+fn targets_differ(first: &WidthPlan, latest: &WidthPlan) -> bool {
+    first
+        .tiles
+        .iter()
+        .any(|old| latest.tiles.iter().any(|new| new.wid == old.wid && new.to != old.to))
+}
+
 // Reserve at least as much time for the return leg as for the outbound leg.
 fn first_leg_duration(dwell: Duration, duration: Duration) -> Option<Duration> {
     let delay = dwell.min(duration / 2);
@@ -441,10 +671,6 @@ fn matches_native_size(pixels: Option<(usize, usize)>, size: CGSize, scale: f64)
 
 fn edge_width(narrow_width: f64, scale: f64) -> f64 {
     (narrow_width * 0.45 * scale).floor() / scale
-}
-
-fn strips(width: f64, edge: f64) -> [(f64, f64); 3] {
-    [(0., edge), (edge, width - edge * 2.), (width - edge, edge)]
 }
 
 fn panel_frame(frame: CGRect, screen: CGRect) -> CGRect {
@@ -534,29 +760,26 @@ mod tests {
     }
 
     #[test]
-    fn both_edges_keep_their_native_pixels_through_a_width_reversal() {
-        let narrow = 960.;
-        let wide = 1920.;
-        let cap = edge_width(narrow, 2.);
-        for source in [narrow, wide] {
-            let crops = strips(source, cap);
-            for visible in [narrow, 1552.5, 1221., wide] {
-                let frames = strips(visible, cap);
-                for (strip, x) in [(0, 24.), (2, source - 280.)] {
-                    let local = (x - crops[strip].0) / crops[strip].1;
-                    let drawn_x = frames[strip].0 + local * frames[strip].1;
-                    assert_eq!(frames[strip].1, crops[strip].1);
-                    assert_eq!(
-                        drawn_x,
-                        if strip == 0 {
-                            x
-                        } else {
-                            visible - (source - x)
-                        }
-                    );
-                }
-                assert_eq!(frames[1].0 + frames[1].1, frames[2].0);
-            }
+    fn clipped_window_content_stays_at_native_scale_during_a_reversal() {
+        let root = CALayer::layer();
+        let mut image = TileImage::new(&root, 2.);
+        let source = rect(0., 1920.);
+        let edge = edge_width(960., 2.);
+        let pixels = 4096.;
+        let uv = [0.03125, 0., source.size.width * 2. / pixels, 1.];
+        image.set_texture_geometry(uv, source.size, edge);
+        let easing = CAMediaTimingFunction::functionWithControlPoints(0.2, 0.62, 0.28, 1.);
+        for width in [960., 1552.5, 1221., source.size.width] {
+            image.resize(source, rect(0., width), edge, 0., &easing);
+            let left = image.leading.layer().frame();
+            let right = image.trailing.layer().frame();
+            let right_texture = image.trailing.layer().contentsRect();
+            assert!(image.leading_clip.masksToBounds());
+            assert_eq!(image.leading_clip.frame().max().x, right.min().x);
+            assert_eq!(right.max().x, width);
+            assert_eq!(left.size.width * 2., uv[2] * pixels);
+            assert_eq!(right.size.width * 2., right_texture.size.width * pixels);
+            assert_eq!(right_texture.max().x, uv[0] + uv[2]);
         }
     }
 

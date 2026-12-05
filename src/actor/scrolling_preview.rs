@@ -1,10 +1,11 @@
 // Modified by kdnk for wm on 2026-12-05. Original attribution is preserved in LICENSE.
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use objc2_core_foundation::CGRect;
 use objc2_core_graphics::CGRectUnion;
+use parking_lot::Mutex;
 use tokio::sync::{Notify, watch};
 
 use crate::actor::app::WindowId;
@@ -67,6 +68,8 @@ impl WidthPlan {
 #[repr(u8)]
 enum WidthPhase {
     Preparing,
+    StageRequested,
+    Sampling,
     Covered,
     Placed,
     Finished,
@@ -76,6 +79,8 @@ enum WidthPhase {
 #[derive(Clone, Debug)]
 pub(crate) struct WidthTicket {
     phase: Arc<AtomicU8>,
+    stage: Arc<OnceLock<WidthPlan>>,
+    last_native_key: Arc<Mutex<Option<Instant>>>,
     wake: Arc<Notify>,
 }
 
@@ -95,11 +100,38 @@ impl WidthTicket {
         self.advance(WidthPhase::Preparing, WidthPhase::Covered)
     }
 
-    pub(crate) fn cancel_if_preparing(&self) -> bool {
-        self.advance(WidthPhase::Preparing, WidthPhase::Cancelled)
+    pub(crate) fn request_stage(&self, plan: &WidthPlan) {
+        self.stage.get_or_init(|| plan.clone());
+        self.advance(WidthPhase::Preparing, WidthPhase::StageRequested);
     }
 
-    pub(crate) fn placed(&self) { self.advance(WidthPhase::Covered, WidthPhase::Placed); }
+    pub(crate) fn requested_stage(&self) -> Option<&WidthPlan> {
+        if self.phase.load(Ordering::Acquire) == WidthPhase::StageRequested as u8 {
+            self.stage.get()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn is_sampling(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == WidthPhase::Sampling as u8
+    }
+
+    pub(crate) fn stage_complete(&self) { self.advance(WidthPhase::Sampling, WidthPhase::Covered); }
+
+    pub(crate) fn time_out(&self, now: Instant) -> bool {
+        if self.advance(WidthPhase::Preparing, WidthPhase::Cancelled) {
+            *self.last_native_key.lock() = Some(now);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn placed(&self) {
+        if !self.advance(WidthPhase::StageRequested, WidthPhase::Sampling) {
+            self.advance(WidthPhase::Covered, WidthPhase::Placed);
+        }
+    }
 
     pub(crate) fn ready_to_place(&self) -> bool {
         self.phase.load(Ordering::Acquire) != WidthPhase::Preparing as u8
@@ -165,12 +197,28 @@ impl Publisher {
         self.widths.subscribe()
     }
 
+    pub(crate) fn continue_after_timeout(&self, space: SpaceId, now: Instant) -> bool {
+        let widths = self.widths.borrow();
+        let Some(request) = widths.get(&space) else {
+            return false;
+        };
+        let mut last = request.ticket.last_native_key.lock();
+        if last.is_some_and(|key| now.saturating_duration_since(key) < Duration::from_millis(160)) {
+            *last = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn begin_width(&self, space: SpaceId, plan: Arc<WidthPlan>) -> Option<WidthTicket> {
         if self.widths.receiver_count() == 0 {
             return None;
         }
         let ticket = WidthTicket {
             phase: Arc::new(AtomicU8::new(WidthPhase::Preparing as u8)),
+            stage: Arc::default(),
+            last_native_key: Arc::default(),
             wake: self.wake.clone(),
         };
         self.widths.send_modify(|plans| {
