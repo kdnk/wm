@@ -187,6 +187,8 @@ struct DisplayPresentation {
     generation: u64,
     panel: Panel,
     intervals: [Option<NSRect>; 2],
+    menu_widths: MenuWidthSnapshots<Retained<NSRunningApplication>>,
+    placement_grace: MenuPlacementGrace,
 }
 
 const MENU_WIDTH_RETRY_GRACE: Duration = Duration::from_millis(250);
@@ -245,50 +247,89 @@ impl<A: Clone + PartialEq> MenuWidthSnapshots<A> {
 #[derive(Clone, PartialEq)]
 struct MenuGeometrySource {
     application: Option<Retained<NSRunningApplication>>,
+    active_display: Option<ScreenId>,
     screen_height: f64,
-    bands: Vec<NSRect>,
+    bands: Vec<(ScreenId, NSRect)>,
 }
 
 impl MenuGeometrySource {
-    fn current(screens: &objc2_foundation::NSArray<NSScreen>) -> Option<Self> {
+    fn current(
+        screens: &objc2_foundation::NSArray<NSScreen>,
+        displays: &[DisplayWorkspaces],
+    ) -> Option<Self> {
         let screen_height = screens.firstObject()?.frame().max().y;
         let converter = CoordinateConverter::from_height(screen_height);
         let bands = screens
             .iter()
             .filter_map(|screen| {
+                let id = screen.get_number().ok()?;
                 let frame = screen.frame();
                 let bottom = screen.visibleFrame().max().y;
-                converter.convert_rect(NSRect::new(
-                    NSPoint::new(frame.origin.x, bottom),
-                    NSSize::new(frame.size.width, frame.max().y - bottom),
-                ))
+                converter
+                    .convert_rect(NSRect::new(
+                        NSPoint::new(frame.origin.x, bottom),
+                        NSSize::new(frame.size.width, frame.max().y - bottom),
+                    ))
+                    .map(|band| (id, band))
             })
             .collect();
         Some(Self {
             application: NSWorkspace::sharedWorkspace().frontmostApplication(),
+            active_display: displays.iter().find(|d| d.is_active_context).map(|d| d.screen_id),
             screen_height,
             bands,
         })
     }
 
     fn measure(&self) -> NativeMenus {
-        NativeMenus {
-            items: native_menu_item_frames(
-                CoordinateConverter::from_height(self.screen_height),
-                &self.bands,
-            ),
-            width: self
-                .application
-                .as_ref()
-                .filter(|app| !app.isTerminated())
-                .and_then(|app| super::notch::menu_width_for_pid(app.processIdentifier())),
-        }
+        let bands: Vec<_> = self.bands.iter().map(|(_, band)| *band).collect();
+        let items =
+            native_menu_item_frames(CoordinateConverter::from_height(self.screen_height), &bands);
+        let widths = if objc2::available!(macos = 27.0) {
+            self.bands
+                .iter()
+                .filter(|(_, band)| band.size.height >= 20.0)
+                .filter_map(|(id, band)| {
+                    let application = super::notch::menu_application_for_band(*band)?;
+                    let width =
+                        super::notch::menu_width_for_band(application.processIdentifier(), *band);
+                    Some((*id, NativeMenuWidth { application, width }))
+                })
+                .collect()
+        } else if let Some(application) =
+            self.application.as_ref().filter(|app| !app.isTerminated())
+        {
+            let width = super::notch::menu_width_for_pid(application.processIdentifier());
+            self.bands
+                .iter()
+                .map(|(id, _)| {
+                    (*id, NativeMenuWidth {
+                        application: application.clone(),
+                        width,
+                    })
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        NativeMenus { items, widths }
     }
+}
+
+struct NativeMenuWidth {
+    application: Retained<NSRunningApplication>,
+    width: Option<f64>,
 }
 
 struct NativeMenus {
     items: Option<Vec<NSRect>>,
-    width: Option<f64>,
+    widths: HashMap<ScreenId, NativeMenuWidth>,
+}
+
+enum MenuWidthRead {
+    Pending,
+    Missing,
+    Measured,
 }
 
 #[derive(Default)]
@@ -297,17 +338,12 @@ struct MenuPlacementGrace {
 }
 
 impl MenuPlacementGrace {
-    fn allows_reuse(
-        &mut self,
-        same_bands: bool,
-        menus: Option<&NativeMenus>,
-        now: Instant,
-    ) -> bool {
-        if !same_bands || menus.is_some_and(|menus| menus.width.is_some()) {
+    fn allows_reuse(&mut self, same_bands: bool, width: MenuWidthRead, now: Instant) -> bool {
+        if !same_bands || matches!(width, MenuWidthRead::Measured) {
             self.first_missing_width = None;
             return false;
         }
-        if menus.is_some() {
+        if matches!(width, MenuWidthRead::Missing) {
             self.first_missing_width.get_or_insert(now);
         }
         self.first_missing_width
@@ -365,8 +401,6 @@ pub(super) struct DisplayPanels {
     displays: HashMap<ScreenId, DisplayPresentation>,
     generation: u64,
     measurements: MenuMeasurements,
-    menu_widths: MenuWidthSnapshots<Retained<NSRunningApplication>>,
-    placement_grace: MenuPlacementGrace,
 }
 impl DisplayPanels {
     pub(super) fn invalidate_controls(&mut self) { self.generation += 1; }
@@ -377,9 +411,7 @@ impl DisplayPanels {
 
     pub(super) fn clear(&mut self) {
         self.displays.clear();
-        self.menu_widths.clear();
         self.measurements.invalidate();
-        self.placement_grace = MenuPlacementGrace::default();
     }
 
     pub(super) fn update(
@@ -400,13 +432,7 @@ impl DisplayPanels {
         });
         let unlocked = super::notch::session_unlocked();
         if !unlocked || displays.is_empty() {
-            self.menu_widths.clear();
             self.measurements.invalidate();
-            self.placement_grace = MenuPlacementGrace::default();
-        } else {
-            self.menu_widths
-                .entries
-                .retain(|_, snapshot| !snapshot.application.isTerminated());
         }
         if super::drag::busy() {
             for display in displays {
@@ -446,18 +472,16 @@ impl DisplayPanels {
         }
         let screens = NSScreen::screens(mtm);
         let generation = self.generation;
-        let mut items = None;
-        let mut native_menu_width = None;
-        let mut keep_intervals = false;
-        let mut measurement_pending = false;
+        let mut menus = None;
+        let mut same_bands = false;
         if unlocked
             && !displays.is_empty()
-            && let Some(source) = MenuGeometrySource::current(&screens)
+            && let Some(source) = MenuGeometrySource::current(&screens, displays)
         {
-            let same_bands = self.measurements.latest.as_ref().is_some_and(|(old, _)| {
+            same_bands = self.measurements.latest.as_ref().is_some_and(|(old, _)| {
                 old.screen_height == source.screen_height && old.bands == source.bands
             });
-            let menus = self.measurements.update(&source, || {
+            menus = self.measurements.update(&source, || {
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 let work = (source.clone(), tx, parent.action_tx.clone());
                 queue::global(QoS::UserInitiated).unwrap().after_f_s(
@@ -472,17 +496,9 @@ impl DisplayPanels {
                 );
                 rx
             });
-            let now = Instant::now();
-            keep_intervals = self.placement_grace.allows_reuse(same_bands, menus, now);
-            measurement_pending = menus.is_none();
-            if let Some(menus) = menus {
-                items = menus.items.as_deref();
-                native_menu_width =
-                    source.application.as_ref().filter(|app| !app.isTerminated()).and_then(|app| {
-                        self.menu_widths.resolve(app.processIdentifier(), app, menus.width, now)
-                    });
-            }
         }
+        let now = Instant::now();
+        let items = menus.and_then(|menus| menus.items.as_deref());
         for display in displays {
             let Some(screen) =
                 screens.iter().find(|screen| screen.get_number() == Ok(display.screen_id))
@@ -511,6 +527,8 @@ impl DisplayPanels {
                     generation,
                     panel: Panel::new(mtm),
                     intervals: [None, None],
+                    menu_widths: MenuWidthSnapshots::default(),
+                    placement_grace: MenuPlacementGrace::default(),
                 });
             let same_space = entry.space == display.space;
             if !super::drag::busy()
@@ -533,6 +551,32 @@ impl DisplayPanels {
             let band_height =
                 frame.origin.y + frame.size.height - visible.origin.y - visible.size.height;
             let eligible = unlocked && !retiring_native && band_height >= 20.0;
+            if !same_bands {
+                entry.menu_widths.clear();
+            }
+            entry
+                .menu_widths
+                .entries
+                .retain(|_, snapshot| !snapshot.application.isTerminated());
+            let width = menus
+                .and_then(|menus| menus.widths.get(&display.screen_id))
+                .filter(|width| !width.application.isTerminated());
+            let native_menu_width = width.and_then(|width| {
+                let application = &width.application;
+                entry.menu_widths.resolve(
+                    application.processIdentifier(),
+                    application,
+                    width.width,
+                    now,
+                )
+            });
+            let width_read = match (menus, width.and_then(|width| width.width)) {
+                (None, _) => MenuWidthRead::Pending,
+                (Some(_), None) => MenuWidthRead::Missing,
+                (Some(_), Some(_)) => MenuWidthRead::Measured,
+            };
+            let keep_intervals =
+                entry.placement_grace.allows_reuse(same_bands && same_space, width_read, now);
             let domains = [
                 right_menu_domain(
                     frame,
@@ -545,8 +589,8 @@ impl DisplayPanels {
                         .and_then(|width| super::notch::left_menu_domain(area.left, width))
                 }),
             ];
-            let can_reuse = eligible && same_space && keep_intervals;
-            if !(can_reuse && measurement_pending) {
+            let can_reuse = eligible && keep_intervals;
+            if !(can_reuse && menus.is_none()) {
                 let previous = if can_reuse && native_menu_width.is_none() {
                     entry.intervals
                 } else {
@@ -749,28 +793,27 @@ mod tests {
 
     #[test]
     fn menu_bar_placement_expires_a_run_of_missing_width_reads() {
+        use MenuWidthRead::{Measured, Missing, Pending};
+
         let mut grace = MenuPlacementGrace::default();
         let start = Instant::now();
         let time = |ms| start + Duration::from_millis(ms);
-        let missing = NativeMenus {
-            items: Some(vec![]),
-            width: None,
-        };
 
-        assert!(grace.allows_reuse(true, None, start));
-        assert!(grace.allows_reuse(true, Some(&missing), time(100)));
-        assert!(grace.allows_reuse(true, Some(&missing), time(350)));
-        assert!(grace.allows_reuse(true, None, time(599)));
-        assert!(!grace.allows_reuse(true, Some(&missing), time(600)));
-        assert!(!grace.allows_reuse(true, None, time(650)));
-        assert!(!grace.allows_reuse(true, Some(&measured_menus(200.0)), time(700)));
-        assert!(grace.allows_reuse(true, Some(&missing), time(800)));
-        assert!(!grace.allows_reuse(false, Some(&missing), time(900)));
+        assert!(grace.allows_reuse(true, Pending, start));
+        assert!(grace.allows_reuse(true, Missing, time(100)));
+        assert!(grace.allows_reuse(true, Missing, time(350)));
+        assert!(grace.allows_reuse(true, Pending, time(599)));
+        assert!(!grace.allows_reuse(true, Missing, time(600)));
+        assert!(!grace.allows_reuse(true, Pending, time(650)));
+        assert!(!grace.allows_reuse(true, Measured, time(700)));
+        assert!(grace.allows_reuse(true, Missing, time(800)));
+        assert!(!grace.allows_reuse(false, Missing, time(900)));
     }
 
     fn geometry_source(screen_height: f64) -> MenuGeometrySource {
         MenuGeometrySource {
             application: None,
+            active_display: None,
             screen_height,
             bands: vec![],
         }
@@ -778,8 +821,8 @@ mod tests {
 
     fn measured_menus(width: f64) -> NativeMenus {
         NativeMenus {
-            items: Some(vec![]),
-            width: Some(width),
+            items: Some(vec![NSRect::new(NSPoint::ZERO, NSSize::new(width, 30.0))]),
+            widths: HashMap::new(),
         }
     }
 
@@ -807,12 +850,12 @@ mod tests {
         let menus = measurements
             .update(&current, || panic!("completion started a polling loop"))
             .unwrap();
-        assert_eq!(menus.width, Some(400.0));
+        assert_eq!(menus.items, measured_menus(400.0).items);
         assert!(!measurements.ready());
         let (_refresh_tx, refresh_rx) = tokio::sync::oneshot::channel();
         assert_eq!(
-            measurements.update(&current, || refresh_rx).unwrap().width,
-            Some(400.0)
+            measurements.update(&current, || refresh_rx).unwrap().items,
+            measured_menus(400.0).items
         );
         assert!(!measurements.ready());
     }
@@ -833,8 +876,8 @@ mod tests {
         assert!(measurements.update(&source, || after_unlock_rx).is_none());
         assert!(after_unlock.send(measured_menus(400.0)).is_ok());
         assert_eq!(
-            measurements.update(&source, || unreachable!()).unwrap().width,
-            Some(400.0)
+            measurements.update(&source, || unreachable!()).unwrap().items,
+            measured_menus(400.0).items
         );
     }
 

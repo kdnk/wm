@@ -2,6 +2,7 @@
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
+use objc2::rc::Retained;
 use objc2_app_kit::{NSRunningApplication, NSScreen};
 use objc2_application_services::{AXError, AXUIElement as RawAXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
@@ -40,6 +41,7 @@ pub(super) fn session_unlocked() -> bool {
 }
 
 const MENU_READ_BUDGET: Duration = Duration::from_millis(75);
+const APPLE_MENU_HIT_OFFSET: f64 = 28.0;
 
 struct MenuRead {
     pid: i32,
@@ -128,6 +130,20 @@ impl MenuRead {
         Some(NSRect::new(point, dimensions))
     }
 
+    fn menu_item_frames(&self, menu: &AXUIElement) -> Option<Vec<NSRect>> {
+        let children = self.read(menu, "AXChildren", || menu.children())?;
+        if children.is_empty() {
+            tracing::debug!(
+                pid = self.pid,
+                stage = "empty_children",
+                elapsed_ms = self.started.elapsed().as_millis(),
+                "Wm menu read failed"
+            );
+            return None;
+        }
+        children.iter().map(|child| self.item_frame(child)).collect()
+    }
+
     fn hosted_items(&self, window: &AXUIElement, host: NSRect) -> Option<Vec<NSRect>> {
         let children = self.read(window, "AXChildren", || window.children())?;
         children
@@ -147,24 +163,61 @@ pub(super) fn menu_width_for_pid(pid: i32) -> Option<f64> {
     let element = AXUIElement::application(pid);
     let menu = read.element_attribute(&element, "AXMenuBar")?;
     let origin = read.item_frame(&menu)?.origin.x;
-    let children = read.read(&menu, "AXChildren", || menu.children())?;
-    if children.is_empty() {
-        tracing::debug!(
-            pid,
-            stage = "empty_children",
-            elapsed_ms = read.started.elapsed().as_millis(),
-            "Wm menu read failed"
-        );
+    read.menu_item_frames(&menu)?
+        .into_iter()
+        .map(|frame| frame.origin.x + frame.size.width - origin)
+        .reduce(f64::max)
+}
+
+pub(super) fn menu_application_for_band(band: NSRect) -> Option<Retained<NSRunningApplication>> {
+    if band.size.width <= APPLE_MENU_HIT_OFFSET || band.size.height < 20.0 {
         return None;
     }
-    children
-        .into_iter()
-        .map(|child| {
-            read.item_frame(&child).map(|frame| frame.origin.x + frame.size.width - origin)
+    let started = Instant::now();
+    // Setting the system-wide element's timeout would change it for every AX client in wm.
+    let element = AXUIElement::element_at_position(NSPoint::new(
+        band.origin.x + APPLE_MENU_HIT_OFFSET,
+        band.origin.y + band.size.height / 2.0,
+    ))?;
+    let pid = element.process_id().ok()?;
+    let read = MenuRead { pid, started };
+    let role = read.read(&element, "AXRole", || element.role())?;
+    if !matches!(role.as_str(), "AXMenuBar" | "AXMenuBarItem") {
+        return None;
+    }
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+}
+
+pub(super) fn menu_width_for_band(pid: i32, band: NSRect) -> Option<f64> {
+    let read = MenuRead { pid, started: Instant::now() };
+    let element = AXUIElement::application(pid);
+    let menu = read.element_attribute(&element, "AXMenuBar")?;
+    let frames = read.menu_item_frames(&menu)?;
+    menu_width_in_band(&frames, band)
+}
+
+fn menu_width_in_band(frames: &[NSRect], band: NSRect) -> Option<f64> {
+    // An inactive menu's AX container can report the active display's origin.
+    // The title items retain their horizontal positions on the owning display.
+    let apple = frames.iter().find(|frame| frame.size.width > 0.0)?;
+    let inset = apple.origin.x - band.origin.x;
+    if !(0.0..=24.0).contains(&inset) {
+        return None;
+    }
+    frames
+        .iter()
+        .filter(|frame| frame.size.width != 0.0)
+        .try_fold(0.0_f64, |width, frame| {
+            let start = frame.origin.x - band.origin.x;
+            let end = start + frame.size.width;
+            (start >= 0.0
+                && end.is_finite()
+                && end <= band.size.width
+                && frame.size.width > 0.0
+                && frame.size.height.is_finite()
+                && frame.size.height > 0.0)
+                .then_some(width.max(end))
         })
-        .collect::<Option<Vec<_>>>()?
-        .into_iter()
-        .reduce(f64::max)
 }
 
 pub(super) fn hosted_menu_item_frames(bands: &[NSRect]) -> Option<Vec<NSRect>> {
@@ -229,6 +282,25 @@ mod tests {
         let popover = NSRect::new(NSPoint::new(1600.0, 0.0), NSSize::new(448.0, 300.0));
         assert!(!is_menu_host(popover, primary));
         assert!(!is_hosted_item(NSRect::ZERO, host));
+    }
+
+    #[test]
+    fn inactive_menu_width_uses_title_positions_on_the_owning_display() {
+        let external = NSRect::new(NSPoint::ZERO, NSSize::new(1920.0, 31.0));
+        let active = NSRect::new(NSPoint::new(416.0, 1080.0), NSSize::new(1512.0, 37.0));
+        let item = |x, width| NSRect::new(NSPoint::new(x, 1089.0), NSSize::new(width, 20.0));
+        let external_titles = [item(10.0, 34.0), item(574.0, 49.0), NSRect::ZERO];
+        let active_titles = [item(426.0, 34.0), item(765.0, 49.0)];
+
+        assert_eq!(menu_width_in_band(&external_titles, external), Some(623.0));
+        assert_eq!(menu_width_in_band(&external_titles, active), None);
+        assert_eq!(menu_width_in_band(&active_titles, active), Some(398.0));
+        assert_eq!(menu_width_in_band(&active_titles, external), None);
+        assert_eq!(menu_width_in_band(&[item(10.0, f64::INFINITY)], external), None);
+        assert_eq!(
+            menu_width_in_band(&[item(10.0, 34.0), item(1910.0, 20.0)], external),
+            None
+        );
     }
 
     #[test]
