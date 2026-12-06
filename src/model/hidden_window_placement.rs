@@ -35,6 +35,8 @@ pub(crate) enum TilePreview {
 }
 
 impl ScrollingDisplayBounds {
+    pub(crate) fn has_shared_horizontal_edge(self) -> bool { self.left || self.right }
+
     pub(crate) fn for_screen(screen: CGRect, screens: &[CGRect]) -> Option<Self> {
         let mut bounds = Self {
             screen,

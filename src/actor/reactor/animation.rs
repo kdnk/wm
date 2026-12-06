@@ -23,6 +23,10 @@ use crate::sys::power;
 use crate::sys::screen::SpaceId;
 use crate::sys::window_server::WindowServerId;
 
+mod pan;
+
+type NativeFrames = HashMap<WindowServerId, (pid_t, CGRect)>;
+
 #[derive(Debug)]
 pub struct AnimationSender {
     tx: Sender<Message>,
@@ -320,6 +324,7 @@ pub struct CameraAnimation {
     pub(super) presentation: ViewportPresentation,
     windows: Vec<PresentedWindow>,
     resize_backing: Option<HashMap<WindowId, Backing>>,
+    pan: Option<Pan>,
     geometry_started: Instant,
     geometry_progress: f64,
     duration: Duration,
@@ -335,6 +340,11 @@ pub struct CameraAnimation {
     store: WindowTxStore,
     cadence: FrameCadence,
     bound: Option<super::managers::ScrollingDisplayBounds>,
+}
+
+#[derive(Debug, Default)]
+struct Pan {
+    deadline: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -371,6 +381,7 @@ enum Sample<'a> {
         duration: Duration,
         camera_velocity: f64,
         in_motion: bool,
+        pan_positions: Option<&'a HashMap<WindowId, f64>>,
     },
 }
 
@@ -418,6 +429,7 @@ impl PresentedWindow {
                 duration,
                 camera_velocity,
                 in_motion,
+                pan_positions,
             } => {
                 if self.fixed && self.announced && self.motion.is_none() {
                     return None;
@@ -446,17 +458,20 @@ impl PresentedWindow {
                 {
                     previews.extend(preview_slice(self.wid, wsid, frame, bounds, scale, in_motion));
                 }
-                let frame = if self.fixed {
+                let native = if self.fixed {
                     frame
                 } else {
                     presentation.park_frame(frame)
                 };
-                let constrained =
-                    bound.map_or(frame, |bounds| bounds.for_motion(self.frame).place_tile(frame));
-                if constrained.origin.x != frame.origin.x {
+                let mut constrained =
+                    bound.map_or(native, |bounds| bounds.for_motion(self.frame).place_tile(native));
+                if let Some(x) = pan_positions.and_then(|positions| positions.get(&self.wid)) {
+                    constrained.origin.x = *x;
+                }
+                if constrained.origin.x != native.origin.x {
                     velocity.origin.x = 0.0;
                 }
-                if constrained.origin.y != frame.origin.y {
+                if constrained.origin.y != native.origin.y {
                     velocity.origin.y = 0.0;
                 }
                 self.velocity = velocity;
@@ -560,7 +575,7 @@ impl CameraAnimation {
 
     pub(super) fn sample(&mut self, now: Instant) {
         let mut frames = FrameBatch::default();
-        self.sample_into(now, &mut frames);
+        self.sample_into(now, &mut frames, None);
         frames.flush();
         if !self.active {
             self.end();
@@ -574,10 +589,63 @@ impl CameraAnimation {
             window.motion = None;
             window.velocity = FrameVelocity::default();
         }
-        self.sample_into(now, frames);
+        self.sample_into(now, frames, None);
     }
 
-    fn sample_into(&mut self, now: Instant, frames: &mut FrameBatch) {
+    fn pan_positions(
+        &mut self,
+        now: Instant,
+        offset: f64,
+        ongoing: bool,
+        native_frames: Option<&NativeFrames>,
+    ) -> Option<(HashMap<WindowId, f64>, bool)> {
+        let pan = self.pan.as_mut()?;
+        if !ongoing && now >= *pan.deadline.get_or_insert(now + Duration::from_millis(150)) {
+            return None;
+        }
+        let bounds = self.bound?;
+        let native = native_frames?;
+        let tiles = self
+            .windows
+            .iter()
+            .map(|window| {
+                let &(pid, observed) = native.get(&window.wsid?)?;
+                let logical =
+                    self.presentation.logical_frame_at_offset(window.to, self.scale, offset);
+                let target = bounds
+                    .for_motion(window.frame)
+                    .place_tile(self.presentation.park_frame(logical));
+                if pid != window.wid.pid
+                    || !observed.size.same_as(target.size)
+                    || (observed.origin.y - target.origin.y).abs() > 0.5
+                {
+                    return None;
+                }
+                Some(pan::Tile {
+                    wid: window.wid,
+                    strip: window.to,
+                    observed,
+                    published: window.frame,
+                    target,
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let pending = tiles.iter().any(|tile| {
+            tile.published.origin.x != tile.target.origin.x || !tile.reached(tile.target)
+        });
+        let positions = tiles
+            .iter()
+            .map(|tile| (tile.wid, tile.next_x(&tiles, bounds.screen, self.scale)))
+            .collect();
+        Some((positions, pending))
+    }
+
+    fn sample_into(
+        &mut self,
+        now: Instant,
+        frames: &mut FrameBatch,
+        native_frames: Option<&NativeFrames>,
+    ) {
         let scale = self.scale;
         if self.state.lock().stopped {
             self.stop();
@@ -622,6 +690,11 @@ impl CameraAnimation {
         };
         self.geometry_progress = progress;
         let (offset, camera_velocity) = self.native_viewport_motion(now);
+        let pan = self.pan_positions(now, offset, ongoing, native_frames);
+        if pan.is_none() {
+            self.pan = None;
+        }
+        let settling_pan = pan.as_ref().is_some_and(|(_, pending)| *pending);
         let mut slices = Vec::new();
         stage_windows(
             &mut self.windows,
@@ -633,7 +706,8 @@ impl CameraAnimation {
                 progress,
                 duration: self.duration,
                 camera_velocity,
-                in_motion: ongoing || progress < 1.0,
+                in_motion: ongoing || progress < 1.0 || settling_pan,
+                pan_positions: pan.as_ref().map(|(positions, _)| positions),
             },
             frames,
             self.preview.as_ref().map(|_| &mut slices),
@@ -646,7 +720,8 @@ impl CameraAnimation {
             }
             preview.set(self.identity.space, slices);
         }
-        self.active = ongoing || self.windows.iter().any(|window| window.motion.is_some());
+        self.active =
+            ongoing || settling_pan || self.windows.iter().any(|window| window.motion.is_some());
         self.publish_state(now);
     }
 
@@ -753,6 +828,21 @@ impl CameraAnimation {
             }
         }
         self.resize_backing = self.width_resize_backing(offset);
+        self.pan = (self.animate
+            && self.gesture.is_none()
+            && !self.presentation.gesturing()
+            && self.bound.is_some_and(|bounds| !bounds.has_shared_horizontal_edge())
+            && self.windows.iter().all(|w| {
+                w.wsid.is_some() && w.parent_offset.is_none() && !w.fixed && w.motion.is_none()
+            })
+            && self.windows.first().is_some_and(|first| {
+                self.windows.iter().any(|window| window.wid.pid != first.wid.pid)
+            })
+            && previous.as_ref().is_none_or(|old| {
+                old.pan.is_some()
+                    && self.windows.iter().all(|new| old.windows.iter().any(|w| w.wid == new.wid))
+            }))
+        .then(Pan::default);
         if let Some(mut old) = previous {
             old.windows.retain(|old| !self.windows.iter().any(|new| new.wid == old.wid));
             old.stop();
@@ -1273,6 +1363,7 @@ impl Reactor {
         let mut next = CameraAnimation {
             presentation,
             resize_backing: None,
+            pan: None,
             geometry_started: Instant::now(),
             geometry_progress: 0.0,
             duration: Duration::from_secs_f64(self.config.settings.animation_duration),
@@ -1411,24 +1502,26 @@ impl AnimationManager {
                 recv(ticks) -> _ => {}
                 default(timeout) => {}
             }
-            let mut shared = control.lock();
             let now = Instant::now();
-            let cancelled: Vec<_> = {
-                let mut w: Vec<_> = shared.cancelled.iter().copied().collect();
-                w.sort_unstable();
-                w
-            };
             for DisplayPresenter { manager, link, clock } in displays.values_mut() {
+                let sample = manager.has_work().then(|| clock.sample(now, link.latest())).flatten();
+                #[cfg(not(test))]
+                let native = sample.and_then(|_| manager.read_native_pan_frames());
+                #[cfg(test)]
+                let native: Option<NativeFrames> = None;
+                let mut shared = control.lock();
+                let mut cancelled: Vec<_> = shared.cancelled.iter().copied().collect();
+                cancelled.sort_unstable();
                 manager.stop_windows(&cancelled);
                 if !manager.has_work() {
                     manager.retire();
                     link.set_paused(true);
                     continue;
                 }
-                let native = link.latest();
-                if let Some(sample) = clock.sample(now, native) {
-                    let delay =
-                        manager.tick_at(sample).unwrap_or(Duration::from_secs_f64(1.0 / 60.0));
+                if let Some(sample) = sample {
+                    let delay = manager
+                        .tick_with_native_frames(sample, native.as_ref())
+                        .unwrap_or(Duration::from_secs_f64(1.0 / 60.0));
                     clock.update_timer_only(now, delay);
                 }
                 manager.publish_frames(&mut shared, false);
@@ -1570,11 +1663,42 @@ impl AnimationManager {
         }
     }
 
-    pub fn tick_at(&mut self, now: Instant) -> Option<Duration> {
+    #[cfg(not(test))]
+    fn read_native_pan_frames(&self) -> Option<NativeFrames> {
+        let ids = self
+            .motions
+            .iter()
+            .filter_map(|motion| match motion {
+                Motion::Viewport(camera) if camera.pan.is_some() => Some(&camera.windows),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|window| window.wsid)
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return None;
+        }
+        let mut frames = NativeFrames::with_capacity_and_hasher(ids.len(), Default::default());
+        crate::sys::window_server::read_window_frames(&ids, |id, pid, frame| {
+            frames.insert(id, (pid, frame));
+        })?;
+        Some(frames)
+    }
+
+    #[cfg(test)]
+    pub(super) fn tick_at(&mut self, now: Instant) -> Option<Duration> {
+        self.tick_with_native_frames(now, None)
+    }
+
+    fn tick_with_native_frames(
+        &mut self,
+        now: Instant,
+        native_frames: Option<&NativeFrames>,
+    ) -> Option<Duration> {
         let delay = self
             .motions
             .iter_mut()
-            .filter_map(|motion| motion.sample(now, &mut self.frames))
+            .filter_map(|motion| motion.sample(now, &mut self.frames, native_frames))
             .min();
         self.frames.flush();
         for motion in &mut self.motions {
@@ -1992,7 +2116,12 @@ impl Motion {
         }
     }
 
-    fn sample(&mut self, now: Instant, frames: &mut FrameBatch) -> Option<Duration> {
+    fn sample(
+        &mut self,
+        now: Instant,
+        frames: &mut FrameBatch,
+        native_frames: Option<&NativeFrames>,
+    ) -> Option<Duration> {
         match self {
             Self::Viewport(c) => {
                 if now < c.geometry_started {
@@ -2004,7 +2133,7 @@ impl Motion {
                 if let Some(delay) = c.cadence.wait(now, direct || terminal || !c.animate) {
                     return Some(delay);
                 }
-                c.sample_into(now, frames);
+                c.sample_into(now, frames, native_frames);
                 c.active.then_some(c.cadence.delay())
             }
             Self::Transition(a) => {
@@ -2794,6 +2923,7 @@ mod tests {
                     duration: Duration::ZERO,
                     camera_velocity: 0.,
                     in_motion: false,
+                    pan_positions: None,
                 },
                 &mut batch,
                 None,
@@ -2862,6 +2992,7 @@ mod tests {
                 announced: false,
             }],
             resize_backing: None,
+            pan: None,
             geometry_started: now,
             geometry_progress: 0.,
             duration: Duration::from_millis(300),
@@ -4311,6 +4442,7 @@ mod tests {
             CameraAnimation {
                 presentation,
                 resize_backing: None,
+                pan: None,
                 geometry_started: Instant::now(),
                 geometry_progress: 0.0,
                 duration: Duration::from_secs_f64(0.3),
@@ -4552,6 +4684,7 @@ mod tests {
         let camera = CameraAnimation {
             presentation: system.presentation(layout).unwrap().0,
             resize_backing: None,
+            pan: None,
             geometry_started: Instant::now(),
             geometry_progress: 0.0,
             duration: Duration::from_secs_f64(0.3),
