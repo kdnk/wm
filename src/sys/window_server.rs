@@ -204,6 +204,22 @@ impl WindowIterator {
     #[inline]
     pub fn bounds(&self) -> CGRect { unsafe { SLSWindowIteratorGetBounds(self.iter) } }
 
+    pub(crate) fn corner_radius(&self) -> Option<f64> {
+        type CornerRadii = unsafe extern "C" fn(*mut CFType) -> *mut CFArray<CFNumber>;
+        static CORNER_RADII: Lazy<Option<CornerRadii>> = Lazy::new(|| {
+            let symbol = NonNull::new(unsafe {
+                dlsym(RTLD_DEFAULT, c"SLSWindowIteratorGetCornerRadii".as_ptr())
+            })?;
+            Some(unsafe {
+                std::mem::transmute::<*mut std::ffi::c_void, CornerRadii>(symbol.as_ptr())
+            })
+        });
+        let radii = NonNull::new(unsafe { (*CORNER_RADII)?(self.iter) })?;
+        // SkyLight returns an owned array despite the Get name.
+        let radii = unsafe { CFRetained::from_raw(radii) };
+        radii.get(0)?.as_f64().filter(|r| r.is_finite() && *r >= 0.0)
+    }
+
     #[inline]
     pub fn alpha(&self) -> f32 { unsafe { SLSWindowIteratorGetAlpha(self.iter) } }
 

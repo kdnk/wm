@@ -928,6 +928,18 @@ fn horizontal_resize_order(
     {
         return None;
     }
+    let left = bounds.screen.min().x;
+    let right = bounds.screen.max().x;
+    let at_right_edge =
+        |frame: CGRect| frame.min().x >= left && (frame.max().x - right).abs() <= 0.5;
+    let narrower = current.size.width.min(target.size.width);
+    if at_right_edge(current)
+        && at_right_edge(target)
+        && (current.size.width - target.size.width).abs() <= narrower
+        && (current.min().x - target.min().x).abs() <= narrower
+    {
+        return Some(target.size.width > current.size.width);
+    }
     let moving_right = target.origin.x > current.origin.x;
     // AX publishes position and size separately. Keep the span covered by both
     // endpoints visible while the window still belongs to the same display.
@@ -3333,7 +3345,7 @@ mod frame_tests {
     }
 
     #[test]
-    fn a_window_that_clamps_growth_moves_before_resizing_on_the_same_screen() {
+    fn a_window_that_clamps_large_growth_moves_before_resizing_on_the_same_screen() {
         let window = FakeWindow::default();
         let observed = Cell::new(None);
         for left in [0., 1200.] {
@@ -3345,9 +3357,9 @@ mod frame_tests {
                 width_clamp_screen: Some(&observed),
             };
             window.max_right.set(Some(screen.max().x));
-            let mut accepted = rect(left + 500., 0., 500., 800.);
-            window.frame.set(accepted);
             for width in [600., 800.] {
+                let mut accepted = rect(left + 750., 0., 250., 800.);
+                window.frame.set(accepted);
                 let target = rect(screen.max().x - width, 0., width, 800.);
                 write_interactive_frame(
                     &elem,
@@ -3833,7 +3845,7 @@ mod frame_tests {
     }
 
     #[test]
-    fn right_anchored_width_toggle_covers_the_edge_between_native_writes() {
+    fn right_anchored_width_toggle_keeps_native_corners_inside_the_display() {
         let screen = rect(100., 50., 1000., 800.);
         let neighbor = rect(1100., 50., 1000., 800.);
         for displays in [&[][..], &[neighbor][..]] {
@@ -3853,6 +3865,11 @@ mod frame_tests {
             for width in [750., 630.75, 500., 630.75, 750., 1000.] {
                 let x = ((screen.max().x - width) * 2.).round() / 2.;
                 let next = rect(x, 50., width, 800.);
+                let backing = if accepted.size.width < width {
+                    accepted
+                } else {
+                    next
+                };
                 write_interactive_frame(
                     &target,
                     &mut accepted,
@@ -3864,12 +3881,12 @@ mod frame_tests {
                 assert_eq!(accepted, next);
                 for placed in window.placements.borrow_mut().drain(..) {
                     assert!(
-                        placed.max().x >= screen.max().x,
-                        "right edge exposed: {placed:?}"
+                        placed.max().x <= screen.max().x + 0.5,
+                        "native right corners clipped by display: {placed:?}"
                     );
                     assert!(
-                        placed.mid().x < screen.max().x,
-                        "changed owning display: {placed:?}"
+                        backing.origin.x <= placed.max().x && placed.origin.x <= backing.max().x,
+                        "native frame separated from backing: {placed:?}, {backing:?}"
                     );
                 }
             }
@@ -3877,7 +3894,7 @@ mod frame_tests {
     }
 
     #[test]
-    fn coalesced_right_edge_width_toggle_keeps_native_display_ownership() {
+    fn coalesced_right_edge_half_width_toggle_keeps_native_corners_inside_the_display() {
         let screen = rect(0., 0., 1000., 800.);
         let neighbor = rect(1000., 0., 1000., 800.);
         let full = screen;
@@ -3906,12 +3923,12 @@ mod frame_tests {
             assert_eq!(accepted, next);
             for placed in window.placements.borrow_mut().drain(..) {
                 assert!(
-                    placed.max().x >= screen.max().x,
-                    "right edge exposed: {placed:?}"
+                    placed.max().x <= screen.max().x,
+                    "native right corners clipped by display: {placed:?}"
                 );
                 assert!(
-                    placed.mid().x < screen.max().x,
-                    "changed owning display: {placed:?}"
+                    half.origin.x <= placed.max().x && placed.origin.x <= half.max().x,
+                    "native frame separated from backing: {placed:?}, {half:?}"
                 );
             }
         }
@@ -3920,22 +3937,22 @@ mod frame_tests {
     #[test]
     fn coalesced_width_change_finishes_after_the_app_limits_the_midpoint() {
         let full = rect(0., 0., 1000., 800.);
-        let half = rect(500., 0., 500., 800.);
+        let narrow = rect(600., 0., 400., 800.);
         let bounds = ScrollingDisplayBounds::for_screen(full, &[rect(1000., 0., 1000., 800.)]);
         for rejects_position in [false, true] {
             let window = FakeWindow {
-                frame: Cell::new(half),
+                frame: Cell::new(narrow),
                 first_max_width: Cell::new(Some(600.)),
                 rejects_position,
                 ..Default::default()
             };
             let accepted =
-                reconcile_frame(&window, half, full, FrameMode::Full, bounds, |_| {}).unwrap();
+                reconcile_frame(&window, narrow, full, FrameMode::Full, bounds, |_| {}).unwrap();
             assert_eq!(accepted.size, full.size);
             assert_eq!(
                 accepted.origin,
                 if rejects_position {
-                    half.origin
+                    narrow.origin
                 } else {
                     full.origin
                 }

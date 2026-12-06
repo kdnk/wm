@@ -178,9 +178,21 @@ impl Underlay {
         })
     }
 
-    fn draw(&mut self, slice: &Slice, tile: Backing, sample: &PreviewSurfaceFrame) {
+    fn draw(
+        &mut self,
+        slice: &Slice,
+        tile: Backing,
+        sample: &PreviewSurfaceFrame,
+        corner_radius: f64,
+    ) {
         let pixels = self.tiles.entry((slice.wid, slice.wsid)).or_insert_with(|| {
             let pixels = PreviewLayer::new();
+            if corner_radius > 0. {
+                let layer = pixels.layer();
+                layer.setCornerCurve(unsafe { objc2_quartz_core::kCACornerCurveContinuous });
+                layer.setCornerRadius(corner_radius);
+                layer.setMasksToBounds(true);
+            }
             self.surface.root.addSublayer(pixels.layer());
             pixels
         });
@@ -194,6 +206,7 @@ struct Source {
     previous_sample_at: Option<Instant>,
     width_backing_size: Option<CGSize>,
     backs_motion: bool,
+    corner_radius: f64,
     panel: Option<Panel>,
 }
 
@@ -259,25 +272,27 @@ impl Previews {
             for slice in slices {
                 let source =
                     self.sources.entry((space, slice.wid, slice.wsid)).or_insert_with(|| {
-                        let alpha =
+                        let window =
                             window_server::WindowIterator::new(&[slice.wsid]).and_then(|iter| {
                                 iter.advance()
                                     .filter(|w| w.pid() == slice.wid.pid)
-                                    .map(|w| w.alpha())
+                                    .map(|w| (w.alpha(), w.corner_radius()))
                             });
                         let previous_sample_at = self
                             .recent_samples
                             .iter()
                             .rfind(|&&(wid, wsid, _)| {
-                                wid == slice.wid && wsid == slice.wsid && alpha.is_some()
+                                wid == slice.wid && wsid == slice.wsid && window.is_some()
                             })
                             .map(|entry| entry.2);
+                        let (alpha, corner_radius) = window.unwrap_or_default();
                         Source {
                             since: Instant::now(),
                             sample: None,
                             previous_sample_at,
                             width_backing_size: None,
-                            backs_motion: alpha.is_some_and(|alpha| alpha >= 1.),
+                            backs_motion: alpha >= 1.,
+                            corner_radius: corner_radius.unwrap_or_default(),
                             panel: None,
                         }
                     });
@@ -334,7 +349,7 @@ impl Previews {
                             if source.backs_motion
                                 && let Some(sample) = &source.sample
                             {
-                                underlay.draw(slice, tile, sample);
+                                underlay.draw(slice, tile, sample, source.corner_radius);
                             }
                         } else {
                             underlay.tiles.remove(&(slice.wid, slice.wsid));
