@@ -154,11 +154,7 @@ impl WindowIterator {
 
     /// `flags` controls optional result decoding; bit 0 requests window titles.
     fn new_from_cfarray(cf_numbers: *mut CFArray<CFNumber>, flags: c_int) -> Option<Self> {
-        Self::query(*G_CONNECTION, cf_numbers, flags)
-    }
-
-    fn query(connection: c_int, cf_numbers: *mut CFArray<CFNumber>, flags: c_int) -> Option<Self> {
-        let query = unsafe { SLSWindowQueryWindows(connection, cf_numbers, flags) };
+        let query = unsafe { SLSWindowQueryWindows(*G_CONNECTION, cf_numbers, flags) };
         if query.is_null() {
             return None;
         }
@@ -1053,9 +1049,9 @@ pub fn try_space_window_list_for_connection(
     Some(windows)
 }
 
-struct WindowQueryConnection(c_int);
+struct FocusQueryConnection(c_int);
 
-impl WindowQueryConnection {
+impl FocusQueryConnection {
     fn open() -> Option<Self> {
         let mut connection = 0;
         cg_ok(unsafe { SLSNewConnection(0, &mut connection) }).ok()?;
@@ -1063,32 +1059,8 @@ impl WindowQueryConnection {
     }
 }
 
-impl Drop for WindowQueryConnection {
+impl Drop for FocusQueryConnection {
     fn drop(&mut self) { unsafe { SLSReleaseConnection(self.0) }; }
-}
-
-thread_local! {
-    // A query on AppKit's connection can wait for an AppKit commit while holding
-    // the connection lock that the commit needs.
-    static QUERY_CONNECTION: Option<WindowQueryConnection> = WindowQueryConnection::open();
-}
-
-#[cfg(not(test))]
-pub(crate) fn read_window_frames(
-    ids: &[WindowServerId],
-    mut visit: impl FnMut(WindowServerId, pid_t, CGRect),
-) -> Option<()> {
-    let connection = QUERY_CONNECTION.with(|c| c.as_ref().map(|c| c.0))?;
-    let numbers = cf_array_from_ids(ids);
-    let frames = WindowIterator::query(connection, CFRetained::as_ptr(&numbers).as_ptr(), 0)?;
-    while let Some(frame) = frames.advance() {
-        visit(
-            WindowServerId::new(frame.window_id()),
-            frame.pid(),
-            frame.bounds(),
-        );
-    }
-    Some(())
 }
 
 /// Resolve the actual key window on `space` from WindowServer state.
@@ -1100,8 +1072,12 @@ pub(crate) fn read_window_frames(
 /// reactor's tracked-window state so callers can use it to trigger discovery of
 /// a newly materialized native tab.
 pub fn key_focused_window(space: SpaceId) -> Option<WindowId> {
-    let connection =
-        QUERY_CONNECTION.with(|conn| conn.as_ref().map_or_else(|| *G_CONNECTION, |c| c.0));
+    // A query on AppKit's connection can hold its transaction lock while waiting
+    // for AppKit to commit the very frame that will release the query.
+    thread_local! {
+        static CONNECTION: Option<FocusQueryConnection> = FocusQueryConnection::open();
+    }
+    let connection = CONNECTION.with(|conn| conn.as_ref().map_or_else(|| *G_CONNECTION, |c| c.0));
     let mut psn = ProcessSerialNumber::default();
     let mut fallback = 0u8;
     if cg_ok(unsafe { SLPSGetKeyFocusProcess(&mut psn, &mut fallback) }).is_err() {
