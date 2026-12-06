@@ -930,11 +930,13 @@ fn horizontal_resize_order(
     }
     let left = bounds.screen.min().x;
     let right = bounds.screen.max().x;
-    let at_right_edge =
-        |frame: CGRect| frame.min().x >= left && (frame.max().x - right).abs() <= 0.5;
+    let at_right_edge = |frame: CGRect, tolerance| {
+        frame.min().x >= left && (frame.max().x - right).abs() <= tolerance
+    };
     let narrower = current.size.width.min(target.size.width);
-    if at_right_edge(current)
-        && at_right_edge(target)
+    // An app can round the accepted origin and width independently.
+    if at_right_edge(current, 1.)
+        && at_right_edge(target, 0.5)
         && (current.size.width - target.size.width).abs() <= narrower
         && (current.min().x - target.min().x).abs() <= narrower
     {
@@ -3890,6 +3892,35 @@ mod frame_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rounded_right_anchored_resizes_keep_intermediate_frames_inside_the_display() {
+        let screen = rect(0., 31., 1920., 1049.);
+        let bounds = ScrollingDisplayBounds::for_screen(screen, &[]);
+        for (from, to) in [
+            (rect(678., 31., 1241., 1049.), rect(788., 31., 1132.17565, 1049.)),
+            (rect(877., 31., 1042., 1049.), rect(786.5, 31., 1133.7058, 1049.)),
+        ] {
+            let window = FakeWindow {
+                frame: Cell::new(from),
+                ..Default::default()
+            };
+
+            let accepted =
+                reconcile_frame(&window, from, to, FrameMode::Full, bounds, |_| {}).unwrap();
+
+            assert_eq!(accepted, to);
+            assert!(
+                window
+                    .placements
+                    .borrow()
+                    .iter()
+                    .all(|frame| frame.max().x <= screen.max().x + 0.5),
+                "native right corner clipped during {from:?} -> {to:?}: {:?}",
+                window.placements.borrow(),
+            );
         }
     }
 

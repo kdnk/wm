@@ -29,11 +29,9 @@ use super::{
     PreviewStats, SourceStatus, Wake,
 };
 
-// A retained SCK sample is immutable here. No attachment mutation, base-address
-// access, or CPU writes are allowed. Exclusive mailbox transfer hands the sample
-// from the serial capture queue to the owner; Metal reads its IOSurface. Keeping
-// the *sample*, not just the IOSurface/texture, pins the CV pool entry until GPU
-// completion. CoreMedia retain/release may occur on either queue.
+// The owner reads snapshot alpha under a read-only lock. Retaining the sample
+// pins the CV pool entry until presentation completes. Retaining only the
+// IOSurface or texture does not pin the entry.
 pub(super) struct Sample(pub CFRetained<CMSampleBuffer>);
 unsafe impl Send for Sample {}
 // Shared references only clone the retain or release after a command completes;
@@ -1608,11 +1606,14 @@ impl Captures {
                 CaptureResolution::Exact { width, height } => (width, height),
                 _ => slot.native_dimensions,
             };
+            let exact_snapshot = slot.control.is_none()
+                && matches!(slot.request.resolution, CaptureResolution::Exact { .. });
             let (uv, native_size) = content_geometry(
                 &sample.0,
                 CVPixelBufferGetWidth(&image),
                 CVPixelBufferGetHeight(&image),
                 fallback_dimensions,
+                exact_snapshot.then_some(&*image),
             );
             if slot.request.resolution == CaptureResolution::Native {
                 if let Some(size) = native_size {
@@ -1914,6 +1915,33 @@ mod exact_capture_tests {
             height: 1,
         })]));
     }
+
+    #[test]
+    fn exact_snapshot_samples_only_painted_pixels_when_aspect_fit_leaves_padding() {
+        let (width, height, stride) = (16, 16, 72);
+        for (painted_width, painted_height, expected) in [
+            (16, 8, Some([0., 0., 1., 0.5])),
+            (12, 16, Some([0., 0., 0.75, 1.])),
+            (16, 16, None),
+            (12, 8, None),
+        ] {
+            let mut bytes = vec![0; stride * height];
+            for row in bytes.chunks_exact_mut(stride).take(painted_height) {
+                row[..painted_width * 4].fill(255);
+            }
+            assert_eq!(padded_snapshot_uv(&bytes, stride, width, height), expected);
+        }
+    }
+
+    #[test]
+    fn exact_snapshot_keeps_fallback_when_transparency_has_no_consistent_edge() {
+        let (width, height, stride) = (16, 16, 64);
+        let mut bytes = vec![255; stride * height];
+        for (y, row) in bytes.chunks_exact_mut(stride).enumerate() {
+            row[4 * y..].fill(0);
+        }
+        assert_eq!(padded_snapshot_uv(&bytes, stride, width, height), None);
+    }
 }
 fn configuration(
     (width, height): (usize, usize),
@@ -1948,30 +1976,33 @@ fn content_geometry(
     width: usize,
     height: usize,
     native: (usize, usize),
+    snapshot: Option<&CVPixelBuffer>,
 ) -> ([f32; 4], Option<(usize, usize)>) {
-    // Screenshot samples can omit stream attachments. With aspect preservation
-    // enabled, SCK fits content at the buffer's top-left and leaves transparent
-    // padding; the filter already supplied its validated native dimensions.
-    let fallback = if native.0 > 0 && native.1 > 0 {
-        let fit = (width as f64 / native.0 as f64).min(height as f64 / native.1 as f64);
-        (
-            [
-                0.,
-                0.,
-                (native.0 as f64 * fit / width as f64) as f32,
-                (native.1 as f64 * fit / height as f64) as f32,
-            ],
-            None,
-        )
-    } else {
-        ([0., 0., 1., 1.], None)
+    let fallback = || {
+        if let Some(uv) = snapshot.and_then(|image| snapshot_content_uv(image, width, height)) {
+            return (uv, None);
+        }
+        if native.0 > 0 && native.1 > 0 {
+            let fit = (width as f64 / native.0 as f64).min(height as f64 / native.1 as f64);
+            (
+                [
+                    0.,
+                    0.,
+                    (native.0 as f64 * fit / width as f64) as f32,
+                    (native.1 as f64 * fit / height as f64) as f32,
+                ],
+                None,
+            )
+        } else {
+            ([0., 0., 1., 1.], None)
+        }
     };
     unsafe {
         let Some(a) = sample.sample_attachments_array(false) else {
-            return fallback;
+            return fallback();
         };
         if a.count() == 0 {
-            return fallback;
+            return fallback();
         }
         let dict = &*a.value_at_index(0).cast::<CFDictionary>();
         let raw =
@@ -1983,7 +2014,7 @@ fn content_geometry(
                 &mut rect,
             )
         {
-            return fallback;
+            return fallback();
         }
         let raw_scale =
             dict.value((SCStreamFrameInfoScaleFactor as *const objc2_foundation::NSString).cast());
@@ -1993,7 +2024,7 @@ fn content_geometry(
             (&*raw_scale.cast::<NSNumber>()).doubleValue()
         };
         if !scale.is_finite() || scale <= 0. {
-            return fallback;
+            return fallback();
         }
         let x = (rect.origin.x * scale / width as f64).clamp(0., 1.) as f32;
         let y = (rect.origin.y * scale / height as f64).clamp(0., 1.) as f32;
@@ -2020,6 +2051,59 @@ fn content_geometry(
         };
         ([x, y, right - x, bottom - y], native)
     }
+}
+
+fn snapshot_content_uv(image: &CVPixelBuffer, width: usize, height: usize) -> Option<[f32; 4]> {
+    let stride = CVPixelBufferGetBytesPerRow(image);
+    let len = stride.checked_mul(height)?;
+    let flags = CVPixelBufferLockFlags::ReadOnly;
+    if len > isize::MAX as usize || len > CVPixelBufferGetDataSize(image)
+        || unsafe { CVPixelBufferLockBaseAddress(image, flags) } != 0
+    {
+        return None;
+    }
+    let base = CVPixelBufferGetBaseAddress(image).cast::<u8>();
+    let uv = (!base.is_null()).then(|| {
+        // Core Video keeps the packed BGRA rows readable for the duration of the lock.
+        let bytes = unsafe { std::slice::from_raw_parts(base, len) };
+        padded_snapshot_uv(bytes, stride, width, height)
+    }).flatten();
+    unsafe { CVPixelBufferUnlockBaseAddress(image, flags) };
+    uv
+}
+
+fn padded_snapshot_uv(bytes: &[u8], stride: usize, width: usize, height: usize) -> Option<[f32; 4]> {
+    if width < 4 || height < 4 || width > stride / 4 || height > bytes.len() / stride {
+        return None;
+    }
+    let alpha = |x, y| bytes[y * stride + x * 4 + 3];
+    let painted_width = padded_extent(width, height, alpha);
+    let painted_height = padded_extent(height, width, |y, x| alpha(x, y));
+    match (painted_width, painted_height) {
+        (Some(w), None) => Some([0., 0., w as f32 / width as f32, 1.]),
+        (None, Some(h)) => Some([0., 0., 1., h as f32 / height as f32]),
+        _ => None,
+    }
+}
+
+fn padded_extent(length: usize, across: usize, alpha: impl Fn(usize, usize) -> u8) -> Option<usize> {
+    // ScreenCaptureKit anchors aspect-fit content at the top left and pads one axis.
+    let edge = |ray| {
+        if alpha(0, ray) != 255 || alpha(length - 1, ray) != 0 {
+            return None;
+        }
+        let end = (0..length).rfind(|&i| alpha(i, ray) != 0)? + 1;
+        (end >= 4 && alpha(end / 2, ray) == 255).then_some(end)
+    };
+    let quarter = across / 4;
+    let end = edge(2 * quarter)?;
+    if edge(quarter) != Some(end) || edge(3 * quarter) != Some(end) {
+        return None;
+    }
+    let inset = end / 4;
+    (1..=3)
+        .all(|i| alpha(i * inset, 0) == 255 && alpha(i * inset, across - 1) == 255)
+        .then_some(end)
 }
 
 fn display_time(sample: &CMSampleBuffer) -> f64 {

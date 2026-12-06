@@ -6,6 +6,8 @@ The source includes the exact capture changes from `tools/rift/cgs-exact-capture
 
 The capture session can also refresh one window's snapshot by WindowServer ID and process ID. wm uses the public ScreenCaptureKit window inventory for scrolling previews. During width changes, a snapshot behind the native windows covers temporary gaps between position and size updates.
 
+Exact snapshots can omit content geometry while the capture buffer still contains transparent padding. The capture session checks the snapshot's alpha along a few rows and columns before presenting the painted bounds.
+
 The capture session budgets one output surface for a screenshot and eight for a live stream, including its bootstrap frame, queue, and presentation buffers. Scrolling can prepare several full-resolution tiles while live streams are running.
 
 Only the crate manifest, build script, library sources, and license files are included. Manifest entries for omitted upstream native tests and examples are removed. The crate remains excluded from the Rift workspace and is used through a relative path dependency.
