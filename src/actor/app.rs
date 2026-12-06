@@ -5,6 +5,7 @@
 //! These APIs support reading and writing window states like position and size.
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
@@ -1266,6 +1267,40 @@ struct PendingFrame {
     authority: FrameAuthority,
 }
 
+fn order_viewport_positions(
+    frames: &mut [(WindowId, PendingFrame)],
+    current_frame: impl Fn(WindowId) -> Option<CGRect>,
+) {
+    let mut direction = Ordering::Equal;
+    for (wid, pending) in frames.iter() {
+        let Some(current) = current_frame(*wid) else { return };
+        let target = pending.frame;
+        if pending.source != FrameSource::Viewport
+            || pending.set_size
+            || !current.size.same_as(target.size)
+            || !current.origin.y.is_within(0.1, target.origin.y)
+        {
+            return;
+        }
+        let movement = target.origin.x.total_cmp(&current.origin.x);
+        if movement != Ordering::Equal {
+            if direction != Ordering::Equal && direction != movement {
+                return;
+            }
+            direction = movement;
+        }
+    }
+    match direction {
+        Ordering::Less => {
+            frames.sort_unstable_by(|(_, a), (_, b)| a.frame.origin.x.total_cmp(&b.frame.origin.x))
+        }
+        Ordering::Greater => {
+            frames.sort_unstable_by(|(_, a), (_, b)| b.frame.origin.x.total_cmp(&a.frame.origin.x))
+        }
+        Ordering::Equal => (),
+    }
+}
+
 /// Some AX bridges (notably Qt's) surface menu elements through window discovery.
 /// They are never valid layout targets, even when they have a WindowServer peer.
 fn is_transient_menu_role(role: Option<&str>) -> bool {
@@ -1497,7 +1532,14 @@ impl State {
         frames: &mut HashMap<WindowId, PendingFrame>,
         eui: &mut BatchEui,
     ) {
-        for (wid, frame) in frames.drain() {
+        let mut pending = Vec::new();
+        if frames.len() > 1 {
+            pending.extend(frames.drain());
+            order_viewport_positions(&mut pending, |wid| {
+                self.windows.get(&wid).map(|window| window.last_known_frame)
+            });
+        }
+        for (wid, frame) in pending.into_iter().chain(frames.drain()) {
             if let Err(err) = self.apply_interactive_frame(wid, frame, eui) {
                 warn!(?wid, ?err, "Failed to apply animation frame");
             }
@@ -3188,6 +3230,42 @@ mod frame_tests {
     use std::cell::{Cell, RefCell};
 
     use super::*;
+
+    #[test]
+    fn a_same_app_pan_never_writes_into_an_adjacent_tiles_old_position() {
+        for dx in [-80., 80.] {
+            let ids = [
+                WindowId::new(1, 1),
+                WindowId::new(1, 2),
+                WindowId::new(1, 3),
+            ];
+            let start = [0., 100., 200.];
+            let frame = |x| CGRect::new(CGPoint::new(x, 0.), CGSize::new(100., 100.));
+            let mut live = start.map(frame);
+            let mut pending = [0, 1, 2].map(|i| {
+                (ids[i], PendingFrame {
+                    span: Span::none(),
+                    frame: frame(start[i] + dx),
+                    set_size: false,
+                    txid: TransactionId::default(),
+                    source: FrameSource::Viewport,
+                    sequence: 0,
+                    authority: FrameAuthority::default(),
+                })
+            });
+            if dx < 0. {
+                pending.reverse();
+            }
+            order_viewport_positions(&mut pending, |wid| {
+                ids.iter().position(|id| *id == wid).map(|i| live[i])
+            });
+            for (wid, write) in pending {
+                let i = ids.iter().position(|id| *id == wid).unwrap();
+                live[i] = write.frame;
+                assert!(live.windows(2).all(|pair| pair[0].max().x <= pair[1].min().x));
+            }
+        }
+    }
 
     /// Records AX calls against a window that may clamp, reject, or not answer.
     #[derive(Default)]
