@@ -644,18 +644,21 @@ impl CameraAnimation {
             && self.windows.iter().all(|window| {
                 !window.fixed && window.parent_offset.is_none() && window.motion.is_none()
             });
-        if strip_eligible && in_motion && self.strip_gate_epoch == 0 {
+        let resize_gate_eligible =
+            self.preview.is_some() && !self.drag_active && self.resize_backing.is_some();
+        let gate_eligible = strip_eligible || resize_gate_eligible;
+        if gate_eligible && in_motion && self.strip_gate_epoch == 0 {
             if let Some(preview) = self.preview.as_ref().filter(|p| p.has_live_observer()) {
                 self.strip_gate_epoch = preview.begin_strip_epoch();
                 self.strip_gate_started = Some(Instant::now());
             }
         }
-        let strip_epoch = if strip_eligible {
+        let strip_epoch = if gate_eligible {
             self.strip_gate_epoch
         } else {
             0
         };
-        let defer_native = strip_eligible
+        let defer_native = gate_eligible
             && in_motion
             && strip_epoch != 0
             && self.preview.as_ref().is_some_and(|p| !p.is_strip_acked(strip_epoch))
@@ -672,8 +675,12 @@ impl CameraAnimation {
                             return None;
                         }
                         let wsid = window.wsid?;
-                        let frame =
+                        let mut frame =
                             self.presentation.logical_frame_at_offset(window.to, scale, offset);
+                        if let Some(spring) = window.motion {
+                            let (residual, mut velocity) = spring.sample(progress, self.duration);
+                            frame = positive_size(add_frame(frame, residual), &mut velocity);
+                        }
                         let mut slice = preview_slice(
                             window.wid,
                             wsid,
@@ -683,8 +690,11 @@ impl CameraAnimation {
                             scale,
                             true,
                         )?;
-                        slice.strip_eligible = true;
+                        slice.strip_eligible = strip_eligible;
                         slice.strip_epoch = strip_epoch;
+                        if let Some(backing) = &self.resize_backing {
+                            slice.backing = backing.get(&window.wid).copied();
+                        }
                         Some(slice)
                     })
                     .collect();
@@ -714,9 +724,9 @@ impl CameraAnimation {
             self.preview.as_ref().map(|_| &mut slices),
         );
         if let Some(preview) = &self.preview {
-            if strip_eligible {
+            if gate_eligible {
                 for slice in &mut slices {
-                    slice.strip_eligible = true;
+                    slice.strip_eligible = strip_eligible;
                     slice.strip_epoch = strip_epoch;
                 }
             }
@@ -5617,5 +5627,55 @@ mod tests {
         let slices = scene.get(&camera.identity.space).unwrap();
         assert_eq!(slices.len(), 2);
         assert!(slices.iter().all(|s| s.strip_eligible && s.in_motion));
+    }
+
+    #[test]
+    fn right_anchored_resize_defers_native_writes_until_underlay_gate_is_acked() {
+        let (handle, mut rx) = AppThreadHandle::channel();
+        let screen = rect(0., 0., 1000., 800.);
+        let left = rect(0., 0., 500., 800.);
+        let right = rect(500., 0., 500., 800.);
+        let shifted = rect(-500., 0., 500., 800.);
+        let (publisher, observer) = crate::actor::scrolling_preview::channel();
+        observer.gate().set_observer_active(true);
+
+        let mut camera = motion_camera(&handle, right, screen);
+        camera.bound = ScrollingDisplayBounds::for_screen(screen, &[screen]);
+        camera.preview = Some(publisher);
+        camera.windows = [(left, shifted), (right, screen)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (from, to))| {
+                let mut w = motion_camera(&handle, from, to).windows.pop().unwrap();
+                w.wid = WindowId::new(2, i as u32 + 1);
+                w.wsid = Some(WindowServerId::new(i as u32 + 1));
+                w
+            })
+            .collect();
+        camera.replace(None);
+
+        // First sample publishes resize backing with a live gate epoch and defers native writes.
+        camera.sample(camera.geometry_started + Duration::from_millis(2));
+        assert!(camera.strip_gate_deferred);
+        assert!(
+            rx.try_recv().is_err(),
+            "native resize must wait for underlay commit"
+        );
+        let scene = observer.snapshot();
+        let slices = scene.get(&camera.identity.space).unwrap();
+        assert_eq!(slices.len(), 2);
+        assert!(slices.iter().all(|s| !s.strip_eligible && s.strip_epoch > 0));
+        assert_eq!(slices[0].backing, Some(Backing::whole(left)));
+        assert_eq!(slices[1].backing, Some(Backing { frame: screen, crop: right }));
+
+        // Once the main thread flushes the underlay and acks the epoch, native writes resume.
+        let epoch = slices[0].strip_epoch;
+        observer.gate().ack(epoch);
+        camera.sample(camera.geometry_started + Duration::from_millis(4));
+        assert!(!camera.strip_gate_deferred);
+        assert!(
+            matches!(rx.try_recv(), Ok((_, Request::InteractiveFramesPending(_)))),
+            "native resize must proceed after underlay gate ack"
+        );
     }
 }

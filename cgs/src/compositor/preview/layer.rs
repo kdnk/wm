@@ -1,3 +1,4 @@
+// Modified by kdnk for wm on 2026-12-07. Original attribution is preserved in LICENSE.
 use std::sync::Arc;
 
 use block2::RcBlock;
@@ -77,11 +78,7 @@ impl PreviewLayer {
                 &*((&*surface as *const objc2_io_surface::IOSurfaceRef).cast()),
             ));
         }
-        let [x, y, width, height] = frame.uv;
-        let crop = objc2_core_foundation::CGRect::new(
-            objc2_core_foundation::CGPoint::new(x as f64, y as f64),
-            objc2_core_foundation::CGSize::new(width as f64, height as f64),
-        );
+        let crop = contents_rect_for_uv(frame.uv, self.layer.contentsAreFlipped());
         if self.layer.contentsRect() != crop {
             self.layer.setContentsRect(crop);
         }
@@ -110,5 +107,35 @@ impl Drop for PreviewLayer {
     fn drop(&mut self) {
         self.clear();
         self.layer.removeFromSuperlayer();
+    }
+}
+
+fn contents_rect_for_uv(uv: [f32; 4], contents_flipped: bool) -> objc2_core_foundation::CGRect {
+    let [x, y, width, height] = uv;
+    let y = if contents_flipped {
+        y as f64
+    } else {
+        1.0 - (y as f64 + height as f64)
+    };
+    objc2_core_foundation::CGRect::new(
+        objc2_core_foundation::CGPoint::new(x as f64, y),
+        objc2_core_foundation::CGSize::new(width as f64, height as f64),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contents_rect_for_uv;
+
+    #[test]
+    fn contents_rect_flips_top_left_uv_for_unflipped_layers() {
+        let uv = [0.0, 0.0, 1.0, 0.5];
+        let flipped = contents_rect_for_uv(uv, true);
+        assert_eq!(flipped.origin.y, 0.0);
+        assert_eq!(flipped.size.height, 0.5);
+
+        let unflipped = contents_rect_for_uv(uv, false);
+        assert_eq!(unflipped.origin.y, 0.5);
+        assert_eq!(unflipped.size.height, 0.5);
     }
 }

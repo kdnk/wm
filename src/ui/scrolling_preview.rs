@@ -108,6 +108,64 @@ impl Drop for Surface {
     }
 }
 
+fn backing_for_sample(
+    tile: Backing,
+    surface_pixels: (usize, usize),
+    texture_uv: [f32; 4],
+) -> Backing {
+    if tile.crop == tile.frame
+        || (tile.crop.size.height - tile.frame.size.height).abs() > 1.
+        || tile.crop.size.height <= 0.
+    {
+        return tile;
+    }
+    let painted_w = surface_pixels.0 as f64 * f64::from(texture_uv[2]);
+    let painted_h = surface_pixels.1 as f64 * f64::from(texture_uv[3]);
+    if painted_w <= 0. || painted_h <= 0. {
+        return tile;
+    }
+    let captured_width = tile.crop.size.height * (painted_w / painted_h);
+    if captured_width <= tile.crop.size.width + 1. {
+        return Backing::whole(tile.crop);
+    }
+    if (captured_width - tile.frame.size.width).abs() <= 1. {
+        return tile;
+    }
+    let width = captured_width;
+    let frame = if (tile.crop.max().x - tile.frame.max().x).abs() <= 1. {
+        CGRect::new(
+            CGPoint::new(tile.crop.max().x - width, tile.frame.origin.y),
+            CGSize::new(width, tile.frame.size.height),
+        )
+    } else if (tile.crop.min().x - tile.frame.min().x).abs() <= 1. {
+        CGRect::new(
+            CGPoint::new(tile.crop.min().x, tile.frame.origin.y),
+            CGSize::new(width, tile.frame.size.height),
+        )
+    } else {
+        return tile;
+    };
+    Backing { frame, crop: tile.crop }
+}
+
+fn contents_rect(texture_uv: [f32; 4], tile: Backing, contents_flipped: bool) -> CGRect {
+    let [x, y, width, height] = texture_uv.map(f64::from);
+    let mut uv = CGRect::new(
+        CGPoint::new(x, y),
+        objc2_core_foundation::CGSize::new(width, height),
+    );
+    if tile.crop != tile.frame {
+        uv.origin.x += (tile.crop.origin.x - tile.frame.origin.x) / tile.frame.size.width * width;
+        uv.origin.y += (tile.crop.origin.y - tile.frame.origin.y) / tile.frame.size.height * height;
+        uv.size.width *= tile.crop.size.width / tile.frame.size.width;
+        uv.size.height *= tile.crop.size.height / tile.frame.size.height;
+    }
+    if !contents_flipped {
+        uv.origin.y = 1.0 - (uv.origin.y + uv.size.height);
+    }
+    uv
+}
+
 fn present_pixels(
     pixels: &mut PreviewLayer,
     scale: f64,
@@ -120,17 +178,9 @@ fn present_pixels(
     if layer.contentsScale() != scale {
         layer.setContentsScale(scale);
     }
-    let [x, y, width, height] = sample.texture_coordinates().map(f64::from);
-    let mut uv = CGRect::new(
-        CGPoint::new(x, y),
-        objc2_core_foundation::CGSize::new(width, height),
-    );
-    if tile.crop != tile.frame {
-        uv.origin.x += (tile.crop.origin.x - tile.frame.origin.x) / tile.frame.size.width * width;
-        uv.origin.y += (tile.crop.origin.y - tile.frame.origin.y) / tile.frame.size.height * height;
-        uv.size.width *= tile.crop.size.width / tile.frame.size.width;
-        uv.size.height *= tile.crop.size.height / tile.frame.size.height;
-    }
+    let texture_uv = sample.texture_coordinates();
+    let tile = backing_for_sample(tile, sample.surface_pixel_size(), texture_uv);
+    let uv = contents_rect(texture_uv, tile, layer.contentsAreFlipped());
     if layer.contentsRect() != uv {
         layer.setContentsRect(uv);
     }
@@ -255,9 +305,13 @@ impl Source {
         if size_changed || sample_mismatched {
             self.previous_sample_at = None;
             if self.sample.is_some() {
-                self.sample = None;
-                self.sample_native_size = None;
+                // Retain the previous sample so an immediate width toggle still
+                // has an opaque underlay while the foreground strip waits for
+                // the post-resize refresh to arrive.
                 self.since = now;
+                if self.sample_native_size.is_none() {
+                    self.needs_refresh_on_arrival = true;
+                }
                 self.refresh_snapshot_at = Some(now + SIZE_REFRESH_SETTLE);
             } else {
                 // Keep waiting for any in-flight snapshot at the old size so we can
@@ -277,7 +331,11 @@ impl Source {
     }
 
     fn has_fresh_sample_for(&self, native_size: Option<CGSize>) -> bool {
-        if !self.backs_motion || self.sample.is_none() || self.refresh_snapshot_at.is_some() {
+        if !self.backs_motion
+            || self.sample.is_none()
+            || self.refresh_snapshot_at.is_some()
+            || self.needs_refresh_on_arrival
+        {
             return false;
         }
         match (self.sample_native_size, native_size) {
@@ -300,7 +358,15 @@ fn capture_request(slice: &Slice, width_backing_size: &mut Option<CGSize>) -> Pr
     let cropped =
         visible.filter(|tile| tile.crop != tile.frame && slice.in_motion && slice.clip.is_none());
     let size = if let Some(tile) = cropped {
-        *width_backing_size.get_or_insert(tile.crop.size)
+        *width_backing_size.get_or_insert_with(|| {
+            if (slice.frame.size.width - tile.frame.size.width).abs()
+                < (slice.frame.size.width - tile.crop.size.width).abs()
+            {
+                tile.frame.size
+            } else {
+                tile.crop.size
+            }
+        })
     } else {
         *width_backing_size = None;
         slice.frame.size
@@ -703,6 +769,9 @@ impl Previews {
                         underlay.handoff = None;
                         if !underlay.surface.window.isVisible() {
                             underlay.surface.window.orderBack(None);
+                            needs_flush = true;
+                        } else if ack_epoch > 0 {
+                            needs_flush = true;
                         }
                     } else if underlay.surface.window.isVisible() {
                         let now = Instant::now();
@@ -983,5 +1052,84 @@ mod tests {
         assert_eq!(source.refresh_snapshot_at, Some(later + SIZE_REFRESH_SETTLE));
         assert!(source.resize_poll_at.is_none());
         assert!(!source.has_fresh_sample_for(Some(target.size)));
+    }
+
+    #[test]
+    fn contents_rect_flips_padded_top_left_uv_for_unflipped_underlay_layers() {
+        let wide = CGRect::new(CGPoint::new(0., 31.), CGSize::new(1920., 1049.));
+        let right_half = CGRect::new(CGPoint::new(960., 31.), CGSize::new(960., 1049.));
+        let backing = Backing { frame: wide, crop: right_half };
+        // Aspect-fit snapshot of a wide window in a half-width buffer leaves bottom transparent padding.
+        let padded_uv = [0.0, 0.0, 1.0, 0.5];
+
+        let unflipped = contents_rect(padded_uv, backing, false);
+        assert_eq!(
+            unflipped,
+            CGRect::new(CGPoint::new(0.5, 0.5), CGSize::new(0.5, 0.5))
+        );
+
+        let flipped = contents_rect(padded_uv, backing, true);
+        assert_eq!(
+            flipped,
+            CGRect::new(CGPoint::new(0.5, 0.0), CGSize::new(0.5, 0.5))
+        );
+    }
+
+    #[test]
+    fn backing_for_sample_aligns_cropped_resize_backing_without_stretching() {
+        let wide = CGRect::new(CGPoint::new(0., 31.), CGSize::new(1920., 1049.));
+        let right_half = CGRect::new(CGPoint::new(960., 31.), CGSize::new(960., 1049.));
+        let right_backing = Backing { frame: wide, crop: right_half };
+
+        // Growing from 50% -> 100% starts with a 960x1049 snapshot: keep it 1:1 instead of stretching 2x.
+        let grow = backing_for_sample(right_backing, (1920, 2098), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(grow, Backing::whole(right_half));
+
+        // Shrinking from 100% -> 50% starts with a 1920x1049 snapshot: crop its right half 1:1.
+        let shrink = backing_for_sample(right_backing, (3840, 2098), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(shrink, right_backing);
+
+        // Mid-shrink aspect-fitted snapshot (e.g. 1536pt wide in a 960pt buffer -> uv_h = 960/1536 = 0.625).
+        let mid_shrink = backing_for_sample(right_backing, (1920, 2098), [0.0, 0.0, 1.0, 0.625]);
+        assert!((mid_shrink.frame.origin.x - (1920. - 1536.)).abs() < 1e-6);
+        assert!((mid_shrink.frame.size.width - 1536.).abs() < 1e-6);
+        assert_eq!(mid_shrink.crop, right_half);
+
+        // Left-anchored grow keeps the narrow 50% snapshot 1:1 on the left.
+        let left_half = CGRect::new(CGPoint::new(0., 31.), CGSize::new(960., 1049.));
+        let left_backing = Backing { frame: wide, crop: left_half };
+        assert_eq!(
+            backing_for_sample(left_backing, (1920, 2098), [0.0, 0.0, 1.0, 1.0]),
+            Backing::whole(left_half)
+        );
+    }
+
+    #[test]
+    fn shrinking_width_toggle_pins_wide_snapshot_resolution() {
+        let wide = CGRect::new(CGPoint::ZERO, CGSize::new(1920., 1049.));
+        let narrow = CGRect::new(CGPoint::new(960., 0.), CGSize::new(960., 1049.));
+        let mut slice = Slice {
+            wid: WindowId::new(1, 1),
+            wsid: WindowServerId::new(1),
+            display: 1,
+            screen: wide,
+            frame: wide,
+            backing: Some(Backing { frame: wide, crop: narrow }),
+            clip: None,
+            scale: 2.,
+            in_motion: true,
+            strip_eligible: false,
+            strip_epoch: 0,
+        };
+        let mut backing_size = None;
+        let shrink = capture_request(&slice, &mut backing_size);
+        assert_eq!(shrink.mode, CaptureMode::Snapshot);
+        assert_eq!(shrink.resolution, CaptureResolution::Exact {
+            width: 3840,
+            height: 2098
+        });
+        // Subsequent intermediate shrink widths and reversals reuse the same pinned snapshot.
+        slice.frame = CGRect::new(CGPoint::new(500., 0.), CGSize::new(1420., 1049.));
+        assert_eq!(capture_request(&slice, &mut backing_size), shrink);
     }
 }

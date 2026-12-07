@@ -298,7 +298,7 @@ pub(super) struct Frame {
     pub sequence: u64,
     pub display_time: f64,
     pub bytes: usize,
-    dimensions: (usize, usize),
+    pub(super) dimensions: (usize, usize),
     pub(super) native_pixel_size: Option<(usize, usize)>,
     pub(super) received: Instant,
 }

@@ -6,7 +6,7 @@ The source includes the exact capture changes from `tools/rift/cgs-exact-capture
 
 The capture session can also refresh one window's snapshot by WindowServer ID and process ID. wm uses the public ScreenCaptureKit window inventory for scrolling previews. During width changes, a snapshot behind the native windows covers temporary gaps between position and size updates.
 
-Exact snapshots can omit content geometry while the capture buffer still contains transparent padding. The capture session checks the snapshot's alpha along a few rows and columns before presenting the painted bounds.
+Exact snapshots can omit content geometry while the capture buffer still contains transparent padding. The capture session checks the snapshot's alpha along a few rows and columns before presenting the painted bounds. `PreviewLayer` converts top-left capture UVs into bottom-left Core Animation `contentsRect` coordinates when the target layer's contents are unflipped, and `PreviewSurfaceFrame::surface_pixel_size()` exposes the surface dimensions so callers can align cropped resize backings without stretching.
 
 The capture session budgets one output surface for a screenshot and eight for a live stream, including its bootstrap frame, queue, and presentation buffers. Scrolling can prepare several full-resolution tiles while live streams are running, and the open-session retained snapshot cache (`SESSION_FRAME_BYTES`) is sized to 512 MiB so wide Retina workspaces keep all offscreen tiles warm at full resolution during rapid multi-column jumps.
 

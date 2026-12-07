@@ -25,6 +25,7 @@ impl PreviewSurfaceFrame {
     pub fn process_id(&self) -> i32 { self.process_id }
     pub fn received_at(&self) -> Instant { self.frame.received }
     pub fn texture_coordinates(&self) -> [f32; 4] { self.frame.uv }
+    pub fn surface_pixel_size(&self) -> (usize, usize) { self.frame.dimensions }
     pub fn native_pixel_size(&self) -> Option<(usize, usize)> { self.frame.native_pixel_size }
 }
 
