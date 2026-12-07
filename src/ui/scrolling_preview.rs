@@ -17,16 +17,18 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID};
 use objc2_foundation::NSObjectProtocol;
-use objc2_quartz_core::CALayer;
+use objc2_quartz_core::{CALayer, CATransaction};
 use tokio::sync::{Notify, watch};
 
 use crate::actor::app::WindowId;
 use crate::actor::reactor::{Event, Sender};
-use crate::actor::scrolling_preview::{Backing, Scene, Slice};
+use crate::actor::scrolling_preview::{Backing, Scene, Slice, StripGate};
 use crate::sys::geometry::{CGRectExt, IsWithin};
 use crate::sys::screen::{CoordinateConverter, SpaceId};
 use crate::sys::timer::Timer;
 use crate::sys::window_server::{self, WindowServerId};
+
+mod strip;
 
 define_class!(
     #[unsafe(super(NSView))]
@@ -74,10 +76,12 @@ impl Surface {
         window.setCollectionBehavior(
             NSWindowCollectionBehavior::Stationary | NSWindowCollectionBehavior::IgnoresCycle,
         );
+        let root = CALayer::layer();
+        root.setFrame(CGRect::new(CGPoint::ZERO, frame.size));
+        root.setMasksToBounds(true);
+        view.setLayer(Some(&root));
         view.setWantsLayer(true);
         window.setContentView(Some(view));
-        let root = view.layer().expect("layer-backed scrolling preview");
-        root.setMasksToBounds(true);
         Self { window, root }
     }
 
@@ -89,6 +93,10 @@ impl Surface {
     fn set_frame(&self, frame: CGRect) {
         if self.window.frame() != frame {
             self.window.setFrame_display(frame, false);
+        }
+        let local = CGRect::new(CGPoint::ZERO, frame.size);
+        if self.root.frame() != local {
+            self.root.setFrame(local);
         }
     }
 }
@@ -200,9 +208,34 @@ impl Underlay {
     }
 }
 
+const SIZE_TOLERANCE: f64 = 2.;
+const SIZE_POLL_INTERVAL: Duration = Duration::from_millis(40);
+const SIZE_REFRESH_SETTLE: Duration = Duration::from_millis(35);
+const SIZE_POLL_LIMIT: u8 = 15;
+
+pub(super) fn tile_display_frame(
+    slice_frame: CGRect,
+    native_frame: Option<CGRect>,
+    sample_size: Option<CGSize>,
+) -> CGRect {
+    if let (Some(native), Some(captured)) = (native_frame, sample_size)
+        && captured.is_within(SIZE_TOLERANCE, native.size)
+        && !native.size.is_within(SIZE_TOLERANCE, slice_frame.size)
+    {
+        return CGRect::new(CGPoint::new(slice_frame.origin.x, native.origin.y), native.size);
+    }
+    slice_frame
+}
+
 struct Source {
     since: Instant,
     sample: Option<PreviewSurfaceFrame>,
+    sample_native_size: Option<CGSize>,
+    last_native_frame: Option<CGRect>,
+    needs_refresh_on_arrival: bool,
+    refresh_snapshot_at: Option<Instant>,
+    resize_poll_at: Option<Instant>,
+    resize_poll_remaining: u8,
     previous_sample_at: Option<Instant>,
     width_backing_size: Option<CGSize>,
     backs_motion: bool,
@@ -210,10 +243,55 @@ struct Source {
     panel: Option<Panel>,
 }
 
+impl Source {
+    fn sync_native_frame(&mut self, actual: CGRect, target_size: CGSize, now: Instant) {
+        let size_changed = self
+            .last_native_frame
+            .is_some_and(|prev| !prev.size.is_within(SIZE_TOLERANCE, actual.size));
+        self.last_native_frame = Some(actual);
+        let sample_mismatched = self
+            .sample_native_size
+            .is_some_and(|captured| !captured.is_within(SIZE_TOLERANCE, actual.size));
+        if size_changed || sample_mismatched {
+            self.previous_sample_at = None;
+            if self.sample.is_some() {
+                self.sample = None;
+                self.sample_native_size = None;
+                self.since = now;
+                self.refresh_snapshot_at = Some(now + SIZE_REFRESH_SETTLE);
+            } else {
+                // Keep waiting for any in-flight snapshot at the old size so we can
+                // discard it and trigger a fresh capture once it settles in cgs.
+                self.needs_refresh_on_arrival = true;
+                self.refresh_snapshot_at = Some(now + SIZE_REFRESH_SETTLE);
+            }
+        }
+        if !actual.size.is_within(SIZE_TOLERANCE, target_size) {
+            if self.resize_poll_at.is_none() && self.resize_poll_remaining > 0 {
+                self.resize_poll_at = Some(now + SIZE_POLL_INTERVAL);
+            }
+        } else {
+            self.resize_poll_at = None;
+            self.resize_poll_remaining = SIZE_POLL_LIMIT;
+        }
+    }
+
+    fn has_fresh_sample_for(&self, native_size: Option<CGSize>) -> bool {
+        if !self.backs_motion || self.sample.is_none() || self.refresh_snapshot_at.is_some() {
+            return false;
+        }
+        match (self.sample_native_size, native_size) {
+            (Some(captured), Some(actual)) => captured.is_within(SIZE_TOLERANCE, actual),
+            _ => true,
+        }
+    }
+}
+
 struct Previews {
+    strips: strip::Strips,
     captures: PreviewCaptureSession,
     underlays: BTreeMap<SpaceId, Underlay>,
-    recent_samples: VecDeque<(WindowId, WindowServerId, Instant)>,
+    recent_samples: VecDeque<(WindowId, WindowServerId, Instant, Option<CGSize>)>,
     sources: BTreeMap<(SpaceId, WindowId, WindowServerId), Source>,
 }
 
@@ -230,7 +308,15 @@ fn capture_request(slice: &Slice, width_backing_size: &mut Option<CGSize>) -> Pr
     let (mode, priority) = if slice.clip.is_some() {
         (CaptureMode::Live, 2)
     } else if visible.is_none() {
-        (CaptureMode::Snapshot, -1)
+        let distance = (slice.screen.min().x - slice.frame.max().x)
+            .max(slice.frame.min().x - slice.screen.max().x)
+            .max(0.);
+        let priority = if distance <= slice.screen.size.width * 0.5 {
+            -1
+        } else {
+            -2
+        };
+        (CaptureMode::Snapshot, priority)
     } else if cropped.is_some() {
         (CaptureMode::Snapshot, 1)
     } else if slice.in_motion {
@@ -253,42 +339,83 @@ fn capture_request(slice: &Slice, width_backing_size: &mut Option<CGSize>) -> Pr
 
 impl Previews {
     fn set_scene(&mut self, scene: &Scene) -> PreviewResult<()> {
+        let now = Instant::now();
         self.sources.retain(|(space, wid, wsid), source| {
             let keep = scene
                 .get(space)
                 .is_some_and(|slices| slices.iter().any(|s| s.wid == *wid && s.wsid == *wsid));
             if !keep && let Some(sample) = &source.sample {
                 // Keep identities for two eight-source capture sets. cgs owns the pixels.
-                self.recent_samples.retain(|&(w, id, _)| (w, id) != (*wid, *wsid));
+                self.recent_samples.retain(|&(w, id, _, _)| (w, id) != (*wid, *wsid));
                 if self.recent_samples.len() == 16 {
                     self.recent_samples.pop_front();
                 }
-                self.recent_samples.push_back((*wid, *wsid, sample.received_at()));
+                self.recent_samples.push_back((
+                    *wid,
+                    *wsid,
+                    sample.received_at(),
+                    source.sample_native_size,
+                ));
             }
             keep
         });
+        let existing_wsids: Vec<WindowServerId> = scene
+            .iter()
+            .flat_map(|(&space, slices)| {
+                let sources = &self.sources;
+                slices
+                    .iter()
+                    .filter(move |s| sources.contains_key(&(space, s.wid, s.wsid)))
+                    .map(|s| s.wsid)
+            })
+            .collect();
+        let existing_native = if existing_wsids.is_empty() {
+            Vec::new()
+        } else {
+            window_server::get_windows(&existing_wsids)
+        };
         let mut requests = Vec::new();
         for (&space, slices) in scene {
             for slice in slices {
+                let existed = self.sources.contains_key(&(space, slice.wid, slice.wsid));
                 let source =
                     self.sources.entry((space, slice.wid, slice.wsid)).or_insert_with(|| {
                         let window =
                             window_server::WindowIterator::new(&[slice.wsid]).and_then(|iter| {
                                 iter.advance()
                                     .filter(|w| w.pid() == slice.wid.pid)
-                                    .map(|w| (w.alpha(), w.corner_radius()))
+                                    .map(|w| (w.alpha(), w.corner_radius(), w.bounds()))
                             });
+                        let native_frame = window.map(|(_, _, bounds)| bounds);
                         let previous_sample_at = self
                             .recent_samples
                             .iter()
-                            .rfind(|&&(wid, wsid, _)| {
-                                wid == slice.wid && wsid == slice.wsid && window.is_some()
+                            .rfind(|&&(wid, wsid, _, captured_size)| {
+                                wid == slice.wid
+                                    && wsid == slice.wsid
+                                    && native_frame.is_some_and(|actual| {
+                                        captured_size.is_none_or(|s| {
+                                            s.is_within(SIZE_TOLERANCE, actual.size)
+                                        })
+                                    })
                             })
                             .map(|entry| entry.2);
-                        let (alpha, corner_radius) = window.unwrap_or_default();
+                        let (alpha, corner_radius) =
+                            window.map(|(a, r, _)| (a, r)).unwrap_or_default();
+                        let resize_poll_at = native_frame
+                            .filter(|actual| {
+                                !actual.size.is_within(SIZE_TOLERANCE, slice.frame.size)
+                            })
+                            .map(|_| now + SIZE_POLL_INTERVAL);
                         Source {
-                            since: Instant::now(),
+                            since: now,
                             sample: None,
+                            sample_native_size: None,
+                            last_native_frame: native_frame,
+                            needs_refresh_on_arrival: false,
+                            refresh_snapshot_at: None,
+                            resize_poll_at,
+                            resize_poll_remaining: SIZE_POLL_LIMIT,
                             previous_sample_at,
                             width_backing_size: None,
                             backs_motion: alpha >= 1.,
@@ -298,6 +425,15 @@ impl Previews {
                     });
                 let was_resizing = source.width_backing_size.is_some();
                 let request = capture_request(slice, &mut source.width_backing_size);
+                if existed
+                    && source.width_backing_size.is_none()
+                    && let Some(actual) = existing_native
+                        .iter()
+                        .find(|w| w.id == slice.wsid && w.pid == slice.wid.pid)
+                        .map(|w| w.frame)
+                {
+                    source.sync_native_frame(actual, slice.frame.size, now);
+                }
                 if !was_resizing && source.width_backing_size.is_some() && source.backs_motion {
                     self.captures.refresh_snapshot(request.window_id, request.process_id);
                 }
@@ -305,13 +441,87 @@ impl Previews {
             }
         }
         self.underlays.retain(|space, _| scene.contains_key(space));
+        self.strips.retain(scene);
         self.captures.set_sources(&requests)
     }
 
-    fn render(&mut self, scene: &Scene, mtm: MainThreadMarker, tx: &Sender) -> PreviewResult<()> {
+    fn poll_native_sizes(&mut self, scene: &Scene, now: Instant) {
+        let mut due_wsids = Vec::new();
+        for (&space, slices) in scene {
+            for slice in slices {
+                let Some(source) = self.sources.get(&(space, slice.wid, slice.wsid)) else {
+                    continue;
+                };
+                let poll_due = source.resize_poll_at.is_some_and(|at| now >= at);
+                let refresh_due = source.refresh_snapshot_at.is_some_and(|at| now >= at);
+                if (poll_due || refresh_due) && source.width_backing_size.is_none() {
+                    due_wsids.push(slice.wsid);
+                }
+            }
+        }
+        if due_wsids.is_empty() {
+            return;
+        }
+        let native = window_server::get_windows(&due_wsids);
+        for (&space, slices) in scene {
+            for slice in slices {
+                let Some(source) = self.sources.get_mut(&(space, slice.wid, slice.wsid)) else {
+                    continue;
+                };
+                if source.width_backing_size.is_some() {
+                    continue;
+                }
+                let poll_due = source.resize_poll_at.is_some_and(|at| now >= at);
+                let refresh_due = source.refresh_snapshot_at.is_some_and(|at| now >= at);
+                if !poll_due && !refresh_due {
+                    continue;
+                }
+                if poll_due {
+                    source.resize_poll_remaining = source.resize_poll_remaining.saturating_sub(1);
+                    source.resize_poll_at = None;
+                }
+                if let Some(actual) = native
+                    .iter()
+                    .find(|w| w.id == slice.wsid && w.pid == slice.wid.pid)
+                    .map(|w| w.frame)
+                {
+                    source.sync_native_frame(actual, slice.frame.size, now);
+                }
+                if refresh_due && source.refresh_snapshot_at.is_some_and(|at| now >= at) {
+                    source.refresh_snapshot_at = None;
+                    source.since = now;
+                    source.previous_sample_at = None;
+                    if source.backs_motion {
+                        self.captures.refresh_snapshot(slice.wsid.as_u32(), slice.wid.pid);
+                    }
+                }
+            }
+        }
+    }
+
+    fn next_size_deadline(&self) -> Option<Instant> {
+        self.sources
+            .values()
+            .flat_map(|s| [s.resize_poll_at, s.refresh_snapshot_at])
+            .flatten()
+            .min()
+    }
+
+    fn render(
+        &mut self,
+        scene: &Scene,
+        mtm: MainThreadMarker,
+        tx: &Sender,
+        gate: &StripGate,
+        wake: &Arc<Notify>,
+    ) -> PreviewResult<()> {
+        let now = Instant::now();
+        self.poll_native_sizes(scene, now);
         self.captures.pump()?;
         let converter =
             CoordinateConverter::from_height(CGDisplayBounds(CGMainDisplayID()).size.height);
+        let mut needs_flush = false;
+        let mut ack_epoch = 0u64;
         with_disabled_actions(|| {
             for (&space, slices) in scene {
                 let Some(first) = slices.first() else { continue };
@@ -319,11 +529,6 @@ impl Previews {
                     continue;
                 };
                 let moving = slices.iter().any(|s| s.in_motion);
-                if !self.underlays.contains_key(&space)
-                    && let Some(underlay) = Underlay::new(space, screen_frame, mtm)
-                {
-                    self.underlays.insert(space, underlay);
-                }
                 for slice in slices {
                     let source = self.sources.get_mut(&(space, slice.wid, slice.wsid)).unwrap();
                     if let Some(sample) =
@@ -333,17 +538,109 @@ impl Previews {
                                     || Some(sample.received_at()) == source.previous_sample_at)
                         })
                     {
-                        if source.sample.is_none() {
-                            tracing::debug!(
-                                window_id = slice.wsid.as_u32(),
-                                elapsed_ms = source.since.elapsed().as_millis() as u64,
-                                in_motion = slice.in_motion,
-                                reused = sample.received_at() < source.since,
-                                "First scrolling preview sample received"
+                        let is_new = source
+                            .sample
+                            .as_ref()
+                            .is_none_or(|prev| prev.received_at() != sample.received_at());
+                        if is_new {
+                            let live_native = sample.native_pixel_size().map(|(w, h)| {
+                                CGSize::new(w as f64 / slice.scale, h as f64 / slice.scale)
+                            });
+                            let expected_native = source.last_native_frame.map(|f| f.size);
+                            if source.needs_refresh_on_arrival
+                                && live_native.is_none_or(|actual| {
+                                    expected_native.is_some_and(|expected| {
+                                        !actual.is_within(SIZE_TOLERANCE, expected)
+                                    })
+                                })
+                            {
+                                source.needs_refresh_on_arrival = false;
+                                source.since = now;
+                                source.previous_sample_at = None;
+                                source.sample = None;
+                                source.sample_native_size = None;
+                                if source.refresh_snapshot_at.is_none() && source.backs_motion {
+                                    self.captures
+                                        .refresh_snapshot(slice.wsid.as_u32(), slice.wid.pid);
+                                }
+                            } else {
+                                source.needs_refresh_on_arrival = false;
+                                if source.sample.is_none() {
+                                    tracing::debug!(
+                                        window_id = slice.wsid.as_u32(),
+                                        elapsed_ms = source.since.elapsed().as_millis() as u64,
+                                        in_motion = slice.in_motion,
+                                        reused = sample.received_at() < source.since,
+                                        "First scrolling preview sample received"
+                                    );
+                                }
+                                source.sample_native_size = live_native.or(expected_native);
+                                source.sample = Some(sample);
+                            }
+                        }
+                    }
+                }
+                let strip_state =
+                    self.strips.update(space, slices, &mut self.sources, &converter, mtm, tx, wake);
+                needs_flush |= strip_state.needs_flush;
+                ack_epoch = ack_epoch.max(strip_state.ack_epoch);
+                if strip_state.active {
+                    if let Some(underlay) = self.underlays.get_mut(&space) {
+                        if underlay.surface.window.isVisible() {
+                            underlay.surface.window.orderOut(None);
+                        }
+                        underlay.handoff = None;
+                    }
+                    for slice in slices {
+                        let source = self.sources.get_mut(&(space, slice.wid, slice.wsid)).unwrap();
+                        if !strip_state.prepare_clips {
+                            source.panel = None;
+                            continue;
+                        }
+                        let Some(clip) = slice.clip else {
+                            source.panel = None;
+                            continue;
+                        };
+                        let (Some(frame), Some(sample)) =
+                            (converter.convert_rect(clip), &source.sample)
+                        else {
+                            continue;
+                        };
+                        let is_new = source.panel.is_none();
+                        let panel =
+                            source.panel.get_or_insert_with(|| Panel::new(slice, frame, mtm, tx));
+                        panel.surface.set_frame(frame);
+                        present_pixels(
+                            &mut panel.pixels,
+                            slice.scale,
+                            Backing::whole(slice.frame),
+                            clip,
+                            sample,
+                        );
+                        if !panel.pixels.has_frame() {
+                            source.panel = None;
+                            continue;
+                        }
+                        if is_new {
+                            if !panel.surface.join_space(space) {
+                                source.panel = None;
+                                continue;
+                            }
+                            panel.surface.window.orderWindow_relativeTo(
+                                NSWindowOrderingMode::Above,
+                                slice.wsid.as_u32() as isize,
                             );
                         }
-                        source.sample = Some(sample);
                     }
+                    continue;
+                }
+                if !self.underlays.contains_key(&space)
+                    && let Some(underlay) = Underlay::new(space, screen_frame, mtm)
+                {
+                    self.underlays.insert(space, underlay);
+                }
+                for slice in slices {
+                    let source = self.sources.get_mut(&(space, slice.wid, slice.wsid)).unwrap();
                     if let Some(underlay) = self.underlays.get_mut(&space) {
                         if let Some(tile) = slice.backing {
                             if source.backs_motion
@@ -446,11 +743,23 @@ impl Previews {
                 }
             }
         });
+        if needs_flush {
+            CATransaction::flush();
+        }
+        if ack_epoch > 0 {
+            gate.ack(ack_epoch);
+        }
         Ok(())
     }
 }
 
-pub(crate) async fn run(mut scenes: watch::Receiver<Scene>, tx: Sender) {
+pub(crate) async fn run(mut scenes: watch::Receiver<Scene>, gate: Arc<StripGate>, tx: Sender) {
+    struct GateGuard(Arc<StripGate>);
+    impl Drop for GateGuard {
+        fn drop(&mut self) { self.0.set_observer_active(false); }
+    }
+    let _gate_guard = GateGuard(Arc::clone(&gate));
+
     let mtm = MainThreadMarker::new().expect("scrolling previews require the main thread");
     let wake = Arc::new(Notify::new());
     let mut previews = None;
@@ -462,6 +771,7 @@ pub(crate) async fn run(mut scenes: watch::Receiver<Scene>, tx: Sender) {
     loop {
         if scene.values().all(Vec::is_empty) {
             previews = None;
+            gate.set_observer_active(false);
             if waiting_to_retry {
                 retry_timer.set_next_fire(Duration::MAX);
                 waiting_to_retry = false;
@@ -475,6 +785,7 @@ pub(crate) async fn run(mut scenes: watch::Receiver<Scene>, tx: Sender) {
                     PreviewCaptureSession::with_public_discovery(move || pending.notify_one()).map(
                         |captures| {
                             previews.insert(Previews {
+                                strips: strip::Strips::default(),
                                 captures,
                                 sources: BTreeMap::new(),
                                 underlays: BTreeMap::new(),
@@ -485,13 +796,15 @@ pub(crate) async fn run(mut scenes: watch::Receiver<Scene>, tx: Sender) {
                 }
             };
             match active.and_then(|active| {
+                gate.set_observer_active(true);
                 if scene_changed {
                     active.set_scene(&scene)?;
                 }
-                active.render(&scene, mtm, &tx)
+                active.render(&scene, mtm, &tx, &gate, &wake)
             }) {
                 Ok(()) => last_error = None,
                 Err(error) => {
+                    gate.set_observer_active(false);
                     let kind = std::mem::discriminant(&error);
                     if last_error != Some(kind) {
                         match error {
@@ -507,10 +820,16 @@ pub(crate) async fn run(mut scenes: watch::Receiver<Scene>, tx: Sender) {
                     waiting_to_retry = true;
                 }
             }
+        } else {
+            gate.set_observer_active(false);
         }
         let handoff = previews
             .as_ref()
-            .and_then(|p| p.underlays.values().filter_map(|u| u.handoff).min());
+            .and_then(|p| p.underlays.values().filter_map(|u| u.handoff).min())
+            .into_iter()
+            .chain(previews.as_ref().and_then(|p| p.strips.next_check()))
+            .chain(previews.as_ref().and_then(Previews::next_size_deadline))
+            .min();
         scene_changed = tokio::select! {
             _ = async { Timer::sleep(handoff.unwrap().saturating_duration_since(Instant::now())).await }, if handoff.is_some() => false,
             changed = scenes.changed() => {
@@ -538,12 +857,15 @@ mod tests {
         let mut slice = Slice {
             wid: WindowId::new(1, 1),
             wsid: WindowServerId::new(1),
+            display: 1,
             screen: wide,
             frame: narrow,
             backing: Some(Backing { frame: wide, crop: narrow }),
             clip: None,
             scale: 2.,
             in_motion: true,
+            strip_eligible: false,
+            strip_epoch: 0,
         };
         let mut backing_size = None;
         let snapshot = capture_request(&slice, &mut backing_size);
@@ -582,12 +904,15 @@ mod tests {
         let mut tile = Slice {
             wid: WindowId::new(1, 1),
             wsid: WindowServerId::new(1),
+            display: 1,
             screen,
             frame: screen,
             backing: Some(Backing::whole(screen)),
             clip: None,
             scale: 1.,
             in_motion: false,
+            strip_eligible: false,
+            strip_epoch: 0,
         };
         let mut backing_size = None;
         let idle = capture_request(&tile, &mut backing_size);
@@ -611,5 +936,52 @@ mod tests {
         );
         assert!(clipped.priority > moving.priority && moving.priority > idle.priority);
         assert!(idle.priority > outside.priority && outside.priority < 0);
+    }
+
+    #[test]
+    fn tile_display_frame_preserves_shorter_native_height_without_stretching() {
+        let slot = CGRect::new(CGPoint::new(416., 1120.), CGSize::new(973., 1129.));
+        let native = CGRect::new(CGPoint::new(416., 1120.), CGSize::new(973., 713.));
+        let displayed = tile_display_frame(slot, Some(native), Some(native.size));
+        assert_eq!(displayed, native);
+
+        // Moving horizontally keeps the tile's logical x while preserving its actual height.
+        let scrolled = CGRect::new(CGPoint::new(200., 1120.), CGSize::new(973., 1129.));
+        assert_eq!(
+            tile_display_frame(scrolled, Some(native), Some(native.size)),
+            CGRect::new(CGPoint::new(200., 1120.), CGSize::new(973., 713.))
+        );
+
+        // Normal full-height tiles follow the layout slot directly.
+        let full = CGRect::new(CGPoint::new(0., 31.), CGSize::new(768., 1049.));
+        assert_eq!(tile_display_frame(full, Some(full), Some(full.size)), full);
+    }
+
+    #[test]
+    fn source_reschedules_refresh_when_native_size_settles_after_initial_capture() {
+        let now = Instant::now();
+        let initial = CGRect::new(CGPoint::new(100., 100.), CGSize::new(500., 500.));
+        let target = CGRect::new(CGPoint::new(0., 31.), CGSize::new(768., 1049.));
+        let mut source = Source {
+            since: now,
+            sample: None,
+            sample_native_size: Some(initial.size),
+            last_native_frame: Some(initial),
+            needs_refresh_on_arrival: false,
+            refresh_snapshot_at: None,
+            resize_poll_at: Some(now + SIZE_POLL_INTERVAL),
+            resize_poll_remaining: SIZE_POLL_LIMIT,
+            previous_sample_at: None,
+            width_backing_size: None,
+            backs_motion: true,
+            corner_radius: 0.,
+            panel: None,
+        };
+        let later = now + SIZE_POLL_INTERVAL;
+        source.sync_native_frame(target, target.size, later);
+        assert!(source.needs_refresh_on_arrival);
+        assert_eq!(source.refresh_snapshot_at, Some(later + SIZE_REFRESH_SETTLE));
+        assert!(source.resize_poll_at.is_none());
+        assert!(!source.has_fresh_sample_for(Some(target.size)));
     }
 }

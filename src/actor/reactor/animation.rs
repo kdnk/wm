@@ -315,6 +315,8 @@ pub(super) struct PresentedCamera {
     stopped: bool,
 }
 
+const STRIP_GATE_TIMEOUT: Duration = Duration::from_millis(16);
+
 #[derive(Debug)]
 pub struct CameraAnimation {
     pub(super) presentation: ViewportPresentation,
@@ -335,6 +337,10 @@ pub struct CameraAnimation {
     store: WindowTxStore,
     cadence: FrameCadence,
     bound: Option<super::managers::ScrollingDisplayBounds>,
+    drag_active: bool,
+    strip_gate_epoch: u64,
+    strip_gate_started: Option<Instant>,
+    strip_gate_deferred: bool,
 }
 
 #[derive(Debug)]
@@ -365,6 +371,7 @@ enum Sample<'a> {
     Viewport {
         presentation: &'a ViewportPresentation,
         offset: f64,
+        display: u32,
         scale: f64,
         bound: Option<super::managers::ScrollingDisplayBounds>,
         progress: f64,
@@ -412,6 +419,7 @@ impl PresentedWindow {
             Sample::Viewport {
                 presentation,
                 offset,
+                display,
                 scale,
                 bound,
                 progress,
@@ -444,7 +452,9 @@ impl PresentedWindow {
                 if !self.fixed
                     && let (Some(previews), Some(bounds), Some(wsid)) = (previews, bound, self.wsid)
                 {
-                    previews.extend(preview_slice(self.wid, wsid, frame, bounds, scale, in_motion));
+                    previews.extend(preview_slice(
+                        self.wid, wsid, display, frame, bounds, scale, in_motion,
+                    ));
                 }
                 let frame = if self.fixed {
                     frame
@@ -478,6 +488,7 @@ impl PresentedWindow {
 fn preview_slice(
     wid: WindowId,
     wsid: WindowServerId,
+    display: u32,
     frame: CGRect,
     bounds: ScrollingDisplayBounds,
     scale: f64,
@@ -490,12 +501,15 @@ fn preview_slice(
     Some(Slice {
         wid,
         wsid,
+        display,
         screen: bounds.screen,
         frame,
         backing: Some(Backing::whole(frame)),
         clip,
         scale,
         in_motion,
+        strip_eligible: false,
+        strip_epoch: 0,
     })
 }
 
@@ -622,23 +636,90 @@ impl CameraAnimation {
         };
         self.geometry_progress = progress;
         let (offset, camera_velocity) = self.native_viewport_motion(now);
+        let in_motion = ongoing || progress < 1.0;
+        let strip_eligible = self.preview.is_some()
+            && !self.drag_active
+            && self.resize_backing.is_none()
+            && self.windows.len() >= 2
+            && self.windows.iter().all(|window| {
+                !window.fixed && window.parent_offset.is_none() && window.motion.is_none()
+            });
+        if strip_eligible && in_motion && self.strip_gate_epoch == 0 {
+            if let Some(preview) = self.preview.as_ref().filter(|p| p.has_live_observer()) {
+                self.strip_gate_epoch = preview.begin_strip_epoch();
+                self.strip_gate_started = Some(Instant::now());
+            }
+        }
+        let strip_epoch = if strip_eligible {
+            self.strip_gate_epoch
+        } else {
+            0
+        };
+        let defer_native = strip_eligible
+            && in_motion
+            && strip_epoch != 0
+            && self.preview.as_ref().is_some_and(|p| !p.is_strip_acked(strip_epoch))
+            && self
+                .strip_gate_started
+                .is_some_and(|started| started.elapsed() < STRIP_GATE_TIMEOUT);
+        if defer_native {
+            if let (Some(preview), Some(bounds)) = (&self.preview, self.bound) {
+                let slices = self
+                    .windows
+                    .iter()
+                    .filter_map(|window| {
+                        if window.fixed || window.parent_offset.is_some() {
+                            return None;
+                        }
+                        let wsid = window.wsid?;
+                        let frame =
+                            self.presentation.logical_frame_at_offset(window.to, scale, offset);
+                        let mut slice = preview_slice(
+                            window.wid,
+                            wsid,
+                            self.display,
+                            frame,
+                            bounds,
+                            scale,
+                            true,
+                        )?;
+                        slice.strip_eligible = true;
+                        slice.strip_epoch = strip_epoch;
+                        Some(slice)
+                    })
+                    .collect();
+                preview.set(self.identity.space, slices);
+            }
+            self.strip_gate_deferred = true;
+            self.active = true;
+            self.publish_state(now);
+            return;
+        }
+        self.strip_gate_deferred = false;
         let mut slices = Vec::new();
         stage_windows(
             &mut self.windows,
             Sample::Viewport {
                 presentation: &self.presentation,
                 offset,
+                display: self.display,
                 scale,
                 bound: self.bound,
                 progress,
                 duration: self.duration,
                 camera_velocity,
-                in_motion: ongoing || progress < 1.0,
+                in_motion,
             },
             frames,
             self.preview.as_ref().map(|_| &mut slices),
         );
         if let Some(preview) = &self.preview {
+            if strip_eligible {
+                for slice in &mut slices {
+                    slice.strip_eligible = true;
+                    slice.strip_epoch = strip_epoch;
+                }
+            }
             if let Some(backing) = &self.resize_backing {
                 for slice in &mut slices {
                     slice.backing = backing.get(&slice.wid).copied();
@@ -666,6 +747,13 @@ impl CameraAnimation {
             previous = None;
         }
         let previous_cadence = previous.as_ref().map(|old| old.cadence);
+        if let Some(old) = &previous
+            && old.strip_gate_epoch != 0
+        {
+            self.strip_gate_epoch = old.strip_gate_epoch;
+            self.strip_gate_started = old.strip_gate_started;
+            self.strip_gate_deferred = old.strip_gate_deferred;
+        }
         let now = Instant::now();
         let moving_viewport = self.presentation.gesturing()
             || self.presentation.animated()
@@ -1109,7 +1197,9 @@ impl Reactor {
             if !self.previews_visible(space) {
                 return None;
             }
-            let scale = self.space_state.screen_by_space(space)?.backing_scale;
+            let screen = self.space_state.screen_by_space(space)?;
+            let display = screen.id.as_u32();
+            let scale = screen.backing_scale;
             let bounds = scrolling_bounds(self, space)?;
             let workspaces = self.layout_manager.layout_engine.workspaces();
             let (workspace, layout) = workspaces.active_layout_for_space(space)?;
@@ -1118,6 +1208,7 @@ impl Reactor {
             if frames.iter().any(|(_, _, fixed)| *fixed) {
                 return None;
             }
+            let eligible = skip.is_none() && frames.len() >= 2;
             Some(
                 frames
                     .into_iter()
@@ -1126,14 +1217,17 @@ impl Reactor {
                             return None;
                         }
                         let wsid = self.state.windows.window(wid)?.info.sys_id?;
-                        preview_slice(
+                        let mut slice = preview_slice(
                             wid,
                             wsid,
+                            display,
                             presentation.logical_layout_frame(frame),
                             bounds,
                             scale,
                             false,
-                        )
+                        )?;
+                        slice.strip_eligible = eligible;
+                        Some(slice)
                     })
                     .collect(),
             )
@@ -1289,6 +1383,10 @@ impl Reactor {
             store: self.transaction_manager.store.clone(),
             cadence: FrameCadence::new(self.config.settings.animation_fps, now),
             bound,
+            drag_active: skip.is_some(),
+            strip_gate_epoch: 0,
+            strip_gate_started: None,
+            strip_gate_deferred: false,
         };
         let previous_was_absent = previous.is_none();
         if !previous_was_absent {
@@ -1340,7 +1438,11 @@ impl AnimationManager {
             let deadline = displays
                 .values()
                 .filter(|d| d.manager.has_work())
-                .map(|d| d.clock.deadline)
+                .map(|d| {
+                    d.manager
+                        .strip_gate_deadline()
+                        .map_or(d.clock.deadline, |gate| gate.min(d.clock.deadline))
+                })
                 .min();
             let timeout =
                 deadline.map_or(Duration::MAX, |t| t.saturating_duration_since(Instant::now()));
@@ -1397,6 +1499,9 @@ impl AnimationManager {
                                 Message::Camera(c) => {
                                     c.windows.retain(|w| !shared.cancelled.contains(&w.wid));
                                     c.active = !c.windows.is_empty();
+                                    if let Some(preview) = &c.preview {
+                                        preview.register_animation_wake(wake.clone());
+                                    }
                                 }
                                 _ => unreachable!(),
                             }
@@ -1424,6 +1529,9 @@ impl AnimationManager {
                     manager.retire();
                     link.set_paused(true);
                     continue;
+                }
+                if manager.strip_gate_ready() {
+                    clock.request_immediate_sample();
                 }
                 let native = link.latest();
                 if let Some(sample) = clock.sample(now, native) {
@@ -1491,6 +1599,33 @@ impl AnimationManager {
     }
 
     fn has_work(&self) -> bool { self.motions.iter().any(Motion::has_work) }
+
+    fn strip_gate_deadline(&self) -> Option<Instant> {
+        self.motions
+            .iter()
+            .filter_map(|motion| match motion {
+                Motion::Viewport(camera) if camera.strip_gate_deferred => {
+                    camera.strip_gate_started.map(|started| started + STRIP_GATE_TIMEOUT)
+                }
+                _ => None,
+            })
+            .min()
+    }
+
+    fn strip_gate_ready(&self) -> bool {
+        self.motions.iter().any(|motion| match motion {
+            Motion::Viewport(camera) if camera.strip_gate_deferred => {
+                camera
+                    .preview
+                    .as_ref()
+                    .is_none_or(|p| p.is_strip_acked(camera.strip_gate_epoch))
+                    || camera
+                        .strip_gate_started
+                        .is_none_or(|started| started.elapsed() >= STRIP_GATE_TIMEOUT)
+            }
+            _ => false,
+        })
+    }
 
     fn stop_windows(&mut self, windows: &[WindowId]) {
         if !windows.is_empty() {
@@ -2788,6 +2923,7 @@ mod tests {
                 Sample::Viewport {
                     presentation: &camera.presentation,
                     offset,
+                    display: 1,
                     scale: 1.,
                     bound,
                     progress: 1.,
@@ -2881,6 +3017,10 @@ mod tests {
             store: WindowTxStore::new(),
             cadence: FrameCadence::DisplayLinked,
             bound: None,
+            drag_active: false,
+            strip_gate_epoch: 0,
+            strip_gate_started: None,
+            strip_gate_deferred: false,
         }
     }
 
@@ -4352,6 +4492,10 @@ mod tests {
                 store: WindowTxStore::new(),
                 cadence: FrameCadence::DisplayLinked,
                 bound: None,
+                drag_active: false,
+                strip_gate_epoch: 0,
+                strip_gate_started: None,
+                strip_gate_deferred: false,
             }
         };
         let mut control = PresenterControl::default();
@@ -4591,6 +4735,10 @@ mod tests {
             store: store.clone(),
             cadence: FrameCadence::DisplayLinked,
             bound: None,
+            drag_active: false,
+            strip_gate_epoch: 0,
+            strip_gate_started: None,
+            strip_gate_deferred: false,
         };
         manager.handle_message(Message::Camera(Box::new(camera)));
         assert!(transition_state(&manager).is_none());
@@ -5331,5 +5479,143 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn strip_gate_holds_opening_native_writes_until_ack_and_reuses_epoch_on_retarget() {
+        use crate::common::config::ScrollingLayoutSettings;
+        use crate::layout_engine::ScrollingLayoutSystem;
+
+        let screen = rect(0., 0., 1000., 800.);
+        let mut system = ScrollingLayoutSystem::new(&ScrollingLayoutSettings {
+            column_width_ratio: 0.5,
+            preserve_window_sizes: false,
+            ..Default::default()
+        });
+        let layout = system.create_layout();
+        let w1 = WindowId::new(1, 1);
+        let w2 = WindowId::new(2, 1);
+        let w3 = WindowId::new(3, 1);
+        for wid in [w1, w2, w3] {
+            system.add_window_after_selection(layout, wid);
+        }
+        system.prepare_layout(layout, screen, &Default::default(), &Default::default());
+        system.select_window(layout, w1);
+        system.prepare_layout(layout, screen, &Default::default(), &Default::default());
+        system.record_static_strip(layout);
+        system.select_window(layout, w3);
+
+        let (handle, mut rx) = AppThreadHandle::channel();
+        let (publisher, observer) = crate::actor::scrolling_preview::channel();
+        let gate = observer.gate();
+        gate.set_observer_active(true);
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
+        publisher.register_animation_wake(wake_tx);
+
+        let build_camera = |system: &ScrollingLayoutSystem, publisher: &Publisher| {
+            let (presentation, frames) = system.presentation(layout).unwrap();
+            let mut camera = motion_camera(&handle, screen, screen);
+            camera.presentation = presentation;
+            camera.preview = Some(publisher.clone());
+            camera.bound = ScrollingDisplayBounds::for_screen(screen, &[screen]);
+            camera.windows = frames
+                .into_iter()
+                .map(|(wid, frame, _)| {
+                    let mut w = motion_camera(&handle, frame, frame).windows.pop().unwrap();
+                    w.wid = wid;
+                    w.wsid = Some(WindowServerId::new(wid.pid as u32));
+                    w
+                })
+                .collect();
+            camera
+        };
+
+        let mut camera = build_camera(&system, &publisher);
+        camera.replace(None);
+        camera.begin();
+        // Drain BeginWindowAnimation requests.
+        while rx.try_recv().is_ok() {}
+
+        let t0 = Instant::now() + Duration::from_millis(20);
+        camera.sample(t0);
+        // Native frames are deferred while the opening strip scene is published.
+        assert!(
+            rx.try_recv().is_err(),
+            "native frames should wait for opening strip ack"
+        );
+        let scene = observer.snapshot();
+        let slices = scene.get(&camera.identity.space).expect("opening strip scene published");
+        assert!(slices.iter().all(|s| s.strip_eligible && s.in_motion && s.strip_epoch > 0));
+        let epoch = slices[0].strip_epoch;
+
+        // Acking the epoch wakes the animation loop and immediately releases native frames.
+        gate.ack(epoch);
+        assert!(wake_rx.try_recv().is_ok(), "gate ack must wake animation loop");
+        camera.sample(t0 + Duration::from_millis(2));
+        let Ok((_, Request::InteractiveFramesPending(queue))) = rx.try_recv() else {
+            panic!("native frames must flush immediately after gate ack");
+        };
+        let mut flushed = 0;
+        queue.drain_with(|_, _, _, _, _, _, _| flushed += 1);
+        assert_eq!(flushed, 3);
+
+        // Retargeting mid-scroll inherits the already-acked epoch without re-gating.
+        system.select_window(layout, w1);
+        let mut reversed = build_camera(&system, &publisher);
+        reversed.replace(Some(camera));
+        reversed.begin();
+        while rx.try_recv().is_ok() {}
+        reversed.sample(t0 + Duration::from_millis(18));
+        assert!(
+            matches!(rx.try_recv(), Ok((_, Request::InteractiveFramesPending(_)))),
+            "mid-scroll retarget must not re-gate native frames"
+        );
+        let rev_scene = observer.snapshot();
+        let rev_slices = rev_scene.get(&reversed.identity.space).unwrap();
+        assert!(rev_slices.iter().all(|s| s.strip_eligible && s.strip_epoch == epoch));
+    }
+
+    #[test]
+    fn trackpad_gesture_scroll_marks_slices_strip_eligible() {
+        use crate::common::config::ScrollingLayoutSettings;
+        use crate::layout_engine::ScrollingLayoutSystem;
+
+        let screen = rect(0., 0., 1000., 800.);
+        let mut system = ScrollingLayoutSystem::new(&ScrollingLayoutSettings {
+            column_width_ratio: 0.5,
+            preserve_window_sizes: false,
+            ..Default::default()
+        });
+        let layout = system.create_layout();
+        let w1 = WindowId::new(1, 1);
+        let w2 = WindowId::new(2, 1);
+        system.add_window_after_selection(layout, w1);
+        system.add_window_after_selection(layout, w2);
+        system.prepare_layout(layout, screen, &Default::default(), &Default::default());
+        assert!(system.begin_viewport_gesture(layout, Instant::now()));
+        system.update_viewport_gesture(layout, 50., Duration::from_millis(10));
+
+        let (handle, _rx) = AppThreadHandle::channel();
+        let (publisher, observer) = crate::actor::scrolling_preview::channel();
+        let (presentation, frames) = system.presentation(layout).unwrap();
+        let mut camera = motion_camera(&handle, screen, screen);
+        camera.presentation = presentation;
+        camera.preview = Some(publisher);
+        camera.bound = ScrollingDisplayBounds::for_screen(screen, &[screen]);
+        camera.windows = frames
+            .into_iter()
+            .map(|(wid, frame, _)| {
+                let mut w = motion_camera(&handle, frame, frame).windows.pop().unwrap();
+                w.wid = wid;
+                w.wsid = Some(WindowServerId::new(wid.pid as u32));
+                w
+            })
+            .collect();
+
+        camera.sample(Instant::now());
+        let scene = observer.snapshot();
+        let slices = scene.get(&camera.identity.space).unwrap();
+        assert_eq!(slices.len(), 2);
+        assert!(slices.iter().all(|s| s.strip_eligible && s.in_motion));
     }
 }

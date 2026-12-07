@@ -5,6 +5,7 @@
 //! These APIs support reading and writing window states like position and size.
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
@@ -1266,6 +1267,36 @@ struct PendingFrame {
     authority: FrameAuthority,
 }
 
+fn order_horizontal_moves<T>(items: &mut [T], inspect: impl Fn(&T) -> Option<(CGRect, CGRect)>) {
+    let mut direction = Ordering::Equal;
+    for item in items.iter() {
+        let Some((current, target)) = inspect(item) else { return };
+        if !current.size.same_as(target.size) || !current.origin.y.is_within(0.1, target.origin.y) {
+            return;
+        }
+        let movement = target.origin.x.total_cmp(&current.origin.x);
+        if movement != Ordering::Equal {
+            if direction != Ordering::Equal && direction != movement {
+                return;
+            }
+            direction = movement;
+        }
+    }
+    match direction {
+        Ordering::Less => items.sort_unstable_by(|a, b| {
+            let ax = inspect(a).map_or(0., |(_, target)| target.origin.x);
+            let bx = inspect(b).map_or(0., |(_, target)| target.origin.x);
+            ax.total_cmp(&bx)
+        }),
+        Ordering::Greater => items.sort_unstable_by(|a, b| {
+            let ax = inspect(a).map_or(0., |(_, target)| target.origin.x);
+            let bx = inspect(b).map_or(0., |(_, target)| target.origin.x);
+            bx.total_cmp(&ax)
+        }),
+        Ordering::Equal => (),
+    }
+}
+
 /// Some AX bridges (notably Qt's) surface menu elements through window discovery.
 /// They are never valid layout targets, even when they have a WindowServer peer.
 fn is_transient_menu_role(role: Option<&str>) -> bool {
@@ -1497,7 +1528,16 @@ impl State {
         frames: &mut HashMap<WindowId, PendingFrame>,
         eui: &mut BatchEui,
     ) {
-        for (wid, frame) in frames.drain() {
+        let mut pending = Vec::new();
+        if frames.len() > 1 {
+            pending.extend(frames.drain());
+            order_horizontal_moves(&mut pending, |(wid, pending)| {
+                (pending.source == FrameSource::Viewport && !pending.set_size)
+                    .then(|| self.windows.get(wid).map(|w| (w.last_known_frame, pending.frame)))
+                    .flatten()
+            });
+        }
+        for (wid, frame) in pending.into_iter().chain(frames.drain()) {
             if let Err(err) = self.apply_interactive_frame(wid, frame, eui) {
                 warn!(?wid, ?err, "Failed to apply animation frame");
             }
@@ -1736,7 +1776,12 @@ impl State {
                     });
                 });
             }
-            Request::SetWindowFrames(frames, txid, mode, _, _) => {
+            Request::SetWindowFrames(mut frames, txid, mode, _, _) => {
+                if frames.len() > 1 {
+                    order_horizontal_moves(&mut frames, |(wid, desired)| {
+                        self.windows.get(wid).map(|window| (window.last_known_frame, *desired))
+                    });
+                }
                 for (wid, desired) in frames {
                     if !authority.is_current() {
                         break;
@@ -3188,6 +3233,70 @@ mod frame_tests {
     use std::cell::{Cell, RefCell};
 
     use super::*;
+
+    #[test]
+    fn same_app_horizontal_writes_move_leading_windows_first() {
+        for dx in [-80., 80.] {
+            let ids = [
+                WindowId::new(1, 1),
+                WindowId::new(1, 2),
+                WindowId::new(1, 3),
+            ];
+            let start = [0., 100., 200.];
+            let frame = |x| CGRect::new(CGPoint::new(x, 0.), CGSize::new(100., 100.));
+            let mut live = start.map(frame);
+            let mut pending = [0, 1, 2].map(|i| {
+                (ids[i], PendingFrame {
+                    span: Span::none(),
+                    frame: frame(start[i] + dx),
+                    set_size: false,
+                    txid: TransactionId::default(),
+                    source: FrameSource::Viewport,
+                    sequence: 0,
+                    authority: FrameAuthority::default(),
+                })
+            });
+            if dx < 0. {
+                pending.reverse();
+            }
+            order_horizontal_moves(&mut pending, |(wid, item)| {
+                (item.source == FrameSource::Viewport && !item.set_size)
+                    .then(|| ids.iter().position(|id| id == wid).map(|i| (live[i], item.frame)))
+                    .flatten()
+            });
+            for (wid, write) in pending {
+                let i = ids.iter().position(|id| *id == wid).unwrap();
+                live[i] = write.frame;
+                assert!(live.windows(2).all(|pair| pair[0].max().x <= pair[1].min().x));
+            }
+        }
+    }
+
+    #[test]
+    fn same_app_instant_horizontal_shifts_move_leading_windows_first() {
+        for dx in [-120., 120.] {
+            let ids = [
+                WindowId::new(1, 1),
+                WindowId::new(1, 2),
+                WindowId::new(1, 3),
+            ];
+            let start = [0., 100., 200.];
+            let frame = |x| CGRect::new(CGPoint::new(x, 0.), CGSize::new(100., 100.));
+            let mut live = start.map(frame);
+            let mut frames = [0, 1, 2].map(|i| (ids[i], frame(start[i] + dx)));
+            if dx < 0. {
+                frames.reverse();
+            }
+            order_horizontal_moves(&mut frames, |(wid, desired)| {
+                ids.iter().position(|id| id == wid).map(|i| (live[i], *desired))
+            });
+            for (wid, desired) in frames {
+                let i = ids.iter().position(|id| *id == wid).unwrap();
+                live[i] = desired;
+                assert!(live.windows(2).all(|pair| pair[0].max().x <= pair[1].min().x));
+            }
+        }
+    }
 
     /// Records AX calls against a window that may clamp, reject, or not answer.
     #[derive(Default)]
