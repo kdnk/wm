@@ -345,9 +345,9 @@ impl Previews {
                 .get(space)
                 .is_some_and(|slices| slices.iter().any(|s| s.wid == *wid && s.wsid == *wsid));
             if !keep && let Some(sample) = &source.sample {
-                // Keep identities for two eight-source capture sets. cgs owns the pixels.
+                // Keep identities for up to 32 retained capture sources. cgs owns the pixels.
                 self.recent_samples.retain(|&(w, id, _, _)| (w, id) != (*wid, *wsid));
-                if self.recent_samples.len() == 16 {
+                if self.recent_samples.len() == 32 {
                     self.recent_samples.pop_front();
                 }
                 self.recent_samples.push_back((

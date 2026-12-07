@@ -8,7 +8,7 @@ The capture session can also refresh one window's snapshot by WindowServer ID an
 
 Exact snapshots can omit content geometry while the capture buffer still contains transparent padding. The capture session checks the snapshot's alpha along a few rows and columns before presenting the painted bounds.
 
-The capture session budgets one output surface for a screenshot and eight for a live stream, including its bootstrap frame, queue, and presentation buffers. Scrolling can prepare several full-resolution tiles while live streams are running.
+The capture session budgets one output surface for a screenshot and eight for a live stream, including its bootstrap frame, queue, and presentation buffers. Scrolling can prepare several full-resolution tiles while live streams are running, and the open-session retained snapshot cache (`SESSION_FRAME_BYTES`) is sized to 512 MiB so wide Retina workspaces keep all offscreen tiles warm at full resolution during rapid multi-column jumps.
 
 Only the crate manifest, build script, library sources, and license files are included. Manifest entries for omitted upstream native tests and examples are removed. The crate remains excluded from the Rift workspace and is used through a relative path dependency.
 

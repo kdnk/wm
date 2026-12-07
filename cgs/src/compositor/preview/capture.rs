@@ -923,12 +923,12 @@ struct CachedFrame {
 }
 // Owner-thread texture/sample reuse only: never transfer Metal objects across
 // threads. No streams or clocks survive close. Bound the shared closed-session
-// cache independently of the bounded 128 MiB open-session cache.
+// cache independently of the bounded 512 MiB open-session cache.
 thread_local! {
     static REUSABLE: std::cell::RefCell<Vec<CachedFrame>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 const REUSABLE_BYTES: usize = 32 * 1024 * 1024;
-const SESSION_FRAME_BYTES: usize = 128 * 1024 * 1024;
+const SESSION_FRAME_BYTES: usize = 512 * 1024 * 1024;
 fn retain_reusable(frame: &CachedFrame) {
     // Native/oversized buffers are deliberately excluded from this small cache.
     if !frame.reusable || frame.frame.bytes > 4 * 1024 * 1024 {
