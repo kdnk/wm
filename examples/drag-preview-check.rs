@@ -13,7 +13,7 @@ mod preview {
     use std::time::Duration;
 
     use crate::actor::drag::{DropIntent, DropTarget, DropZone};
-    use crate::layout_engine::WindowDropAction;
+    use crate::layout_engine::{Direction, WindowDropAction};
     use crate::sys::screen::SpaceId;
 
     struct Recording(std::process::Child);
@@ -124,6 +124,33 @@ mod preview {
             unsafe { preview.shape.animationForKey(&NSString::from_str("preview.position")) }
                 .is_none()
         );
+        let seam = PreviewTarget {
+            anchor: PreviewAnchor::Front,
+            preview_area: CGRect::new(
+                CGPoint::new(
+                    shifted.preview_area.origin.x - 10.0,
+                    shifted.preview_area.origin.y + 8.0,
+                ),
+                CGSize::new(6.0, shifted.preview_area.size.height - 16.0),
+            ),
+            kind: PreviewKind::Seam,
+        };
+        preview.show_with_appearance(seam, appearance)?;
+        assert_eq!(preview.style, PreviewKind::Seam);
+        assert_eq!(preview.shape.cornerRadius(), SEAM_CORNER_RADIUS);
+        assert_eq!(preview.relative_window, None);
+        if let Some(backdrop) = &preview.backdrop {
+            assert!(backdrop.isHidden());
+        }
+        preview.show_with_appearance(seam, PreviewAppearance {
+            reduce_motion: true,
+            ..appearance
+        })?;
+        assert_eq!(preview.carrier, preview_frame(seam));
+        assert!(preview.motion.is_none());
+        preview.show_with_appearance(shifted, appearance)?;
+        assert_eq!(preview.style, PreviewKind::Stack);
+        assert_eq!(preview.shape.cornerRadius(), PREVIEW_CORNER_RADIUS);
         if let Some(mut recorder) = recorder {
             assert!(recorder.0.wait()?.success(), "preview motion recording failed");
         }
@@ -249,7 +276,40 @@ mod preview {
             });
             assert_eq!(preview.carrier, preview_frame(moved));
             preview.show_with_appearance(target, appearance)?;
-            previews.push((preview, target));
+            let seam_area = CGRect::new(
+                CGPoint::new(area.origin.x - 13.0, area.origin.y + 8.0),
+                CGSize::new(6.0, area.size.height - 16.0),
+            );
+            let seam_target = DropTarget {
+                intent: DropIntent {
+                    window: target.intent.window,
+                    space: SpaceId::new(1),
+                    frame: area,
+                    zone: DropZone::West,
+                    action: WindowDropAction::Insert(Direction::Left),
+                },
+                preview_area: seam_area,
+            };
+            let mut seam_preview = DragPreview::new(seam_target)?;
+            seam_preview.show_with_appearance(seam_target, appearance)?;
+            assert_eq!(seam_preview.style, PreviewKind::Seam);
+            assert_eq!(seam_preview.shape.cornerRadius(), SEAM_CORNER_RADIUS);
+            assert_eq!(seam_preview.card.opacity(), 0.0);
+            assert_eq!(seam_preview.relative_window, None);
+            assert_eq!(seam_preview.carrier, seam_area);
+            assert_eq!(
+                seam_preview.shape.borderWidth(),
+                if appearance.increase_contrast {
+                    2.0
+                } else {
+                    1.0
+                }
+            );
+            if let Some(backdrop) = &seam_preview.backdrop {
+                assert!(backdrop.isHidden());
+            }
+            previews.push((preview, PreviewTarget::from(target)));
+            previews.push((seam_preview, PreviewTarget::from(seam_target)));
             println!("PASS {label}: native appearance and same-target Reduce Motion settlement");
         }
         surface.flush();
@@ -262,7 +322,19 @@ mod preview {
             assert!(result.success(), "native compositor capture failed");
             println!("Captured {}", path.display());
         }
-        let motion_target = previews[0].1;
+        let motion_target = DropTarget {
+            intent: DropIntent {
+                window: crate::actor::app::WindowId::new(
+                    std::process::id() as i32,
+                    background.id(),
+                ),
+                space: SpaceId::new(1),
+                frame: previews[0].1.preview_area,
+                zone: DropZone::Center,
+                action: WindowDropAction::Stack,
+            },
+            preview_area: previews[0].1.preview_area,
+        };
         for (preview, target) in &mut previews {
             preview.hide();
             preview.show(*target)?;

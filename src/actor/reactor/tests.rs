@@ -15266,4 +15266,146 @@ fn managed_nonmodal_dialog_rule_tiles_preferences_and_preserves_raw_guard() {
     assert!(reactor.transient_blocks_mouse_focus());
 }
 
+#[test]
+fn tiled_drag_drop_seam_noop_and_vertical_split_previews() {
+    use crate::actor::drag::{DragMotion, MouseButton, PreviewAnchor, PreviewKind};
+    use crate::common::config::{LayoutMode, LayoutSettings, VirtualWorkspaceSettings};
+
+    let mut layout_settings = LayoutSettings {
+        mode: LayoutMode::Scrolling,
+        ..Default::default()
+    };
+    layout_settings.scrolling.column_width_ratio = 0.3;
+    layout_settings.scrolling.preserve_window_sizes = false;
+    layout_settings.gaps.inner.horizontal = 10.0;
+    layout_settings.gaps.inner.vertical = 10.0;
+
+    let setup = || {
+        let mut reactor = Reactor::new_for_test(LayoutEngine::new(
+            &VirtualWorkspaceSettings::default(),
+            &layout_settings,
+            None,
+        ));
+        reactor.config.settings.layout = layout_settings.clone();
+        reactor.layout_manager.layout_engine.set_layout_settings(&layout_settings);
+        let mut apps = Apps::new();
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1200.0, 800.0));
+        let space = SpaceId::new(1);
+        apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(3));
+        let mut cols: Vec<(WindowId, CGRect)> = [1, 2, 3]
+            .into_iter()
+            .map(|idx| {
+                let wid = WindowId::new(1, idx);
+                (wid, reactor.state.windows.window(wid).unwrap().frame_monotonic)
+            })
+            .collect();
+        cols.sort_by(|lhs, rhs| lhs.1.min().x.total_cmp(&rhs.1.min().x));
+        let [(a, a_frame), (b, b_frame), (c, c_frame)] = [cols[0], cols[1], cols[2]];
+        assert!(
+            a_frame.max().x < b_frame.min().x && b_frame.max().x < c_frame.min().x,
+            "expected three separated columns, got {a_frame:?}, {b_frame:?}, {c_frame:?}"
+        );
+        (
+            apps,
+            reactor,
+            screen,
+            space,
+            (a, b, c),
+            (a_frame, b_frame, c_frame),
+        )
+    };
+
+    let start_drag = |reactor: &mut Reactor, space: SpaceId, wid: WindowId, anchor: CGPoint| {
+        let wsid = reactor.test_window_server_id(wid);
+        reactor.mark_test_window_visible_in_space(wsid, space);
+        window_server::set_window_spaces_override(wsid, Some(vec![space.get()]));
+        window_server::set_window_under_cursor_override(Some(Some(wsid)));
+        reactor.handle_event(Event::ModifierMouseDown {
+            button: MouseButton::Left,
+            point: anchor,
+            window: Some(wsid),
+            action: crate::common::config::MouseAction::Move,
+        });
+        wsid
+    };
+
+    let finish_drag = |reactor: &mut Reactor, wsid: WindowServerId| {
+        reactor.handle_event(Event::MouseUp(MouseButton::Left));
+        window_server::set_window_under_cursor_override(None);
+        window_server::set_window_spaces_override(wsid, None);
+    };
+
+    {
+        let (_, mut reactor, screen, space, (a, b, c), (a_frame, b_frame, _)) = setup();
+        let wsid = start_drag(&mut reactor, space, a, a_frame.mid());
+        reactor.handle_event(Event::DragMotion(DragMotion {
+            point: CGPoint::new(b_frame.min().x + 20.0, b_frame.min().y + 10.0),
+        }));
+        assert!(reactor.drag_manager.actor.preview_target().is_none());
+        assert!(reactor.drag_manager.actor.target().is_none());
+        finish_drag(&mut reactor, wsid);
+        let frames = test_layout(&mut reactor, space, screen);
+        let mut ordered: Vec<(WindowId, f64)> =
+            frames.into_iter().map(|(w, f)| (w, f.min().x)).collect();
+        ordered.sort_by(|lhs, rhs| lhs.1.total_cmp(&rhs.1));
+        assert_eq!(ordered.into_iter().map(|(w, _)| w).collect::<Vec<_>>(), vec![
+            a, b, c
+        ]);
+    }
+
+    {
+        let (_, mut reactor, screen, space, (a, b, c), (a_frame, b_frame, c_frame)) = setup();
+        let wsid = start_drag(&mut reactor, space, a, a_frame.mid());
+        reactor.handle_event(Event::DragMotion(DragMotion {
+            point: CGPoint::new(b_frame.max().x - 10.0, b_frame.min().y + 12.0),
+        }));
+        let b_east_preview = reactor.drag_manager.actor.preview_target().unwrap();
+        assert_eq!(b_east_preview.kind, PreviewKind::Seam);
+        assert_eq!(b_east_preview.anchor, PreviewAnchor::Front);
+
+        reactor.handle_event(Event::DragMotion(DragMotion {
+            point: CGPoint::new(c_frame.min().x + 10.0, c_frame.min().y + 12.0),
+        }));
+        let c_west_preview = reactor.drag_manager.actor.preview_target().unwrap();
+        assert_eq!(c_west_preview.kind, PreviewKind::Seam);
+        assert_eq!(c_west_preview.anchor, PreviewAnchor::Front);
+        assert_eq!(c_west_preview.preview_area, b_east_preview.preview_area);
+        let gap_mid_x = (b_frame.max().x + c_frame.min().x) / 2.0;
+        assert!((c_west_preview.preview_area.mid().x - gap_mid_x).abs() < 1e-6);
+
+        finish_drag(&mut reactor, wsid);
+        let frames = test_layout(&mut reactor, space, screen);
+        let mut ordered: Vec<(WindowId, f64)> =
+            frames.into_iter().map(|(w, f)| (w, f.min().x)).collect();
+        ordered.sort_by(|lhs, rhs| lhs.1.total_cmp(&rhs.1));
+        assert_eq!(ordered.into_iter().map(|(w, _)| w).collect::<Vec<_>>(), vec![
+            b, a, c
+        ]);
+    }
+
+    {
+        let (_, mut reactor, screen, space, (a, b, _), (a_frame, b_frame, _)) = setup();
+        let wsid = start_drag(&mut reactor, space, a, a_frame.mid());
+        reactor.handle_event(Event::DragMotion(DragMotion {
+            point: CGPoint::new(b_frame.mid().x, b_frame.min().y + 12.0),
+        }));
+        let north_preview = reactor.drag_manager.actor.preview_target().unwrap();
+        assert_eq!(north_preview.kind, PreviewKind::Tile);
+        assert_eq!(north_preview.anchor, PreviewAnchor::Window(b));
+        assert_eq!(
+            north_preview.preview_area,
+            CGRect::new(
+                b_frame.origin,
+                CGSize::new(b_frame.size.width, b_frame.size.height / 2.0)
+            )
+        );
+
+        finish_drag(&mut reactor, wsid);
+        let a_after = laid_out_frame(&mut reactor, space, screen, a).unwrap();
+        let b_after = laid_out_frame(&mut reactor, space, screen, b).unwrap();
+        assert!((a_after.min().x - b_after.min().x).abs() < 1e-6);
+        assert!(a_after.max().y < b_after.min().y);
+    }
+}
+
 mod explicit_display_moves;

@@ -5311,38 +5311,47 @@ impl Reactor {
     }
 
     fn resolve_drag_preview(&mut self) {
+        use crate::actor::drag::{PreviewResolution, preview_area_for_intent};
+
         let Some(source) = self.drag_manager.actor.source() else {
             return;
         };
-        while let Some(mut intent) = self.drag_manager.actor.intent() {
+        while let Some(intent) = self.drag_manager.actor.pending_intent() {
             if intent.window == source.window
                 && !matches!(intent.action, crate::layout_engine::WindowDropAction::Move(_))
             {
-                self.drag_manager.actor.set_preview(intent, Some(source.origin_frame));
+                self.drag_manager.actor.set_preview(intent, PreviewResolution::NoOp);
                 break;
             }
-            let preview = loop {
-                let preview = self.space_state.screen_by_space(intent.space).and_then(|screen| {
-                    self.layout_manager.layout_engine.drop_preview_frame(
-                        intent.space,
-                        source.window,
-                        intent.window,
-                        intent.frame,
-                        intent.action,
-                        screen.frame,
-                        screen.display_uuid_opt(),
-                        &self.config.settings.ui.stack_line,
-                    )
-                });
-                let Some(result) = preview else { break None };
-                let action =
-                    result.action(intent.action, self.config.settings.drag_drop.drop_action);
-                if action == intent.action {
-                    break Some(result);
-                }
-                intent.action = action;
+            let resolution = match self.space_state.screen_by_space(intent.space) {
+                Some(screen) => match self.layout_manager.layout_engine.drop_preview_frame(
+                    intent.space,
+                    source.window,
+                    intent.window,
+                    intent.frame,
+                    intent.action,
+                    screen.frame,
+                    screen.display_uuid_opt(),
+                    &self.config.settings.ui.stack_line,
+                ) {
+                    None => PreviewResolution::Unavailable,
+                    Some(result) if result.same_slot => PreviewResolution::NoOp,
+                    Some(result) => {
+                        let area = self.drag_manager.actor.scene().map_or(result.frame, |scene| {
+                            preview_area_for_intent(
+                                scene,
+                                source,
+                                intent,
+                                screen.frame,
+                                result.frame,
+                            )
+                        });
+                        PreviewResolution::Valid(area)
+                    }
+                },
+                None => PreviewResolution::Unavailable,
             };
-            if !self.drag_manager.actor.set_preview(intent, preview.map(|result| result.frame)) {
+            if !self.drag_manager.actor.set_preview(intent, resolution) {
                 break;
             }
         }

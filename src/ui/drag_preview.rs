@@ -16,15 +16,19 @@ use objc2_quartz_core::{
     kCAAnimationLinear,
 };
 
-use crate::actor::drag::{PreviewAnchor, PreviewTarget, preview_frame};
+use crate::actor::drag::{PreviewAnchor, PreviewKind, PreviewTarget, preview_frame};
 use crate::sys::geometry::SameAs;
 use crate::sys::window_server::WindowServerId;
 use crate::ui::motion::{RectSample, RectSpring};
 
 static FILL: LazyLock<Retained<CGColor>> =
-    LazyLock::new(|| CGColor::new_generic_rgb(0.13, 0.62, 1.0, 0.18).into());
+    LazyLock::new(|| CGColor::new_generic_rgb(0.13, 0.56, 1.0, 0.14).into());
 static BORDER: LazyLock<Retained<CGColor>> =
-    LazyLock::new(|| CGColor::new_generic_rgb(0.13, 0.62, 1.0, 0.95).into());
+    LazyLock::new(|| CGColor::new_generic_rgb(0.13, 0.56, 1.0, 0.78).into());
+static SEAM_FILL: LazyLock<Retained<CGColor>> =
+    LazyLock::new(|| CGColor::new_generic_rgb(0.13, 0.56, 1.0, 0.96).into());
+static SEAM_BORDER: LazyLock<Retained<CGColor>> =
+    LazyLock::new(|| CGColor::new_generic_rgb(1.0, 1.0, 1.0, 0.80).into());
 static STACK_FILL: LazyLock<Retained<CGColor>> =
     LazyLock::new(|| CGColor::new_generic_rgb(0.34, 0.64, 1.0, 0.16).into());
 static OPAQUE_FILL: LazyLock<Retained<CGColor>> =
@@ -37,7 +41,8 @@ static OPAQUE_STACK_FILL: LazyLock<Retained<CGColor>> =
     LazyLock::new(|| CGColor::new_generic_rgb(0.56, 0.77, 1.0, 1.0).into());
 
 const PREVIEW_CORNER_RADIUS: f64 = 12.0;
-const PREVIEW_BLUR_RADIUS: f64 = 6.0;
+const SEAM_CORNER_RADIUS: f64 = 3.0;
+const PREVIEW_BLUR_RADIUS: f64 = 8.0;
 const MOTION_DURATION: f64 = 0.12;
 const EXIT_DURATION: f64 = 0.09;
 const KEYFRAME_RATE: f64 = 240.0;
@@ -67,40 +72,61 @@ impl PreviewAppearance {
         }
     }
 
-    fn apply(&self, shape: &CALayer, tint: &CALayer, card: &CALayer, backdrop: Option<&CALayer>) {
-        with_disabled_actions(|| {
-            let border = if self.increase_contrast {
-                &*CONTRAST_BORDER
-            } else {
-                &*BORDER
-            };
-            shape.setBorderColor(Some(border));
-            shape.setBorderWidth(if self.increase_contrast { 3.0 } else { 2.0 });
-            card.setBorderColor(Some(border));
-            card.setBorderWidth(if self.increase_contrast { 2.0 } else { 1.0 });
-            tint.setBackgroundColor(Some(if self.reduce_transparency {
-                &OPAQUE_FILL
-            } else if self.increase_contrast {
-                &CONTRAST_FILL
-            } else {
-                &FILL
-            }));
-            card.setBackgroundColor(Some(if self.reduce_transparency || self.increase_contrast {
-                &OPAQUE_STACK_FILL
-            } else {
-                &STACK_FILL
-            }));
-            if let Some(backdrop) = backdrop {
-                backdrop.setHidden(self.reduce_transparency);
+    fn apply(
+        &self,
+        shape: &CALayer,
+        tint: &CALayer,
+        card: &CALayer,
+        backdrop: Option<&CALayer>,
+        kind: PreviewKind,
+    ) {
+        with_disabled_actions(|| match kind {
+            PreviewKind::Seam => {
+                shape.setCornerRadius(SEAM_CORNER_RADIUS);
+                shape.setBorderColor(Some(&SEAM_BORDER));
+                shape.setBorderWidth(if self.increase_contrast { 2.0 } else { 1.0 });
+                tint.setBackgroundColor(Some(if self.increase_contrast {
+                    &CONTRAST_BORDER
+                } else {
+                    &SEAM_FILL
+                }));
+                card.setOpacity(0.0);
+                if let Some(backdrop) = backdrop {
+                    backdrop.setHidden(true);
+                }
+            }
+            PreviewKind::Tile | PreviewKind::Stack => {
+                let border = if self.increase_contrast {
+                    &*CONTRAST_BORDER
+                } else {
+                    &*BORDER
+                };
+                shape.setCornerRadius(PREVIEW_CORNER_RADIUS);
+                shape.setBorderColor(Some(border));
+                shape.setBorderWidth(if self.increase_contrast { 3.0 } else { 2.0 });
+                card.setBorderColor(Some(border));
+                card.setBorderWidth(if self.increase_contrast { 2.0 } else { 1.0 });
+                tint.setBackgroundColor(Some(if self.reduce_transparency {
+                    &OPAQUE_FILL
+                } else if self.increase_contrast {
+                    &CONTRAST_FILL
+                } else {
+                    &FILL
+                }));
+                card.setBackgroundColor(Some(
+                    if self.reduce_transparency || self.increase_contrast {
+                        &OPAQUE_STACK_FILL
+                    } else {
+                        &STACK_FILL
+                    },
+                ));
+                card.setOpacity(if kind == PreviewKind::Stack { 1.0 } else { 0.0 });
+                if let Some(backdrop) = backdrop {
+                    backdrop.setHidden(self.reduce_transparency);
+                }
             }
         });
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PreviewStyle {
-    Tile,
-    Stack,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,7 +221,7 @@ pub struct DragPreview {
     card: Retained<CALayer>,
     carrier: CGRect,
     frame: CGRect,
-    style: PreviewStyle,
+    style: PreviewKind,
     appearance: PreviewAppearance,
     relative_window: Option<u32>,
     visibility: Visibility,
@@ -210,7 +236,7 @@ impl DragPreview {
         let target = target.into();
         let appearance = PreviewAppearance::current();
         let frame = preview_frame(target);
-        let style = Self::style(target);
+        let style = target.kind;
         let bounds = Self::bounds(frame.size);
         let window = CgsWindow::new_compositor(frame, 0.0)?;
         window.set_alpha(1.0)?;
@@ -235,23 +261,17 @@ impl DragPreview {
             shape.setFrame(bounds);
             shape.setContentsScale(2.0);
             shape.setMasksToBounds(true);
-            shape.setCornerRadius(PREVIEW_CORNER_RADIUS);
             if let Some(backdrop) = &backdrop {
                 backdrop.setFrame(bounds);
                 shape.addSublayer(backdrop);
             }
             tint.setFrame(bounds);
             shape.addSublayer(&tint);
-            card.setOpacity(if style == PreviewStyle::Stack {
-                1.0
-            } else {
-                0.0
-            });
             card.setFrame(Self::card_frame(frame.size));
             card.setCornerRadius(8.0);
             shape.addSublayer(&card);
         });
-        appearance.apply(&shape, &tint, &card, backdrop.as_deref());
+        appearance.apply(&shape, &tint, &card, backdrop.as_deref(), style);
 
         let surface = WindowSurface::new(window.id(), bounds, &stage)?;
         surface.flush();
@@ -286,10 +306,10 @@ impl DragPreview {
     ) -> Result<(), CgsWindowError> {
         let target = target.into();
         let frame = preview_frame(target);
-        let style = Self::style(target);
+        let style = target.kind;
         let relative_window = match target.anchor {
             PreviewAnchor::Window(window) => Some(window.idx.get()),
-            PreviewAnchor::Display(_) => None,
+            PreviewAnchor::Front | PreviewAnchor::Display(_) => None,
         };
         let tracking = self.visibility == Visibility::Tracking;
         let frame_changed = !self.frame.same_as(frame);
@@ -300,15 +320,33 @@ impl DragPreview {
         if !frame_changed && !style_changed && !ordering_changed && !appearance_changed {
             return Ok(());
         }
-        if appearance_changed {
-            appearance.apply(&self.shape, &self.tint, &self.card, self.backdrop.as_deref());
-            self.appearance = appearance;
-        }
         let duration = if appearance.reduce_motion {
             0.0
         } else {
             MOTION_DURATION
         };
+        if style_changed || settle_motion {
+            fade(
+                &self.card,
+                if style == PreviewKind::Stack {
+                    1.0
+                } else {
+                    0.0
+                },
+                duration,
+            );
+            self.style = style;
+        }
+        if appearance_changed || style_changed {
+            appearance.apply(
+                &self.shape,
+                &self.tint,
+                &self.card,
+                self.backdrop.as_deref(),
+                style,
+            );
+            self.appearance = appearance;
+        }
         if frame_changed || !tracking || settle_motion {
             let presented = self.presented_frame();
             let started = CACurrentMediaTime();
@@ -349,18 +387,6 @@ impl DragPreview {
         if ordering_changed {
             self.window.order_above(relative_window)?;
             self.relative_window = relative_window;
-        }
-        if style_changed || settle_motion {
-            fade(
-                &self.card,
-                if style == PreviewStyle::Stack {
-                    1.0
-                } else {
-                    0.0
-                },
-                duration,
-            );
-            self.style = style;
         }
         if !tracking || settle_motion {
             fade(&self.stage, 1.0, duration);
@@ -422,14 +448,6 @@ impl DragPreview {
             .collect::<Vec<_>>();
         prepared.push(PreparedFrame::new(&self.card, &cards, duration));
         prepared
-    }
-
-    fn style(target: PreviewTarget) -> PreviewStyle {
-        if target.stacked {
-            PreviewStyle::Stack
-        } else {
-            PreviewStyle::Tile
-        }
     }
 
     fn bounds(size: CGSize) -> CGRect { CGRect::new(CGPoint::ZERO, size) }
@@ -681,9 +699,11 @@ mod tests {
                     reduce_transparency,
                     reduce_motion: false,
                 };
-                appearance.apply(&shape, &tint, &card, Some(&backdrop));
+                appearance.apply(&shape, &tint, &card, Some(&backdrop), PreviewKind::Stack);
                 assert_eq!(shape.frame(), frame);
+                assert_eq!(shape.cornerRadius(), PREVIEW_CORNER_RADIUS);
                 assert_eq!(backdrop.isHidden(), reduce_transparency);
+                assert_eq!(card.opacity(), 1.0);
                 if reduce_transparency {
                     assert_eq!(CGColor::alpha(tint.backgroundColor().as_deref()), 1.0);
                     assert_eq!(CGColor::alpha(card.backgroundColor().as_deref()), 1.0);
@@ -701,10 +721,51 @@ mod tests {
             reduce_transparency: false,
             reduce_motion: false,
         }
-        .apply(&shape, &tint, &card, Some(&backdrop));
+        .apply(&shape, &tint, &card, Some(&backdrop), PreviewKind::Stack);
         assert!(!backdrop.isHidden());
         assert!(CGColor::alpha(tint.backgroundColor().as_deref()) < 1.0);
         assert_eq!(shape.borderWidth(), 2.0);
         assert_eq!(card.borderWidth(), 1.0);
+    }
+
+    #[test]
+    fn preview_kind_switches_between_seam_tile_and_stack_styles() {
+        let shape = CALayer::layer();
+        let tint = CALayer::layer();
+        let card = CALayer::layer();
+        let backdrop = CALayer::layer();
+        let normal = PreviewAppearance {
+            increase_contrast: false,
+            reduce_transparency: false,
+            reduce_motion: false,
+        };
+
+        normal.apply(&shape, &tint, &card, Some(&backdrop), PreviewKind::Seam);
+        assert_eq!(shape.cornerRadius(), SEAM_CORNER_RADIUS);
+        assert_eq!(shape.borderWidth(), 1.0);
+        assert!(backdrop.isHidden());
+        assert_eq!(card.opacity(), 0.0);
+        assert!((CGColor::alpha(tint.backgroundColor().as_deref()) - 0.96).abs() < 1e-6);
+
+        let contrast = PreviewAppearance {
+            increase_contrast: true,
+            ..normal
+        };
+        contrast.apply(&shape, &tint, &card, Some(&backdrop), PreviewKind::Seam);
+        assert_eq!(shape.borderWidth(), 2.0);
+        assert_eq!(CGColor::alpha(tint.backgroundColor().as_deref()), 1.0);
+        assert!(backdrop.isHidden());
+
+        normal.apply(&shape, &tint, &card, Some(&backdrop), PreviewKind::Tile);
+        assert_eq!(shape.cornerRadius(), PREVIEW_CORNER_RADIUS);
+        assert_eq!(shape.borderWidth(), 2.0);
+        assert!(!backdrop.isHidden());
+        assert_eq!(card.opacity(), 0.0);
+        assert!((CGColor::alpha(tint.backgroundColor().as_deref()) - 0.14).abs() < 1e-6);
+
+        normal.apply(&shape, &tint, &card, Some(&backdrop), PreviewKind::Stack);
+        assert_eq!(shape.cornerRadius(), PREVIEW_CORNER_RADIUS);
+        assert!(!backdrop.isHidden());
+        assert_eq!(card.opacity(), 1.0);
     }
 }

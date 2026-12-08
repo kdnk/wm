@@ -2,7 +2,7 @@
 use objc2_core_foundation::{CGPoint, CGRect};
 
 use crate::actor::app::WindowId;
-use crate::layout_engine::WindowDropAction;
+use crate::layout_engine::{Direction, WindowDropAction};
 use crate::sys::screen::SpaceId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,25 +52,47 @@ pub struct DropTarget {
     pub preview_area: CGRect,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewKind {
+    Seam,
+    Tile,
+    Stack,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct PreviewTarget {
     pub anchor: PreviewAnchor,
     pub preview_area: CGRect,
-    pub stacked: bool,
+    pub kind: PreviewKind,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewAnchor {
     Window(WindowId),
+    Front,
     Display(SpaceId),
 }
 
 impl From<DropTarget> for PreviewTarget {
     fn from(target: DropTarget) -> Self {
+        let (anchor, kind) = match target.intent.action {
+            WindowDropAction::Insert(Direction::Left | Direction::Right) => {
+                (PreviewAnchor::Front, PreviewKind::Seam)
+            }
+            WindowDropAction::Stack => {
+                (PreviewAnchor::Window(target.intent.window), PreviewKind::Stack)
+            }
+            WindowDropAction::Swap
+            | WindowDropAction::Insert(Direction::Up | Direction::Down)
+            | WindowDropAction::Move(_)
+            | WindowDropAction::ConsumeOrExpel(_) => {
+                (PreviewAnchor::Window(target.intent.window), PreviewKind::Tile)
+            }
+        };
         Self {
-            anchor: PreviewAnchor::Window(target.intent.window),
+            anchor,
             preview_area: target.preview_area,
-            stacked: target.intent.action == WindowDropAction::Stack,
+            kind,
         }
     }
 }

@@ -39,20 +39,6 @@ pub(crate) struct DropPreview {
     pub same_slot: bool,
 }
 
-impl DropPreview {
-    pub(crate) fn action(
-        self,
-        action: crate::layout_engine::WindowDropAction,
-        center: crate::common::config::MouseDropAction,
-    ) -> crate::layout_engine::WindowDropAction {
-        if self.same_slot && matches!(action, crate::layout_engine::WindowDropAction::Insert(_)) {
-            center.into()
-        } else {
-            action
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct GroupContainerInfo {
     pub node_id: crate::model::tree::NodeId,
@@ -387,7 +373,15 @@ impl LayoutEngine {
         };
         let gaps = self.layout_settings.gaps.effective_for_display(display_uuid);
         let mut system = self.workspaces[workspace].layout_system.preview_clone()?;
-        let before = system.window_slot(layout, source)?;
+        system.window_slot(layout, source)?;
+        let layout_slots = |system: &LayoutSystemKind| -> Vec<(WindowId, Option<Vec<usize>>)> {
+            system
+                .all_windows_in_layout(layout)
+                .into_iter()
+                .map(|window| (window, system.window_slot(layout, window)))
+                .collect()
+        };
+        let before = layout_slots(&system);
         system.apply_window_drop(layout, source, target, action).then_some(())?;
         system.prepare_layout(layout, screen, &self.window_layout_constraints, &gaps);
         let frame = system
@@ -401,9 +395,10 @@ impl LayoutEngine {
             )
             .into_iter()
             .find_map(|(window, frame)| (window == source).then_some(frame))?;
+        system.window_slot(layout, source)?;
         Some(DropPreview {
             frame,
-            same_slot: system.window_slot(layout, source)? == before,
+            same_slot: layout_slots(&system) == before,
         })
     }
 

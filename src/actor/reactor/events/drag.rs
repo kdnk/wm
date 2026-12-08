@@ -222,7 +222,9 @@ mod tests {
 
     use super::*;
     use crate::actor::app::WindowId;
-    use crate::actor::drag::{DragMotion, DragScene, DragSceneTarget, DragSource, MouseButton};
+    use crate::actor::drag::{
+        DragMotion, DragScene, DragSceneTarget, DragSource, MouseButton, PreviewResolution,
+    };
     use crate::actor::reactor::testing::{make_windows, test_context};
 
     fn drop_outcome(target_exists: bool) -> EventOutcome {
@@ -265,7 +267,10 @@ mod tests {
             ),
         });
         let intent = reactor.drag_manager.actor.intent().unwrap();
-        reactor.drag_manager.actor.set_preview(intent, Some(target_frame));
+        reactor
+            .drag_manager
+            .actor
+            .set_preview(intent, PreviewResolution::Valid(target_frame));
         assert_eq!(
             reactor.drag_manager.actor.target().unwrap().intent.window,
             target

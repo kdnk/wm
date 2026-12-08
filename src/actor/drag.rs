@@ -7,19 +7,31 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 
 use crate::actor::app::WindowId;
 use crate::common::config::{DragDropSettings, MouseAction, MouseDropAction};
 use crate::layout_engine::{Direction, WindowDropAction};
 pub use crate::model::drag::{
     DragCancel, DragCommit, DragKind, DragScene, DragSceneTarget, DragSource, DropIntent,
-    DropTarget, DropZone, PreviewAnchor, PreviewTarget, TransferPreview,
+    DropTarget, DropZone, PreviewAnchor, PreviewKind, PreviewTarget, TransferPreview,
 };
 use crate::sys::geometry::SameAs;
 use crate::sys::screen::SpaceId;
 
 const HYSTERESIS_POINTS: f64 = 8.0;
+const SEAM_WIDTH: f64 = 6.0;
+const SEAM_VERTICAL_INSET: f64 = 8.0;
+const SEAM_EDGE_MARGIN: f64 = 2.0;
+const SEAM_MAX_GAP: f64 = 64.0;
+const COLUMN_TOLERANCE: f64 = 2.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PreviewResolution {
+    Valid(CGRect),
+    NoOp,
+    Unavailable,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MouseButton {
@@ -79,22 +91,30 @@ enum TargetState {
     #[default]
     None,
     Candidate(DropIntent),
+    NoOp(DropIntent),
     Validated(DropTarget),
 }
 
 impl TargetState {
     fn intent(self) -> Option<DropIntent> {
         match self {
-            Self::Candidate(intent) => Some(intent),
+            Self::Candidate(intent) | Self::NoOp(intent) => Some(intent),
             Self::Validated(target) => Some(target.intent),
             Self::None => None,
+        }
+    }
+
+    fn pending_intent(self) -> Option<DropIntent> {
+        match self {
+            Self::Candidate(intent) => Some(intent),
+            Self::None | Self::NoOp(_) | Self::Validated(_) => None,
         }
     }
 
     fn validated(self) -> Option<DropTarget> {
         match self {
             Self::Validated(target) => Some(target),
-            Self::None | Self::Candidate(_) => None,
+            Self::None | Self::Candidate(_) | Self::NoOp(_) => None,
         }
     }
 }
@@ -187,25 +207,12 @@ impl DragActor {
             return Some(PreviewTarget {
                 anchor: PreviewAnchor::Display(transfer.space),
                 preview_area: transfer.frame?,
-                stacked: false,
+                kind: PreviewKind::Tile,
             });
         }
-        if let Some(target) = session.target.validated() {
-            return (session.source.tiled || target.intent.action == WindowDropAction::Stack)
-                .then(|| target.into());
-        }
-        if !session.source.tiled
-            || !matches!(session.target, TargetState::None)
-            || !contains(session.source.origin_frame, session.pointer, 0.0)
-        {
-            return None;
-        }
-        session.source.current_space?;
-        Some(PreviewTarget {
-            anchor: PreviewAnchor::Window(session.source.window),
-            preview_area: session.source.origin_frame,
-            stacked: false,
-        })
+        let target = session.target.validated()?;
+        (session.source.tiled || target.intent.action == WindowDropAction::Stack)
+            .then(|| target.into())
     }
 
     pub fn pointer(&self) -> Option<CGPoint> { Some(self.session()?.pointer) }
@@ -222,6 +229,10 @@ impl DragActor {
     }
 
     pub fn intent(&self) -> Option<DropIntent> { self.session()?.target.intent() }
+
+    pub fn pending_intent(&self) -> Option<DropIntent> { self.session()?.target.pending_intent() }
+
+    pub fn scene(&self) -> Option<&DragScene> { Some(&self.session()?.scene) }
 
     pub fn kind(&self) -> Option<DragKind> { self.session().map(|session| session.kind) }
 
@@ -269,7 +280,7 @@ impl DragActor {
         }
     }
 
-    pub fn set_preview(&mut self, intent: DropIntent, preview_area: Option<CGRect>) -> bool {
+    pub fn set_preview(&mut self, intent: DropIntent, resolution: PreviewResolution) -> bool {
         let State::Dragging(session) = &mut self.state else {
             return false;
         };
@@ -283,25 +294,36 @@ impl DragActor {
         if intent.window == session.source.window
             && !matches!(intent.action, WindowDropAction::Move(_))
         {
+            if matches!(resolution, PreviewResolution::NoOp) {
+                session.target = TargetState::NoOp(intent);
+            }
             return false;
         }
-        if let Some(preview_area) = preview_area {
-            session.target = TargetState::Validated(DropTarget { intent, preview_area });
-            return false;
+        match resolution {
+            PreviewResolution::Valid(preview_area) => {
+                session.target = TargetState::Validated(DropTarget { intent, preview_area });
+                false
+            }
+            PreviewResolution::NoOp => {
+                session.target = TargetState::NoOp(intent);
+                false
+            }
+            PreviewResolution::Unavailable => {
+                session.unavailable.push((intent.window, intent.zone, intent.action));
+                let next = hit_test_available(
+                    &session.scene,
+                    session.pointer,
+                    self.settings.drop_zone_fraction,
+                    self.settings.drop_action,
+                    None,
+                    &session.unavailable,
+                    Some(session.source),
+                    None,
+                );
+                session.target = next.map_or(TargetState::None, TargetState::Candidate);
+                !matches!(session.target, TargetState::None)
+            }
         }
-        session.unavailable.push((intent.window, intent.zone, intent.action));
-        let next = hit_test_available(
-            &session.scene,
-            session.pointer,
-            self.settings.drop_zone_fraction,
-            self.settings.drop_action,
-            None,
-            &session.unavailable,
-            Some(session.source),
-            None,
-        );
-        session.target = next.map_or(TargetState::None, TargetState::Candidate);
-        !matches!(session.target, TargetState::None)
     }
 
     pub fn update_config(&mut self, settings: DragDropSettings) {
@@ -452,8 +474,6 @@ impl DragActor {
         let State::Dragging(session) = &mut self.state else {
             return false;
         };
-        let home_preview_changed = contains(session.source.origin_frame, session.pointer, 0.0)
-            != contains(session.source.origin_frame, motion.point, 0.0);
         session.pointer = motion.point;
         if session.kind == DragKind::ModifierMove {
             let dx = motion.point.x - session.anchor_point.x;
@@ -491,7 +511,7 @@ impl DragActor {
         if changed {
             session.target = next.map_or(TargetState::None, TargetState::Candidate);
         }
-        changed || home_preview_changed
+        changed
     }
 
     pub fn interactive_update(&mut self) -> Option<(WindowId, CGRect)> {
@@ -582,20 +602,20 @@ pub fn classify_zone(frame: CGRect, point: CGPoint, fraction: f64) -> Option<Dro
     let right = 1.0 - left;
     let top = (point.y - frame.origin.y) / frame.size.height;
     let bottom = 1.0 - top;
-    if left >= fraction && right >= fraction && top >= fraction && bottom >= fraction {
-        return Some(DropZone::Center);
+    // Full-height horizontal seam bands keep title-bar drags from collapsing into North.
+    if left < fraction && left <= right {
+        return Some(DropZone::West);
     }
-    let mut nearest = (left, DropZone::West);
-    for candidate in [
-        (right, DropZone::East),
-        (top, DropZone::North),
-        (bottom, DropZone::South),
-    ] {
-        if candidate.0 < nearest.0 {
-            nearest = candidate;
-        }
+    if right < fraction {
+        return Some(DropZone::East);
     }
-    Some(nearest.1)
+    if top < fraction && top <= bottom {
+        return Some(DropZone::North);
+    }
+    if bottom < fraction {
+        return Some(DropZone::South);
+    }
+    Some(DropZone::Center)
 }
 
 fn zone_frame(frame: CGRect, zone: DropZone, fraction: f64) -> CGRect {
@@ -603,15 +623,15 @@ fn zone_frame(frame: CGRect, zone: DropZone, fraction: f64) -> CGRect {
         DropZone::Center => (fraction, fraction, 1.0 - 2.0 * fraction, 1.0 - 2.0 * fraction),
         DropZone::West => (0.0, 0.0, fraction, 1.0),
         DropZone::East => (1.0 - fraction, 0.0, fraction, 1.0),
-        DropZone::North => (0.0, 0.0, 1.0, fraction),
-        DropZone::South => (0.0, 1.0 - fraction, 1.0, fraction),
+        DropZone::North => (fraction, 0.0, 1.0 - 2.0 * fraction, fraction),
+        DropZone::South => (fraction, 1.0 - fraction, 1.0 - 2.0 * fraction, fraction),
     };
     CGRect::new(
         CGPoint::new(
             frame.origin.x + frame.size.width * x,
             frame.origin.y + frame.size.height * y,
         ),
-        objc2_core_foundation::CGSize::new(frame.size.width * width, frame.size.height * height),
+        CGSize::new(frame.size.width * width, frame.size.height * height),
     )
 }
 
@@ -793,8 +813,115 @@ fn distance_to_rect_squared(frame: CGRect, point: CGPoint) -> f64 {
     dx * dx + dy * dy
 }
 
+fn same_column(a: CGRect, b: CGRect) -> bool {
+    (a.origin.x - b.origin.x).abs() <= COLUMN_TOLERANCE
+        && (a.size.width - b.size.width).abs() <= COLUMN_TOLERANCE
+}
+
+pub fn preview_area_for_intent(
+    scene: &DragScene,
+    source: DragSource,
+    intent: DropIntent,
+    screen: CGRect,
+    simulated_frame: CGRect,
+) -> CGRect {
+    match intent.action {
+        WindowDropAction::Insert(direction @ (Direction::Left | Direction::Right)) => {
+            let mut col_min_y = intent.frame.origin.y;
+            let mut col_max_y = intent.frame.origin.y + intent.frame.size.height;
+            let source_in_space =
+                (source.origin_space == Some(intent.space)).then_some(source.origin_frame);
+            for rect in scene
+                .targets
+                .iter()
+                .filter(|target| target.space == intent.space)
+                .map(|target| target.frame)
+                .chain(source_in_space)
+            {
+                if same_column(rect, intent.frame) {
+                    col_min_y = col_min_y.min(rect.origin.y);
+                    col_max_y = col_max_y.max(rect.origin.y + rect.size.height);
+                }
+            }
+            let overlaps_column = |rect: CGRect| {
+                rect.origin.y < col_max_y && rect.origin.y + rect.size.height > col_min_y
+            };
+            let seam_x = match direction {
+                Direction::Left => {
+                    let target_x = intent.frame.origin.x;
+                    let neighbor_max_x = scene
+                        .targets
+                        .iter()
+                        .filter(|target| target.space == intent.space)
+                        .map(|target| target.frame)
+                        .filter(|rect| {
+                            !same_column(*rect, intent.frame)
+                                && rect.origin.x + rect.size.width <= target_x + COLUMN_TOLERANCE
+                                && overlaps_column(*rect)
+                        })
+                        .map(|rect| rect.origin.x + rect.size.width)
+                        .max_by(f64::total_cmp);
+                    match neighbor_max_x {
+                        Some(neighbor) if target_x - neighbor <= SEAM_MAX_GAP => {
+                            (neighbor + target_x) / 2.0
+                        }
+                        _ => target_x,
+                    }
+                }
+                Direction::Right => {
+                    let target_max_x = intent.frame.origin.x + intent.frame.size.width;
+                    let neighbor_min_x = scene
+                        .targets
+                        .iter()
+                        .filter(|target| target.space == intent.space)
+                        .map(|target| target.frame)
+                        .filter(|rect| {
+                            !same_column(*rect, intent.frame)
+                                && rect.origin.x >= target_max_x - COLUMN_TOLERANCE
+                                && overlaps_column(*rect)
+                        })
+                        .map(|rect| rect.origin.x)
+                        .min_by(f64::total_cmp);
+                    match neighbor_min_x {
+                        Some(neighbor) if neighbor - target_max_x <= SEAM_MAX_GAP => {
+                            (target_max_x + neighbor) / 2.0
+                        }
+                        _ => target_max_x,
+                    }
+                }
+                Direction::Up | Direction::Down => unreachable!(),
+            };
+            let min_x = screen.origin.x + SEAM_EDGE_MARGIN;
+            let max_x =
+                (screen.origin.x + screen.size.width - SEAM_WIDTH - SEAM_EDGE_MARGIN).max(min_x);
+            let bar_x = (seam_x - SEAM_WIDTH / 2.0).clamp(min_x, max_x);
+            let inset = SEAM_VERTICAL_INSET.min(((col_max_y - col_min_y) / 4.0).max(0.0));
+            let bar_y = col_min_y + inset;
+            let bar_h = (col_max_y - col_min_y - 2.0 * inset).max(0.0);
+            CGRect::new(CGPoint::new(bar_x, bar_y), CGSize::new(SEAM_WIDTH, bar_h))
+        }
+        WindowDropAction::Insert(Direction::Up) => CGRect::new(
+            intent.frame.origin,
+            CGSize::new(intent.frame.size.width, intent.frame.size.height / 2.0),
+        ),
+        WindowDropAction::Insert(Direction::Down) => CGRect::new(
+            CGPoint::new(
+                intent.frame.origin.x,
+                intent.frame.origin.y + intent.frame.size.height / 2.0,
+            ),
+            CGSize::new(intent.frame.size.width, intent.frame.size.height / 2.0),
+        ),
+        WindowDropAction::Swap | WindowDropAction::Stack => intent.frame,
+        WindowDropAction::Move(_) | WindowDropAction::ConsumeOrExpel(_) => simulated_frame,
+    }
+}
+
 pub fn preview_frame(target: impl Into<PreviewTarget>) -> CGRect {
-    let mut frame = target.into().preview_area;
+    let target = target.into();
+    if target.kind == PreviewKind::Seam {
+        return target.preview_area;
+    }
+    let mut frame = target.preview_area;
     frame.origin.x += 4.0;
     frame.origin.y += 4.0;
     frame.size.width = (frame.size.width - 8.0).max(0.0);
@@ -874,6 +1001,10 @@ mod tests {
             ((200., 0.), DropZone::East),
             ((0., 100.), DropZone::West),
             ((200., 100.), DropZone::East),
+            ((40., 4.), DropZone::West),
+            ((160., 4.), DropZone::East),
+            ((40., 96.), DropZone::West),
+            ((160., 96.), DropZone::East),
         ] {
             assert_eq!(
                 classify_zone(rect(), point(coords.0, coords.1), 0.25),
@@ -894,16 +1025,16 @@ mod tests {
             (DropZone::Center, frame(60.0, 45.0, 100.0, 50.0)),
             (DropZone::West, frame(10.0, 20.0, 50.0, 100.0)),
             (DropZone::East, frame(160.0, 20.0, 50.0, 100.0)),
-            (DropZone::North, frame(10.0, 20.0, 200.0, 25.0)),
-            (DropZone::South, frame(10.0, 95.0, 200.0, 25.0)),
+            (DropZone::North, frame(60.0, 20.0, 100.0, 25.0)),
+            (DropZone::South, frame(60.0, 95.0, 100.0, 25.0)),
         ] {
             assert_eq!(zone_frame(target, zone, 0.25), expected);
         }
     }
 
     #[test]
-    fn preview_inset_clamps_small_tiles() {
-        let intent = hit_test(
+    fn preview_inset_clamps_small_tiles_and_keeps_seams_exact() {
+        let center_intent = hit_test(
             &scene(rect()),
             point(100.0, 50.0),
             0.25,
@@ -916,10 +1047,29 @@ mod tests {
             (frame(10.0, 20.0, 6.0, 6.0), frame(14.0, 24.0, 0.0, 0.0)),
         ] {
             assert_eq!(
-                preview_frame(DropTarget { intent, preview_area: area }),
+                preview_frame(DropTarget {
+                    intent: center_intent,
+                    preview_area: area,
+                }),
                 expected
             );
         }
+        let seam_intent = hit_test(
+            &scene(rect()),
+            point(1.0, 50.0),
+            0.25,
+            MouseDropAction::Swap,
+            None,
+        )
+        .unwrap();
+        let seam_bar = frame(197.0, 8.0, 6.0, 84.0);
+        let seam_target = PreviewTarget::from(DropTarget {
+            intent: seam_intent,
+            preview_area: seam_bar,
+        });
+        assert_eq!(seam_target.kind, PreviewKind::Seam);
+        assert_eq!(seam_target.anchor, PreviewAnchor::Front);
+        assert_eq!(preview_frame(seam_target), seam_bar);
     }
 
     #[test]
@@ -949,10 +1099,10 @@ mod tests {
         assert!(motion(&mut actor, 201.0, 50.0));
         let intent = actor.intent().unwrap();
         assert_eq!(intent.action, WindowDropAction::Insert(Direction::Left));
-        actor.set_preview(intent, Some(target_frame));
+        let seam = frame(197.0, 8.0, 6.0, 84.0);
+        actor.set_preview(intent, PreviewResolution::Valid(seam));
         let preview = preview_frame(actor.target().unwrap());
-        assert_eq!(preview.origin, CGPoint::new(204.0, 4.0));
-        assert_eq!(preview.size, CGSize::new(92.0, 92.0));
+        assert_eq!(preview, seam);
         let commit = actor.finish(MouseButton::Left).unwrap();
         assert_eq!(commit.source.window, w(1));
         assert_eq!(commit.target.unwrap().intent.window, w(2));
@@ -974,7 +1124,7 @@ mod tests {
             let intent = actor.intent().unwrap();
             assert_eq!(intent.window, w(1));
             assert_eq!(intent.action, WindowDropAction::Move(direction));
-            actor.set_preview(intent, Some(rect()));
+            actor.set_preview(intent, PreviewResolution::Valid(rect()));
             assert_eq!(
                 actor.finish(MouseButton::Left).unwrap().target.unwrap().intent.action,
                 WindowDropAction::Move(direction)
@@ -1001,14 +1151,13 @@ mod tests {
     }
 
     #[test]
-    fn source_tile_edge_is_preview_only_until_pointer_enters_neighbor() {
+    fn source_tile_shows_no_home_overlay_before_or_after_leaving() {
         let mut drag_scene = scene(frame(200.0, 0.0, 200.0, 100.0));
         drag_scene.source_neighbors[1] = true;
         let mut actor = native(true, rect(), drag_scene.clone());
-        // Home is preview-only; mouse-up has no validated operation to commit.
         motion(&mut actor, 199.0, 50.0);
         assert!(actor.intent().is_none());
-        assert!(actor.preview_target().is_some());
+        assert!(actor.preview_target().is_none());
         assert!(actor.target().is_none());
         assert!(actor.finish(MouseButton::Left).unwrap().target.is_none());
 
@@ -1019,7 +1168,7 @@ mod tests {
             WindowDropAction::Insert(Direction::Left)
         );
         let intent = actor.intent().unwrap();
-        actor.set_preview(intent, Some(rect()));
+        actor.set_preview(intent, PreviewResolution::Valid(rect()));
         assert!(!motion(&mut actor, 225.0, 50.0));
         assert_eq!(
             actor.intent().unwrap().action,
@@ -1027,8 +1176,134 @@ mod tests {
         );
         assert!(motion(&mut actor, 199.0, 50.0));
         assert!(actor.intent().is_none());
-        assert_eq!(actor.preview_target().unwrap().preview_area, rect());
+        assert!(actor.preview_target().is_none());
         assert!(actor.finish(MouseButton::Left).unwrap().target.is_none());
+    }
+
+    #[test]
+    fn noop_resolution_hides_preview_and_avoids_motion_churn() {
+        let mut actor = native(true, rect(), scene(frame(200.0, 0.0, 200.0, 100.0)));
+        assert!(motion(&mut actor, 210.0, 50.0));
+        let intent = actor.pending_intent().unwrap();
+        assert!(!actor.set_preview(intent, PreviewResolution::NoOp));
+        assert!(actor.pending_intent().is_none());
+        assert_eq!(actor.intent(), Some(intent));
+        assert!(actor.target().is_none());
+        assert!(actor.preview_target().is_none());
+        assert!(!motion(&mut actor, 220.0, 50.0));
+        assert!(actor.pending_intent().is_none());
+        assert!(actor.finish(MouseButton::Left).unwrap().target.is_none());
+    }
+
+    #[test]
+    fn preview_area_places_seams_in_column_gaps_and_splits_vertically() {
+        let screen = frame(0.0, 0.0, 1200.0, 800.0);
+        let a = frame(0.0, 0.0, 392.0, 800.0);
+        let b = frame(400.0, 0.0, 392.0, 800.0);
+        let c = frame(800.0, 0.0, 392.0, 800.0);
+        let mut src = source(true);
+        src.origin_frame = a;
+        src.last_frame = a;
+        let drag_scene = scene_with(vec![target(2, b), target(3, c)]);
+        let b_east = DropIntent {
+            window: w(2),
+            space: space(),
+            frame: b,
+            zone: DropZone::East,
+            action: WindowDropAction::Insert(Direction::Right),
+        };
+        let c_west = DropIntent {
+            window: w(3),
+            space: space(),
+            frame: c,
+            zone: DropZone::West,
+            action: WindowDropAction::Insert(Direction::Left),
+        };
+        let expected_gap_seam = frame(793.0, 8.0, 6.0, 784.0);
+        assert_eq!(
+            preview_area_for_intent(&drag_scene, src, b_east, screen, a),
+            expected_gap_seam
+        );
+        assert_eq!(
+            preview_area_for_intent(&drag_scene, src, c_west, screen, a),
+            expected_gap_seam
+        );
+
+        let c_east = DropIntent {
+            window: w(3),
+            space: space(),
+            frame: c,
+            zone: DropZone::East,
+            action: WindowDropAction::Insert(Direction::Right),
+        };
+        assert_eq!(
+            preview_area_for_intent(&drag_scene, src, c_east, screen, a),
+            frame(1189.0, 8.0, 6.0, 784.0)
+        );
+
+        let flush_left = frame(0.0, 0.0, 400.0, 800.0);
+        let flush_west = DropIntent {
+            window: w(2),
+            space: space(),
+            frame: flush_left,
+            zone: DropZone::West,
+            action: WindowDropAction::Insert(Direction::Left),
+        };
+        assert_eq!(
+            preview_area_for_intent(
+                &scene_with(vec![target(2, flush_left)]),
+                src,
+                flush_west,
+                screen,
+                a,
+            ),
+            frame(2.0, 8.0, 6.0, 784.0)
+        );
+
+        let b_north = DropIntent {
+            window: w(2),
+            space: space(),
+            frame: b,
+            zone: DropZone::North,
+            action: WindowDropAction::Insert(Direction::Up),
+        };
+        let b_south = DropIntent {
+            window: w(2),
+            space: space(),
+            frame: b,
+            zone: DropZone::South,
+            action: WindowDropAction::Insert(Direction::Down),
+        };
+        assert_eq!(
+            preview_area_for_intent(&drag_scene, src, b_north, screen, a),
+            frame(400.0, 0.0, 392.0, 400.0)
+        );
+        assert_eq!(
+            preview_area_for_intent(&drag_scene, src, b_south, screen, a),
+            frame(400.0, 400.0, 392.0, 400.0)
+        );
+    }
+
+    #[test]
+    fn seam_bar_spans_full_height_of_stacked_column() {
+        let screen = frame(0.0, 0.0, 1200.0, 800.0);
+        let a = frame(0.0, 0.0, 392.0, 800.0);
+        let b_top = frame(400.0, 0.0, 392.0, 396.0);
+        let b_bottom = frame(400.0, 404.0, 392.0, 396.0);
+        let mut src = source(true);
+        src.origin_frame = a;
+        let drag_scene = scene_with(vec![target(2, b_top), target(3, b_bottom)]);
+        let b_top_east = DropIntent {
+            window: w(2),
+            space: space(),
+            frame: b_top,
+            zone: DropZone::East,
+            action: WindowDropAction::Insert(Direction::Right),
+        };
+        assert_eq!(
+            preview_area_for_intent(&drag_scene, src, b_top_east, screen, a),
+            frame(789.0, 8.0, 6.0, 784.0)
+        );
     }
 
     #[test]
@@ -1047,7 +1322,7 @@ mod tests {
 
             // A rejected preview must terminate the reactor's resolution loop.
             assert!(
-                !actor.set_preview(intent, None),
+                !actor.set_preview(intent, PreviewResolution::Unavailable),
                 "retries rejected {direction:?} move"
             );
             assert!(actor.intent().is_none());
@@ -1060,7 +1335,7 @@ mod tests {
         let mut actor = native(true, rect(), scene(rect()));
         motion(&mut actor, 1.0, 50.0);
         let intent = actor.intent().unwrap();
-        actor.set_preview(intent, None);
+        actor.set_preview(intent, PreviewResolution::Unavailable);
         assert!(actor.target().is_none());
         assert!(actor.finish(MouseButton::Left).unwrap().target.is_none());
     }
@@ -1077,7 +1352,7 @@ mod tests {
         motion(&mut actor, 230.0, 50.0);
         let intent = actor.intent().unwrap();
         assert_eq!(intent.window, nearest);
-        assert!(actor.set_preview(intent, None));
+        assert!(actor.set_preview(intent, PreviewResolution::Unavailable));
         assert_eq!(actor.intent().unwrap().window, fallback);
     }
 
@@ -1108,7 +1383,7 @@ mod tests {
         let mut actor = native(true, rect(), scene(frame(200.0, 0.0, 200.0, 100.0)));
         motion(&mut actor, 201.0, 50.0);
         let intent = actor.intent().unwrap();
-        actor.set_preview(intent, Some(rect()));
+        actor.set_preview(intent, PreviewResolution::Valid(rect()));
         assert!(actor.target().is_some());
 
         let moved = frame(300.0, 0.0, 200.0, 100.0);
@@ -1116,7 +1391,7 @@ mod tests {
         assert!(actor.target().is_none());
         let moved_intent = actor.intent().unwrap();
         assert_eq!(moved_intent.frame, moved);
-        actor.set_preview(moved_intent, Some(moved));
+        actor.set_preview(moved_intent, PreviewResolution::Valid(moved));
         let mut settings = DragDropSettings::default();
         settings.drop_action = MouseDropAction::Stack;
         actor.update_config(settings);
@@ -1138,7 +1413,7 @@ mod tests {
         let mut actor = modifier(MouseAction::Move, true);
         motion(&mut actor, 100.0, 50.0);
         let intent = actor.intent().unwrap();
-        actor.set_preview(intent, Some(rect()));
+        actor.set_preview(intent, PreviewResolution::Valid(rect()));
         assert!(actor.target().is_some());
 
         assert!(actor.update_current_space(Some(destination)));

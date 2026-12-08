@@ -96,29 +96,64 @@ fn move_drop_matches_keyboard_move_without_mutating_preview_source() {
 }
 
 #[test]
-fn same_slot_edges_use_the_configured_center_action() {
-    use crate::common::config::MouseDropAction;
-    use crate::layout_engine::engine::DropPreview;
-
-    let same_slot = DropPreview {
-        frame: screen(),
-        same_slot: true,
+fn drop_preview_marks_same_slot_edge_inserts_and_real_moves() {
+    use crate::common::config::{
+        LayoutMode, LayoutSettings, StackLineSettings, VirtualWorkspaceSettings,
     };
-    let insert = WindowDropAction::Insert(Direction::Right);
-    assert_eq!(
-        same_slot.action(insert, MouseDropAction::Swap),
-        WindowDropAction::Swap
-    );
-    assert_eq!(
-        same_slot.action(insert, MouseDropAction::Stack),
-        WindowDropAction::Stack
-    );
-    assert_eq!(
-        DropPreview {
-            frame: screen(),
-            same_slot: false
-        }
-        .action(insert, MouseDropAction::Swap),
-        insert
-    );
+    use crate::model::WindowStore;
+    use crate::sys::screen::SpaceId;
+
+    let settings = LayoutSettings {
+        mode: LayoutMode::Scrolling,
+        ..Default::default()
+    };
+    let mut engine = LayoutEngine::new(&VirtualWorkspaceSettings::default(), &settings, None);
+    let mut store = WindowStore::default();
+    let space = SpaceId::new(1);
+    let _ = engine.handle_event(&mut store, LayoutEvent::SpaceExposed(space, screen().size));
+    for idx in 1..=3 {
+        let _ = engine.handle_event(&mut store, LayoutEvent::WindowAdded(space, w(idx)));
+    }
+    let stack_line = StackLineSettings::default();
+    let same_slot = engine
+        .drop_preview_frame(
+            space,
+            w(1),
+            w(2),
+            screen(),
+            WindowDropAction::Insert(Direction::Left),
+            screen(),
+            None,
+            &stack_line,
+        )
+        .unwrap();
+    assert!(same_slot.same_slot);
+
+    let real_column_move = engine
+        .drop_preview_frame(
+            space,
+            w(1),
+            w(3),
+            screen(),
+            WindowDropAction::Insert(Direction::Left),
+            screen(),
+            None,
+            &stack_line,
+        )
+        .unwrap();
+    assert!(!real_column_move.same_slot);
+
+    let vertical_split = engine
+        .drop_preview_frame(
+            space,
+            w(1),
+            w(2),
+            screen(),
+            WindowDropAction::Insert(Direction::Up),
+            screen(),
+            None,
+            &stack_line,
+        )
+        .unwrap();
+    assert!(!vertical_split.same_slot);
 }
