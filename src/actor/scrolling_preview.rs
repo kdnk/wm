@@ -37,7 +37,13 @@ pub(crate) struct Slice {
     pub strip_epoch: u64,
 }
 
-pub(crate) type Scene = BTreeMap<SpaceId, Vec<Slice>>;
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SpacePreview {
+    pub tile_windows: Vec<(WindowId, WindowServerId)>,
+    pub slices: Vec<Slice>,
+}
+
+pub(crate) type Scene = BTreeMap<SpaceId, SpacePreview>;
 
 /// Lightweight lock-free handshake between the animation thread and the main-thread
 /// scrolling strip compositor so the strip can order front before displaced native
@@ -116,16 +122,16 @@ impl Publisher {
 
     pub(crate) fn is_strip_acked(&self, epoch: u64) -> bool { self.gate.is_acked(epoch) }
 
-    pub(crate) fn set(&self, space: SpaceId, slices: Vec<Slice>) {
-        if slices.is_empty() {
+    pub(crate) fn set(&self, space: SpaceId, preview: SpacePreview) {
+        if preview.slices.is_empty() {
             self.clear(space);
             return;
         }
         self.tx.send_if_modified(|scene| {
-            if scene.get(&space) == Some(&slices) {
+            if scene.get(&space) == Some(&preview) {
                 return false;
             }
-            scene.insert(space, slices);
+            scene.insert(space, preview);
             true
         });
     }
@@ -137,11 +143,14 @@ impl Publisher {
     pub(crate) fn remove_windows(&self, windows: &[WindowId]) {
         self.tx.send_if_modified(|scene| {
             let mut changed = false;
-            scene.retain(|_, slices| {
-                let before = slices.len();
-                slices.retain(|s| !windows.contains(&s.wid));
-                changed |= before != slices.len();
-                !slices.is_empty()
+            scene.retain(|_, preview| {
+                let slices_before = preview.slices.len();
+                let tiles_before = preview.tile_windows.len();
+                preview.slices.retain(|s| !windows.contains(&s.wid));
+                preview.tile_windows.retain(|(wid, _)| !windows.contains(wid));
+                changed |= slices_before != preview.slices.len()
+                    || tiles_before != preview.tile_windows.len();
+                !preview.slices.is_empty()
             });
             changed
         });

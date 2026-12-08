@@ -22,7 +22,7 @@ use tokio::sync::{Notify, watch};
 
 use crate::actor::app::WindowId;
 use crate::actor::reactor::{Event, Sender};
-use crate::actor::scrolling_preview::{Backing, Scene, Slice, StripGate};
+use crate::actor::scrolling_preview::{Backing, Scene, Slice, SpacePreview, StripGate};
 use crate::sys::geometry::{CGRectExt, IsWithin};
 use crate::sys::screen::{CoordinateConverter, SpaceId};
 use crate::sys::timer::Timer;
@@ -409,7 +409,7 @@ impl Previews {
         self.sources.retain(|(space, wid, wsid), source| {
             let keep = scene
                 .get(space)
-                .is_some_and(|slices| slices.iter().any(|s| s.wid == *wid && s.wsid == *wsid));
+                .is_some_and(|p| p.slices.iter().any(|s| s.wid == *wid && s.wsid == *wsid));
             if !keep && let Some(sample) = &source.sample {
                 // Keep identities for up to 32 retained capture sources. cgs owns the pixels.
                 self.recent_samples.retain(|&(w, id, _, _)| (w, id) != (*wid, *wsid));
@@ -427,9 +427,10 @@ impl Previews {
         });
         let existing_wsids: Vec<WindowServerId> = scene
             .iter()
-            .flat_map(|(&space, slices)| {
+            .flat_map(|(&space, preview)| {
                 let sources = &self.sources;
-                slices
+                preview
+                    .slices
                     .iter()
                     .filter(move |s| sources.contains_key(&(space, s.wid, s.wsid)))
                     .map(|s| s.wsid)
@@ -441,8 +442,8 @@ impl Previews {
             window_server::get_windows(&existing_wsids)
         };
         let mut requests = Vec::new();
-        for (&space, slices) in scene {
-            for slice in slices {
+        for (&space, preview) in scene {
+            for slice in &preview.slices {
                 let existed = self.sources.contains_key(&(space, slice.wid, slice.wsid));
                 let source =
                     self.sources.entry((space, slice.wid, slice.wsid)).or_insert_with(|| {
@@ -513,8 +514,8 @@ impl Previews {
 
     fn poll_native_sizes(&mut self, scene: &Scene, now: Instant) {
         let mut due_wsids = Vec::new();
-        for (&space, slices) in scene {
-            for slice in slices {
+        for (&space, preview) in scene {
+            for slice in &preview.slices {
                 let Some(source) = self.sources.get(&(space, slice.wid, slice.wsid)) else {
                     continue;
                 };
@@ -529,8 +530,8 @@ impl Previews {
             return;
         }
         let native = window_server::get_windows(&due_wsids);
-        for (&space, slices) in scene {
-            for slice in slices {
+        for (&space, preview) in scene {
+            for slice in &preview.slices {
                 let Some(source) = self.sources.get_mut(&(space, slice.wid, slice.wsid)) else {
                     continue;
                 };
@@ -589,7 +590,8 @@ impl Previews {
         let mut needs_flush = false;
         let mut ack_epoch = 0u64;
         with_disabled_actions(|| {
-            for (&space, slices) in scene {
+            for (&space, preview) in scene {
+                let slices = &preview.slices;
                 let Some(first) = slices.first() else { continue };
                 let Some(screen_frame) = converter.convert_rect(first.screen) else {
                     continue;
@@ -646,8 +648,15 @@ impl Previews {
                         }
                     }
                 }
-                let strip_state =
-                    self.strips.update(space, slices, &mut self.sources, &converter, mtm, tx, wake);
+                let strip_state = self.strips.update(
+                    space,
+                    preview,
+                    &mut self.sources,
+                    &converter,
+                    mtm,
+                    tx,
+                    wake,
+                );
                 needs_flush |= strip_state.needs_flush;
                 ack_epoch = ack_epoch.max(strip_state.ack_epoch);
                 if strip_state.active {
@@ -838,7 +847,7 @@ pub(crate) async fn run(mut scenes: watch::Receiver<Scene>, gate: Arc<StripGate>
     let mut scene = scenes.borrow_and_update().clone();
     let mut scene_changed = true;
     loop {
-        if scene.values().all(Vec::is_empty) {
+        if scene.is_empty() {
             previews = None;
             gate.set_observer_active(false);
             if waiting_to_retry {

@@ -11,7 +11,7 @@ use super::TransactionId;
 use crate::actor::app::{AppThreadHandle, FrameMode, FrameSource, Request, WindowId, pid_t};
 use crate::actor::gesture::{Context, Control};
 use crate::actor::reactor::Reactor;
-use crate::actor::scrolling_preview::{Backing, Publisher, Slice};
+use crate::actor::scrolling_preview::{Backing, Publisher, Slice, SpacePreview};
 use crate::common::collections::{HashMap, HashSet};
 use crate::layout_engine::systems::scrolling::{PresentedViewport, ViewportPresentation};
 use crate::layout_engine::{LayoutId, LayoutSystem, LayoutSystemKind, VirtualWorkspaceId};
@@ -698,7 +698,7 @@ impl CameraAnimation {
                         Some(slice)
                     })
                     .collect();
-                preview.set(self.identity.space, slices);
+                self.publish_previews(preview, slices);
             }
             self.strip_gate_deferred = true;
             self.active = true;
@@ -735,10 +735,20 @@ impl CameraAnimation {
                     slice.backing = backing.get(&slice.wid).copied();
                 }
             }
-            preview.set(self.identity.space, slices);
+            self.publish_previews(preview, slices);
         }
         self.active = ongoing || self.windows.iter().any(|window| window.motion.is_some());
         self.publish_state(now);
+    }
+
+    fn publish_previews(&self, preview: &Publisher, slices: Vec<Slice>) {
+        let tile_windows = self
+            .windows
+            .iter()
+            .filter(|window| !window.fixed && window.parent_offset.is_none())
+            .filter_map(|window| Some((window.wid, window.wsid?)))
+            .collect();
+        preview.set(self.identity.space, SpacePreview { tile_windows, slices });
     }
 
     fn publish_state(&self, now: Instant) {
@@ -1203,7 +1213,7 @@ impl Reactor {
             system.record_static_strip(layout);
         }
         let Some(preview) = &self.preview_tx else { return };
-        let slices = (|| {
+        let scene = (|| {
             if !self.previews_visible(space) {
                 return None;
             }
@@ -1219,31 +1229,32 @@ impl Reactor {
                 return None;
             }
             let eligible = skip.is_none() && frames.len() >= 2;
-            Some(
-                frames
-                    .into_iter()
-                    .filter_map(|(wid, frame, fixed)| {
-                        if fixed || Some(wid) == skip {
-                            return None;
-                        }
-                        let wsid = self.state.windows.window(wid)?.info.sys_id?;
-                        let mut slice = preview_slice(
-                            wid,
-                            wsid,
-                            display,
-                            presentation.logical_layout_frame(frame),
-                            bounds,
-                            scale,
-                            false,
-                        )?;
-                        slice.strip_eligible = eligible;
-                        Some(slice)
-                    })
-                    .collect(),
-            )
+            let mut tile_windows = Vec::new();
+            let slices = frames
+                .into_iter()
+                .filter_map(|(wid, frame, _)| {
+                    if Some(wid) == skip {
+                        return None;
+                    }
+                    let wsid = self.state.windows.window(wid)?.info.sys_id?;
+                    tile_windows.push((wid, wsid));
+                    let mut slice = preview_slice(
+                        wid,
+                        wsid,
+                        display,
+                        presentation.logical_layout_frame(frame),
+                        bounds,
+                        scale,
+                        false,
+                    )?;
+                    slice.strip_eligible = eligible;
+                    Some(slice)
+                })
+                .collect();
+            Some(SpacePreview { tile_windows, slices })
         })()
         .unwrap_or_default();
-        preview.set(space, slices);
+        preview.set(space, scene);
     }
 
     pub(super) fn present_camera(
@@ -3508,11 +3519,10 @@ mod tests {
                 camera.presentation = system.presentation(layout).unwrap().0;
                 camera.sample(Instant::now());
                 let scene = observer.snapshot();
-                assert!(scene.values().flatten().all(|s| {
+                assert!(scene.values().flat_map(|p| &p.slices).all(|s| {
                     s.screen == screen && s.frame.max().x >= -1000. && s.frame.min().x <= 2000.
                 }));
-                let slice =
-                    scene.get(&camera.identity.space).into_iter().flatten().find(|s| s.wid == wid);
+                let slice = scene[&camera.identity.space].slices.iter().find(|s| s.wid == wid);
                 let slice = slice.expect("visible or nearby tile has a capture source");
                 let x = if neighbor_x < 0. {
                     -offset
@@ -3540,7 +3550,7 @@ mod tests {
             camera.presentation = system.presentation(layout).unwrap().0;
             camera.settle(Instant::now(), &mut FrameBatch::default());
             let scene = observer.snapshot();
-            let settled = &scene[&camera.identity.space];
+            let settled = &scene[&camera.identity.space].slices;
             assert!(settled.iter().any(|s| s.wid == wid));
             assert!(settled.iter().all(|s| !s.in_motion && s.clip.is_none()));
         }
@@ -3572,7 +3582,7 @@ mod tests {
         LayoutManager::update_layout_instant(&mut reactor, Some(space), false).unwrap();
 
         let scene = observer.snapshot();
-        let slice = scene[&space].iter().find(|s| s.wid == wid).unwrap();
+        let slice = scene[&space].slices.iter().find(|s| s.wid == wid).unwrap();
         assert_eq!(slice.frame.size, first.size);
         let visible = slice.clip.unwrap();
         assert_eq!(visible.min().x, 0.);
@@ -3581,7 +3591,10 @@ mod tests {
         assert!(reactor.presentations.is_empty());
 
         reactor.cancel_window_presentations(vec![wid]);
-        assert!(observer.snapshot().values().flatten().all(|s| s.wid != wid));
+        assert!(observer.snapshot().values().all(|preview| {
+            preview.slices.iter().all(|s| s.wid != wid)
+                && preview.tile_windows.iter().all(|(tile, _)| *tile != wid)
+        }));
         reactor.publish_static_previews(space, None);
         assert!(observer.snapshot().contains_key(&space));
         reactor.space_state.command_space = Some(space);
@@ -3643,7 +3656,7 @@ mod tests {
                 camera.sample(now);
                 let (offset, _) = camera.native_viewport_motion(now);
                 let scene = observer.snapshot();
-                let slices = &scene[&camera.identity.space];
+                let slices = &scene[&camera.identity.space].slices;
                 for window in &camera.windows {
                     let logical = camera.presentation.logical_frame_at_offset(
                         window.to,
@@ -3903,7 +3916,7 @@ mod tests {
                 }
                 previous_width = next_width;
                 let scene = observer.snapshot();
-                let slices = &scene[&camera.identity.space];
+                let slices = &scene[&camera.identity.space].slices;
                 assert_eq!(slices.len(), 3);
                 assert_eq!(slices[0].backing, Some(Backing::whole(left)));
                 assert_eq!(slices[1].backing, Some(Backing { frame: full, crop: right }));
@@ -3948,7 +3961,7 @@ mod tests {
         camera.replace(None);
         camera.sample(camera.geometry_started + Duration::from_millis(40));
         let scene = observer.snapshot();
-        let slice = &scene[&camera.identity.space][0];
+        let slice = &scene[&camera.identity.space].slices[0];
         assert!(
             half.size.width < slice.frame.size.width && slice.frame.size.width < screen.size.width
         );
@@ -5554,7 +5567,7 @@ mod tests {
             "native frames should wait for opening strip ack"
         );
         let scene = observer.snapshot();
-        let slices = scene.get(&camera.identity.space).expect("opening strip scene published");
+        let slices = &scene[&camera.identity.space].slices;
         assert!(slices.iter().all(|s| s.strip_eligible && s.in_motion && s.strip_epoch > 0));
         let epoch = slices[0].strip_epoch;
 
@@ -5581,7 +5594,7 @@ mod tests {
             "mid-scroll retarget must not re-gate native frames"
         );
         let rev_scene = observer.snapshot();
-        let rev_slices = rev_scene.get(&reversed.identity.space).unwrap();
+        let rev_slices = &rev_scene[&reversed.identity.space].slices;
         assert!(rev_slices.iter().all(|s| s.strip_eligible && s.strip_epoch == epoch));
     }
 
@@ -5621,12 +5634,19 @@ mod tests {
                 w
             })
             .collect();
+        let offscreen = rect(4200., 0., 1000., 800.);
+        let mut lagging = motion_camera(&handle, screen, offscreen).windows.pop().unwrap();
+        lagging.wid = WindowId::new(3, 1);
+        lagging.wsid = Some(WindowServerId::new(3));
+        camera.windows.push(lagging);
 
         camera.sample(Instant::now());
         let scene = observer.snapshot();
-        let slices = scene.get(&camera.identity.space).unwrap();
+        let preview = &scene[&camera.identity.space];
+        let slices = &preview.slices;
         assert_eq!(slices.len(), 2);
         assert!(slices.iter().all(|s| s.strip_eligible && s.in_motion));
+        assert!(preview.tile_windows.contains(&(WindowId::new(3, 1), WindowServerId::new(3))));
     }
 
     #[test]
@@ -5662,7 +5682,7 @@ mod tests {
             "native resize must wait for underlay commit"
         );
         let scene = observer.snapshot();
-        let slices = scene.get(&camera.identity.space).unwrap();
+        let slices = &scene[&camera.identity.space].slices;
         assert_eq!(slices.len(), 2);
         assert!(slices.iter().all(|s| !s.strip_eligible && s.strip_epoch > 0));
         assert_eq!(slices[0].backing, Some(Backing::whole(left)));

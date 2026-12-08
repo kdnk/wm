@@ -1,6 +1,5 @@
 // Modified by kdnk for wm on 2026-12-07. Original attribution is preserved in LICENSE.
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
 
 use cgs::compositor::preview::DesktopSnapshot;
 use objc2::AnyThread;
@@ -178,7 +177,7 @@ fn covers_screen_without_gaps(visible: &[&Slice], screen: CGRect) -> bool {
 fn window_obstructs_strip(
     window: &window_server::WindowServerInfo,
     screen: CGRect,
-    tiled_wsids: &[WindowServerId],
+    tile_windows: &[(WindowId, WindowServerId)],
     own_panel_wsid: WindowServerId,
     own_pid: i32,
 ) -> bool {
@@ -189,7 +188,10 @@ fn window_obstructs_strip(
     if window.layer < 0 || window.layer > (NSNormalWindowLevel + 1) as i32 {
         return false;
     }
-    if tiled_wsids.contains(&window.id) {
+    if tile_windows
+        .iter()
+        .any(|(wid, wsid)| *wsid == window.id && wid.pid == window.pid)
+    {
         return false;
     }
     let overlap = screen.intersection(&window.frame);
@@ -206,7 +208,7 @@ enum RoomCheck {
 fn check_room_for_panel(
     space: SpaceId,
     screen: CGRect,
-    tiled_wsids: &[WindowServerId],
+    tile_windows: &[(WindowId, WindowServerId)],
     own_panel_wsid: WindowServerId,
 ) -> RoomCheck {
     let Some(ids) = window_server::try_space_window_list_for_connection(&[space.get()], 0, false)
@@ -216,10 +218,9 @@ fn check_room_for_panel(
     let ids: Vec<WindowServerId> = ids.into_iter().map(WindowServerId::new).collect();
     let windows = window_server::get_windows(&ids);
     let own_pid = std::process::id() as i32;
-    if let Some(window) = windows
-        .iter()
-        .find(|window| window_obstructs_strip(window, screen, tiled_wsids, own_panel_wsid, own_pid))
-    {
+    if let Some(window) = windows.iter().find(|window| {
+        window_obstructs_strip(window, screen, tile_windows, own_panel_wsid, own_pid)
+    }) {
         return RoomCheck::Obstructed(window.id, window.layer, window.frame);
     }
     RoomCheck::Clear(windows)
@@ -228,7 +229,7 @@ fn check_room_for_panel(
 fn native_tiles_settled(
     screen: CGRect,
     visible: &[&Slice],
-    seen: &BTreeSet<(WindowId, WindowServerId)>,
+    tile_windows: &[(WindowId, WindowServerId)],
     native: &[window_server::WindowServerInfo],
 ) -> bool {
     for slice in visible {
@@ -245,7 +246,7 @@ fn native_tiles_settled(
             return false;
         }
     }
-    for &(wid, wsid) in seen {
+    for &(wid, wsid) in tile_windows {
         if visible.iter().any(|slice| slice.wid == wid && slice.wsid == wsid) {
             continue;
         }
@@ -276,7 +277,6 @@ struct StripSurface {
     backdrop_image_ptr: Option<usize>,
     tiles_root: Retained<CALayer>,
     tiles: BTreeMap<(WindowId, WindowServerId), PreviewLayer>,
-    seen_visible: BTreeSet<(WindowId, WindowServerId)>,
     active: bool,
     handoff: Option<Handoff>,
     refresh: Duration,
@@ -320,7 +320,6 @@ impl StripSurface {
             backdrop_image_ptr: None,
             tiles_root,
             tiles: BTreeMap::new(),
-            seen_visible: BTreeSet::new(),
             active: false,
             handoff: None,
             refresh: Duration::from_secs_f64(1. / hz as f64),
@@ -363,7 +362,6 @@ impl StripSurface {
             }
         }
         self.handoff = None;
-        self.seen_visible.clear();
         self.last_room_check = None;
         self.view.ivars().clicked.set(false);
         self.view.ivars().hits.borrow_mut().clear();
@@ -406,13 +404,14 @@ impl Strips {
     pub(super) fn update(
         &mut self,
         space: SpaceId,
-        slices: &[Slice],
+        preview: &SpacePreview,
         sources: &mut BTreeMap<(SpaceId, WindowId, WindowServerId), Source>,
         converter: &CoordinateConverter,
         mtm: MainThreadMarker,
         tx: &Sender,
         wake: &Arc<Notify>,
     ) -> StripUpdate {
+        let slices = &preview.slices;
         let Some(first) = slices.first() else {
             return StripUpdate {
                 active: false,
@@ -507,13 +506,7 @@ impl Strips {
                 !ok || now.saturating_duration_since(checked) >= ROOM_CHECK_INTERVAL
             });
         if need_room_check {
-            let mut tiled_wsids: Vec<WindowServerId> = slices.iter().map(|s| s.wsid).collect();
-            for &(_, wsid) in &strip.seen_visible {
-                if !tiled_wsids.contains(&wsid) {
-                    tiled_wsids.push(wsid);
-                }
-            }
-            match check_room_for_panel(space, screen, &tiled_wsids, strip.panel_wsid()) {
+            match check_room_for_panel(space, screen, &preview.tile_windows, strip.panel_wsid()) {
                 RoomCheck::Clear(native) => {
                     strip.last_room_check = Some((now, true));
                     for slice in slices {
@@ -642,7 +635,6 @@ impl Strips {
                 all_presented = false;
                 break;
             };
-            strip.seen_visible.insert((slice.wid, slice.wsid));
             let layer = strip.tiles.entry((slice.wid, slice.wsid)).or_insert_with(|| {
                 let pixels = PreviewLayer::new();
                 if source.corner_radius > 0. {
@@ -727,22 +719,14 @@ impl Strips {
         }
         if now >= handoff.next_check {
             handoff.next_check = (now + strip.refresh).min(handoff.deadline);
-            let mut wsids: Vec<WindowServerId> = visible
-                .iter()
-                .filter(|slice| slice.clip.is_none())
-                .map(|slice| slice.wsid)
-                .collect();
-            for &(_, wsid) in &strip.seen_visible {
-                if !wsids.contains(&wsid) {
-                    wsids.push(wsid);
-                }
-            }
+            let wsids: Vec<_> = preview.tile_windows.iter().map(|&(_, wsid)| wsid).collect();
             let native = if wsids.is_empty() {
                 Vec::new()
             } else {
                 window_server::get_windows(&wsids)
             };
-            if clips_ready && native_tiles_settled(screen, &visible, &strip.seen_visible, &native) {
+            if clips_ready && native_tiles_settled(screen, &visible, &preview.tile_windows, &native)
+            {
                 let matched_since = handoff.matched_since.get_or_insert(now);
                 if now.saturating_duration_since(*matched_since) >= strip.refresh {
                     strip.deactivate(space, "native bounds matched");
@@ -813,7 +797,10 @@ mod tests {
     #[test]
     fn obstruction_check_ignores_higher_layers_desktop_tiled_and_parked_slivers() {
         let screen = rect(0., 31., 1920., 1049.);
-        let tiled = [WindowServerId::new(10), WindowServerId::new(11)];
+        let tiled = [
+            (WindowId::new(2, 10), WindowServerId::new(10)),
+            (WindowId::new(2, 11), WindowServerId::new(11)),
+        ];
         let own = WindowServerId::new(99);
         let own_pid = 1;
 
@@ -878,6 +865,13 @@ mod tests {
             own,
             own_pid
         ));
+        assert!(window_obstructs_strip(
+            &ws_info(10, 4, 0, screen),
+            screen,
+            &tiled,
+            own,
+            own_pid
+        ));
     }
 
     #[test]
@@ -887,11 +881,11 @@ mod tests {
         let tile_b = make_slice(2, 2, screen, rect(0., 31., 960., 1049.));
         let tile_c = make_slice(3, 3, screen, rect(960., 31., 960., 1049.));
         let visible = [&tile_b, &tile_c];
-        let seen = BTreeSet::from([
+        let tiles = [
             (tile_a.wid, tile_a.wsid),
             (tile_b.wid, tile_b.wsid),
             (tile_c.wid, tile_c.wsid),
-        ]);
+        ];
 
         // Visible tiles B and C have settled, but formerly visible tile A has not parked yet.
         let lagging_offscreen = [
@@ -902,7 +896,7 @@ mod tests {
         assert!(!native_tiles_settled(
             screen,
             &visible,
-            &seen,
+            &tiles,
             &lagging_offscreen
         ));
 
@@ -912,7 +906,7 @@ mod tests {
             ws_info(2, 2, 0, rect(0., 31., 960., 1049.)),
             ws_info(3, 3, 0, rect(960., 31., 960., 1049.)),
         ];
-        assert!(native_tiles_settled(screen, &visible, &seen, &settled));
+        assert!(native_tiles_settled(screen, &visible, &tiles, &settled));
     }
 
     #[test]
