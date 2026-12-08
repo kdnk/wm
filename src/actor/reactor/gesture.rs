@@ -67,39 +67,54 @@ impl Reactor {
                     .layout_engine
                     .workspaces()
                     .active_layout_for_space(context.space);
-                if let Some(s) = &self.viewport_gesture
-                    && s.released
-                    && target != Some((s.workspace, s.layout))
-                {
-                    let (workspace, layout, visible) = (s.workspace, s.layout, s.visible(self));
-                    if let Some(ws) = self
-                        .layout_manager
-                        .layout_engine
-                        .workspaces_mut()
-                        .workspaces
-                        .get_mut(workspace)
-                        && let LayoutSystemKind::Scrolling(system) = &mut ws.layout_system
+                let seamless_regrab = self
+                    .viewport_gesture
+                    .as_ref()
+                    .is_some_and(|s| s.released && target == Some((s.workspace, s.layout)));
+                if seamless_regrab {
+                    self.viewport_gesture = None;
+                } else {
+                    if let Some(s) = &self.viewport_gesture
+                        && s.released
+                        && target != Some((s.workspace, s.layout))
                     {
-                        if let Some((mut p, _)) = system.presentation(layout) {
-                            p.finish();
-                            system.commit_presented_viewport(layout, &p.snapshot(Instant::now()));
+                        let (workspace, layout, visible) = (s.workspace, s.layout, s.visible(self));
+                        if let Some(ws) = self
+                            .layout_manager
+                            .layout_engine
+                            .workspaces_mut()
+                            .workspaces
+                            .get_mut(workspace)
+                            && let LayoutSystemKind::Scrolling(system) = &mut ws.layout_system
+                        {
+                            if let Some((mut p, _)) = system.presentation(layout) {
+                                p.finish();
+                                system
+                                    .commit_presented_viewport(layout, &p.snapshot(Instant::now()));
+                            }
+                        }
+                        if visible {
+                            self.apply_viewport_frames();
                         }
                     }
-                    if visible {
-                        self.apply_viewport_frames();
-                    }
+                    let cancel = self.viewport_gesture.as_ref().is_some_and(|s| !s.released);
+                    self.finish_gesture(None, cancel);
                 }
-                let cancel = self.viewport_gesture.as_ref().is_some_and(|s| !s.released);
-                self.finish_gesture(None, cancel);
                 let engine = &mut self.layout_manager.layout_engine;
                 let Some((workspace, layout)) =
                     engine.workspaces().active_layout_for_space(context.space)
                 else {
+                    if seamless_regrab {
+                        self.stop_camera(context.space);
+                    }
                     return;
                 };
                 let LayoutSystemKind::Scrolling(system) =
                     &mut engine.workspaces_mut()[workspace].layout_system;
                 if !system.begin_viewport_gesture(layout, Instant::now()) {
+                    if seamless_regrab {
+                        self.stop_camera(context.space);
+                    }
                     return;
                 }
                 system.update_viewport_gesture(layout, 0.0, context.started);
@@ -199,9 +214,15 @@ impl Reactor {
             return;
         }
         let valid = s.valid(self);
-        if valid && let Some(sample) = final_sample.or_else(|| s.control.latest(s.context.session))
-        {
-            self.apply_gesture_sample(sample);
+        if valid {
+            let mut pending = Vec::new();
+            s.control.drain_since(s.context.session, s.timestamp, &mut pending);
+            for sample in pending {
+                self.apply_gesture_sample(sample);
+            }
+            if let Some(sample) = final_sample {
+                self.apply_gesture_sample(sample);
+            }
         }
         let s = self.viewport_gesture.as_ref().unwrap();
         let visible = valid || s.visible(self);
@@ -257,6 +278,7 @@ impl Reactor {
             self.viewport_gesture = Some(ViewportSession { released: true, ..s });
             if animate {
                 self.start_gesture_presentation();
+                self.hold_hover_for_presentation(space);
             } else {
                 self.apply_viewport_frames();
             }
@@ -1159,6 +1181,60 @@ mod tests {
             assert_eq!(
                 r.layout_manager.layout_engine.workspaces().active_workspace(ctx.space),
                 Some(workspace)
+            );
+        }
+    }
+
+    #[test]
+    fn seamless_regrab_during_release_preserves_leases_without_teardown() {
+        let (mut r, ctx, control, motion) = setup_options_threshold(false, false, false, 0.25);
+        r.viewport_gesture.as_mut().unwrap().context.action.animate = Some(true);
+        let (workspace, layout) = {
+            let s = r.viewport_gesture.as_ref().unwrap();
+            (s.workspace, s.layout)
+        };
+        let LayoutSystemKind::Scrolling(system) =
+            &r.layout_manager.layout_engine.workspaces()[workspace].layout_system;
+        let initial: Vec<_> =
+            crate::layout_engine::systems::scrolling::tests::presented_frames(system, layout)
+                .collect();
+        r.add_test_app(1);
+        let (app_tx, mut app_rx) = crate::actor::channel();
+        r.app_manager.apps.get_mut(&1).unwrap().handle = AppThreadHandle::new_for_test(app_tx);
+        for (wid, frame) in initial {
+            r.insert_test_window_state(wid, frame, None, true);
+        }
+        r.start_gesture_presentation();
+        motion.publish(sample(1, 200.0, 40));
+        r.gesture_tick();
+        r.gesture_event(Lifecycle::End {
+            sample: sample(1, 200.0, 40),
+            cancelled: false,
+        });
+        assert!(r.viewport_gesture.as_ref().unwrap().released);
+        assert!(r.presentations_hold_hover());
+
+        {
+            let camera = r.presentations.get_mut(&ctx.space).unwrap().headless.as_mut().unwrap();
+            camera.sample(Instant::now() + Duration::from_millis(20));
+        }
+        while app_rx.try_recv().is_ok() {}
+
+        let mut next_ctx = ctx.clone();
+        next_ctx.session = 2;
+        next_ctx.started = Duration::from_millis(60);
+        r.gesture_event(Lifecycle::Begin {
+            context: next_ctx,
+            control: control.clone(),
+        });
+        assert!(!r.viewport_gesture.as_ref().unwrap().released);
+        while let Ok((_, req)) = app_rx.try_recv() {
+            assert!(
+                !matches!(
+                    req,
+                    Request::EndWindowAnimation(..) | Request::CancelWindowAnimation(..)
+                ),
+                "seamless re-grab must not tear down window animation leases: {req:?}"
             );
         }
     }

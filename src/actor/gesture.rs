@@ -1,5 +1,6 @@
 // Modified by kdnk for wm on 2026-11-14. Original attribution is preserved in LICENSE.
 //! One recognizer per physical device; semantic lifecycle and latest motion.
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -157,18 +158,45 @@ struct Routing {
     enabled: bool,
     screens: Vec<(CGRect, SpaceId, bool)>,
 }
+const MOTION_RING_CAPACITY: usize = 64;
+
 #[derive(Clone, Debug)]
 pub struct Control {
     routing: Arc<Mutex<Routing>>,
-    motion: Arc<Mutex<Option<Motion>>>,
+    motion: Arc<Mutex<VecDeque<Motion>>>,
     owner: Arc<Mutex<Ownership>>,
     stop: Arc<AtomicBool>,
 }
 impl Control {
-    pub fn publish(&self, motion: Motion) { *self.motion.lock() = Some(motion); }
+    pub fn publish(&self, motion: Motion) {
+        let mut ring = self.motion.lock();
+        if ring.back().is_some_and(|last| last.session != motion.session) {
+            ring.clear();
+        }
+        if let Some(last) = ring.back_mut()
+            && last.timestamp == motion.timestamp
+        {
+            *last = motion;
+            return;
+        }
+        if ring.len() == MOTION_RING_CAPACITY {
+            ring.pop_front();
+        }
+        ring.push_back(motion);
+    }
 
     pub fn latest(&self, session: u64) -> Option<Motion> {
-        self.motion.lock().filter(|m| m.session == session)
+        self.motion.lock().iter().rev().find(|m| m.session == session).copied()
+    }
+
+    pub fn drain_since(&self, session: u64, after: Duration, out: &mut Vec<Motion>) {
+        out.clear();
+        let ring = self.motion.lock();
+        for &m in ring.iter() {
+            if m.session == session && m.timestamp > after {
+                out.push(m);
+            }
+        }
     }
 
     pub fn new(config: &Config) -> Self {
@@ -181,7 +209,7 @@ impl Control {
                 enabled: false,
                 screens: Vec::new(),
             })),
-            motion: Arc::default(),
+            motion: Arc::new(Mutex::new(VecDeque::with_capacity(MOTION_RING_CAPACITY))),
             owner: Arc::default(),
             stop: Arc::default(),
         }
@@ -322,6 +350,9 @@ impl Control {
 const SCROLL_SENSITIVITY: f64 = 4.0;
 const VERTICAL_INTENT_DISTANCE: f64 = 0.03;
 const HORIZONTAL_INTENT_MARGIN: f64 = 0.01;
+const STATIONARY_BREAKOUT: f64 = 0.00025;
+const STATIONARY_REENTER: f64 = 0.00015;
+const STATIONARY_REENTER_DURATION: Duration = Duration::from_millis(40);
 fn swipe_recognizer(fingers: usize) -> GestureRecognizer {
     let mut recognizer = GestureRecognizer::new(fingers)
         .with_exact_finger_count(true)
@@ -339,6 +370,9 @@ struct DeviceSession {
     blocked: bool,
     active: bool,
     claim_x: f64,
+    accepted_raw_x: f64,
+    stationary: bool,
+    still_since: Option<Duration>,
     sample: Motion,
     max_contacts: usize,
     lifting: Option<Duration>,
@@ -371,6 +405,9 @@ impl DeviceSession {
             blocked: false,
             active: false,
             claim_x: 0.0,
+            accepted_raw_x: 0.0,
+            stationary: true,
+            still_since: None,
             max_contacts: 0,
             lifting: None,
         }
@@ -378,7 +415,11 @@ impl DeviceSession {
 
     fn end(&mut self, tx: &Sender, cancelled: bool, timestamp: Duration) {
         if self.active {
-            self.sample.timestamp = timestamp;
+            // Preserve the last full-contact timestamp across staggered lifts so
+            // velocity is not diluted by partial-lift frames.
+            if cancelled || self.lifting.is_none() {
+                self.sample.timestamp = timestamp;
+            }
             tx.send(Event::Gesture(Lifecycle::End { sample: self.sample, cancelled }));
             self.active = false;
         }
@@ -488,6 +529,9 @@ impl DeviceSession {
                             tracing::debug!(session = c.session, space = ?c.space, scrolling = c.action.scrolling, fingers = c.action.fingers, "gesture claimed");
                             if c.action.scrolling {
                                 self.claim_x = x;
+                                self.accepted_raw_x = x;
+                                self.stationary = true;
+                                self.still_since = None;
                                 self.active = true;
                                 let mut context = c.clone();
                                 context.started = time;
@@ -504,21 +548,36 @@ impl DeviceSession {
                         return;
                     }
                     let c = &self.context;
-                    let total_x = (x - if c.action.scrolling {
-                        self.claim_x
-                    } else {
-                        0.0
-                    }) * SCROLL_SENSITIVITY
-                        * if c.action.invert { -1.0 } else { 1.0 };
-                    // Compare cumulative travel to the last accepted position:
-                    // sensor wobble stays still, but slow sub-point steps accumulate.
-                    if !c.action.scrolling || (total_x - self.sample.total_x).abs() >= 0.001 {
-                        self.sample.total_x = total_x;
-                    }
-                    self.sample.timestamp = time;
+                    let sign = if c.action.invert { -1.0 } else { 1.0 };
                     if c.action.scrolling {
+                        let dx_raw = (x - self.accepted_raw_x).abs();
+                        if self.stationary {
+                            if dx_raw >= STATIONARY_BREAKOUT {
+                                self.stationary = false;
+                                self.still_since = None;
+                                self.accepted_raw_x = x;
+                                self.sample.total_x =
+                                    (x - self.claim_x) * SCROLL_SENSITIVITY * sign;
+                            }
+                        } else if dx_raw < STATIONARY_REENTER {
+                            let since = *self.still_since.get_or_insert(time);
+                            if time.saturating_sub(since) >= STATIONARY_REENTER_DURATION {
+                                self.stationary = true;
+                                self.still_since = None;
+                            } else {
+                                self.sample.total_x =
+                                    (x - self.claim_x) * SCROLL_SENSITIVITY * sign;
+                            }
+                        } else {
+                            self.still_since = None;
+                            self.accepted_raw_x = x;
+                            self.sample.total_x = (x - self.claim_x) * SCROLL_SENSITIVITY * sign;
+                        }
+                        self.sample.timestamp = time;
                         control.publish(self.sample);
                     } else {
+                        self.sample.total_x = x * SCROLL_SENSITIVITY * sign;
+                        self.sample.timestamp = time;
                         let travel = match c.action.axis {
                             SwipeAxis::Horizontal => -x,
                             SwipeAxis::Vertical => y,
@@ -1465,7 +1524,7 @@ mod tests {
             !cancelled,
             "lifting fingers one at a time is an ordinary release"
         );
-        assert_eq!(sample.timestamp, Duration::from_millis(30));
+        assert_eq!(sample.timestamp, Duration::from_millis(20));
         assert!(rx.try_recv().is_err());
     }
 
@@ -1506,5 +1565,49 @@ mod tests {
         assert!(rx.try_recv().is_err());
         s.frame(&[], 0, Duration::from_millis(90), &tx, &c);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn control_ring_buffer_drains_all_intermediate_samples_in_order() {
+        let (_, c, _, _) = setup(true);
+        for i in 1..=10 {
+            c.publish(Motion {
+                session: 1,
+                total_x: i as f64 * 0.01,
+                timestamp: Duration::from_millis(i * 8),
+            });
+        }
+        let mut out = Vec::new();
+        c.drain_since(1, Duration::from_millis(24), &mut out);
+        assert_eq!(out.len(), 7);
+        assert_eq!(out[0].timestamp, Duration::from_millis(32));
+        assert_eq!(out[6].timestamp, Duration::from_millis(80));
+        assert!((out[6].total_x - 0.10).abs() < 1e-9);
+        assert_eq!(c.latest(1).unwrap().timestamp, Duration::from_millis(80));
+
+        c.drain_since(2, Duration::ZERO, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn moving_hysteresis_passes_unquantized_steps_and_reenters_stationary_after_hold() {
+        let (mut s, c, tx, mut rx) = setup(true);
+        s.frame(&frame(3, 0.5, 0.5), 3, Duration::ZERO, &tx, &c);
+        s.frame(&frame(3, 0.55, 0.5), 3, Duration::from_millis(10), &tx, &c);
+        assert!(matches!(
+            rx.try_recv().unwrap().1,
+            Event::Gesture(Lifecycle::Begin { .. })
+        ));
+        s.frame(&frame(3, 0.5504, 0.5), 3, Duration::from_millis(20), &tx, &c);
+        let first = c.latest(1).unwrap().total_x;
+        assert!((first - 0.0016).abs() < 1e-6);
+        s.frame(&frame(3, 0.5505, 0.5), 3, Duration::from_millis(28), &tx, &c);
+        let second = c.latest(1).unwrap().total_x;
+        assert!(second > first);
+        s.frame(&frame(3, 0.5505, 0.5), 3, Duration::from_millis(36), &tx, &c);
+        s.frame(&frame(3, 0.5505, 0.5), 3, Duration::from_millis(76), &tx, &c);
+        let held = c.latest(1).unwrap().total_x;
+        s.frame(&frame(3, 0.5506, 0.5), 3, Duration::from_millis(84), &tx, &c);
+        assert_eq!(c.latest(1).unwrap().total_x, held);
     }
 }

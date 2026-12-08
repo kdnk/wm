@@ -817,7 +817,11 @@ impl MotionHistory {
     fn push_sample(samples: &mut VecDeque<(Duration, f64)>, delta: f64, time: Duration) {
         // macOS reports stationary contacts continuously; retain one fresh idle
         // anchor so that a pause before a new flick does not dilute that flick.
-        if delta == 0.0
+        if let Some((last_t, last_d)) = samples.back_mut()
+            && *last_t == time
+        {
+            *last_d += delta;
+        } else if delta == 0.0
             && let Some((last, 0.0)) = samples.back_mut()
         {
             *last = time;

@@ -607,9 +607,9 @@ impl CameraAnimation {
                 self.stop();
                 return;
             }
-            if let Some(motion) = control.latest(context.session)
-                && motion.timestamp > *time
-            {
+            let mut pending = Vec::new();
+            control.drain_since(context.session, *time, &mut pending);
+            for motion in pending {
                 self.presentation.update(motion.total_x - *total, motion.timestamp);
                 *total = motion.total_x;
                 *time = motion.timestamp;
