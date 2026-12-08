@@ -180,8 +180,9 @@ fn window_obstructs_strip(
     screen: CGRect,
     tiled_wsids: &[WindowServerId],
     own_panel_wsid: WindowServerId,
+    own_pid: i32,
 ) -> bool {
-    if window.id == own_panel_wsid {
+    if window.id == own_panel_wsid || window.pid == own_pid {
         return false;
     }
     // Desktop/underlay sit below normal windows; floating/Dock/Menu Bar sit above our strip.
@@ -214,9 +215,10 @@ fn check_room_for_panel(
     };
     let ids: Vec<WindowServerId> = ids.into_iter().map(WindowServerId::new).collect();
     let windows = window_server::get_windows(&ids);
+    let own_pid = std::process::id() as i32;
     if let Some(window) = windows
         .iter()
-        .find(|window| window_obstructs_strip(window, screen, tiled_wsids, own_panel_wsid))
+        .find(|window| window_obstructs_strip(window, screen, tiled_wsids, own_panel_wsid, own_pid))
     {
         return RoomCheck::Obstructed(window.id, window.layer, window.frame);
     }
@@ -813,44 +815,59 @@ mod tests {
         let screen = rect(0., 31., 1920., 1049.);
         let tiled = [WindowServerId::new(10), WindowServerId::new(11)];
         let own = WindowServerId::new(99);
+        let own_pid = 1;
 
-        // Own panel, desktop/underlay (< 0), floating/Dock/Menu Bar (> NSNormalWindowLevel + 1),
-        // tiled windows, and 1-2px parked slivers do not obstruct the strip.
+        // Own process overlays (strip panel, drag preview, clip surfaces), desktop/underlay (< 0),
+        // floating/Dock/Menu Bar (> NSNormalWindowLevel + 1), tiled windows, and 1-2px parked
+        // slivers do not obstruct the strip.
         assert!(!window_obstructs_strip(
-            &ws_info(99, 1, 1, screen),
+            &ws_info(99, own_pid, 1, screen),
             screen,
             &tiled,
-            own
+            own,
+            own_pid
         ));
         assert!(!window_obstructs_strip(
-            &ws_info(2, 1, -1, screen),
+            &ws_info(98, own_pid, 0, rect(2., 49., 1018., 1277.)),
             screen,
             &tiled,
-            own
+            own,
+            own_pid
         ));
         assert!(!window_obstructs_strip(
-            &ws_info(3, 1, 3, screen),
+            &ws_info(2, 2, -1, screen),
             screen,
             &tiled,
-            own
+            own,
+            own_pid
         ));
         assert!(!window_obstructs_strip(
-            &ws_info(4, 1, 25, screen),
+            &ws_info(3, 2, 3, screen),
             screen,
             &tiled,
-            own
+            own,
+            own_pid
+        ));
+        assert!(!window_obstructs_strip(
+            &ws_info(4, 2, 25, screen),
+            screen,
+            &tiled,
+            own,
+            own_pid
         ));
         assert!(!window_obstructs_strip(
             &ws_info(10, 2, 0, rect(0., 31., 960., 1049.)),
             screen,
             &tiled,
-            own
+            own,
+            own_pid
         ));
         assert!(!window_obstructs_strip(
             &ws_info(50, 3, 0, rect(1919., 31., 960., 1049.)),
             screen,
             &tiled,
-            own
+            own,
+            own_pid
         ));
 
         // A real unmanaged/floating normal-level window overlapping the screen does obstruct it.
@@ -858,7 +875,8 @@ mod tests {
             &ws_info(60, 4, 0, rect(400., 200., 600., 400.)),
             screen,
             &tiled,
-            own
+            own,
+            own_pid
         ));
     }
 

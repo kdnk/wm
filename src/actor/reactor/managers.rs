@@ -1,6 +1,7 @@
 // Modified by kdnk for wm on 2026-11-14. Original attribution is preserved in LICENSE.
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use objc2_core_foundation::CGRect;
 use tracing::trace;
@@ -47,6 +48,7 @@ pub struct DragManager {
     pub native_motion_active: Arc<AtomicBool>,
     pub externally_controlled_window: Option<WindowId>,
     pub(super) preview: Option<crate::ui::drag_preview::DragPreview>,
+    pub(super) preview_release_deadline: Option<Instant>,
     pub(super) preview_enabled: bool,
     pub(super) preview_suppressed: bool,
     pub(super) haptics_enabled: bool,
@@ -111,6 +113,7 @@ impl DragManager {
             self.hide_preview();
             return;
         };
+        self.preview_release_deadline = None;
         let result = if let Some(preview) = &mut self.preview {
             preview.show(target)
         } else {
@@ -137,12 +140,39 @@ impl DragManager {
     }
 
     pub fn finish_preview(&mut self) {
-        if let Some(preview) = &mut self.preview {
-            preview.finish();
+        let Some(preview) = &mut self.preview else {
+            self.preview_release_deadline = None;
+            return;
+        };
+        let duration = preview.finish();
+        self.schedule_preview_release(Instant::now(), duration);
+    }
+
+    pub fn preview_release_deadline(&self) -> Option<Instant> { self.preview_release_deadline }
+
+    pub fn release_expired_preview(&mut self, now: Instant) -> bool {
+        if self.preview_release_deadline.is_some_and(|deadline| now >= deadline) {
+            self.release_preview();
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn schedule_preview_release(&mut self, now: Instant, duration: Duration) {
+        if duration.is_zero() {
+            self.release_preview();
+        } else {
+            // Leave one display interval past the Core Animation fade so the
+            // final transparent frame commits before releasing the CgsWindow.
+            const FADE_OUT_MARGIN: Duration = Duration::from_millis(20);
+            self.preview_release_deadline = Some(now + duration + FADE_OUT_MARGIN);
         }
     }
 
-    pub fn release_preview(&mut self) { drop(self.preview.take()); }
+    pub fn release_preview(&mut self) {
+        self.preview_release_deadline = None;
+        drop(self.preview.take());
+    }
 
     pub fn suppress_preview(&mut self, suppressed: bool) {
         self.preview_suppressed = suppressed;
@@ -602,4 +632,44 @@ impl LayoutManager {
 /// Manages pending space changes
 pub struct PendingSpaceChangeManager {
     pub pending_space_change: Option<ForwardedSpaceState>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_drag_manager() -> DragManager {
+        let settings = DragDropSettings::default();
+        DragManager {
+            actor: crate::actor::drag::DragActor::new(settings),
+            native_press: None,
+            native_motion_active: Arc::default(),
+            externally_controlled_window: None,
+            preview: None,
+            preview_release_deadline: None,
+            preview_enabled: true,
+            preview_suppressed: false,
+            haptics_enabled: false,
+        }
+    }
+
+    #[test]
+    fn drag_preview_release_deadline_expires_after_fade_out_and_clears_on_zero_duration() {
+        let mut drag = test_drag_manager();
+        let start = Instant::now();
+
+        drag.schedule_preview_release(start, Duration::from_millis(90));
+        let deadline = drag.preview_release_deadline().expect("fade deadline should be armed");
+        assert!(deadline >= start + Duration::from_millis(90));
+
+        assert!(!drag.release_expired_preview(start + Duration::from_millis(89)));
+        assert_eq!(drag.preview_release_deadline(), Some(deadline));
+
+        assert!(drag.release_expired_preview(deadline));
+        assert_eq!(drag.preview_release_deadline(), None);
+
+        drag.schedule_preview_release(start, Duration::from_millis(90));
+        drag.schedule_preview_release(start, Duration::ZERO);
+        assert_eq!(drag.preview_release_deadline(), None);
+    }
 }

@@ -396,17 +396,17 @@ impl DragPreview {
         Ok(())
     }
 
-    pub fn finish(&mut self) { self.fade_out(Visibility::Committed); }
+    pub fn finish(&mut self) -> std::time::Duration { self.fade_out(Visibility::Committed) }
 
     pub fn hide(&mut self) {
         if self.visibility == Visibility::Tracking {
-            self.fade_out(Visibility::Hidden);
+            let _ = self.fade_out(Visibility::Hidden);
         }
     }
 
-    fn fade_out(&mut self, visibility: Visibility) {
+    fn fade_out(&mut self, visibility: Visibility) -> std::time::Duration {
         if self.visibility != Visibility::Tracking {
-            return;
+            return std::time::Duration::ZERO;
         }
         let duration = if NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
             0.0
@@ -417,6 +417,7 @@ impl DragPreview {
         self.motion = None;
         self.visibility = visibility;
         self.surface.flush();
+        std::time::Duration::from_secs_f64(duration)
     }
 
     fn presented_frame(&self) -> CGRect {

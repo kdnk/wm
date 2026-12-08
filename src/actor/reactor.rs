@@ -653,6 +653,7 @@ impl Reactor {
                 native_motion_active: std::sync::Arc::default(),
                 externally_controlled_window: None,
                 preview: None,
+                preview_release_deadline: None,
                 preview_enabled: config.settings.drag_drop.enabled
                     && config.settings.drag_drop.preview,
                 preview_suppressed: false,
@@ -1175,16 +1176,38 @@ impl Reactor {
 
     async fn run_reactor_loop(reactor: Rc<RefCell<Reactor>>, mut events: Receiver) {
         const MAX_EVENT_BATCH: usize = 64;
+        let mut preview_release_timer = crate::sys::timer::Timer::manual();
+        let mut preview_release_armed = None;
 
-        while let Some((span, event)) = events.recv().await {
-            let _guard = span.enter();
-            Self::handle_thread_event(&reactor, event);
-            for _ in 1..MAX_EVENT_BATCH {
-                let Ok((span, event)) = events.try_recv() else {
-                    break;
-                };
-                let _guard = span.enter();
-                Self::handle_thread_event(&reactor, event);
+        loop {
+            let preview_deadline = reactor.borrow().drag_manager.preview_release_deadline();
+            if preview_deadline != preview_release_armed {
+                preview_release_armed = preview_deadline;
+                preview_release_timer.set_next_fire(
+                    preview_deadline.map_or(Duration::MAX, |deadline| {
+                        deadline.saturating_duration_since(Instant::now())
+                    }),
+                );
+            }
+            tokio::select! {
+                Some(()) = preview_release_timer.next(), if preview_release_armed.is_some() => {
+                    preview_release_armed = None;
+                    reactor.borrow_mut().drag_manager.release_expired_preview(Instant::now());
+                }
+                maybe_event = events.recv() => {
+                    let Some((span, event)) = maybe_event else {
+                        break;
+                    };
+                    let _guard = span.enter();
+                    Self::handle_thread_event(&reactor, event);
+                    for _ in 1..MAX_EVENT_BATCH {
+                        let Ok((span, event)) = events.try_recv() else {
+                            break;
+                        };
+                        let _guard = span.enter();
+                        Self::handle_thread_event(&reactor, event);
+                    }
+                }
             }
         }
         reactor.borrow_mut().gesture_event(crate::actor::gesture::Lifecycle::Reset);
