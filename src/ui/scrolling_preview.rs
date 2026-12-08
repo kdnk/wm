@@ -262,6 +262,7 @@ const SIZE_TOLERANCE: f64 = 2.;
 const SIZE_POLL_INTERVAL: Duration = Duration::from_millis(40);
 const SIZE_REFRESH_SETTLE: Duration = Duration::from_millis(35);
 const SIZE_POLL_LIMIT: u8 = 15;
+const SIZE_REFRESH_LIMIT: u8 = 3;
 
 pub(super) fn tile_display_frame(
     slice_frame: CGRect,
@@ -277,6 +278,12 @@ pub(super) fn tile_display_frame(
     slice_frame
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SampleArrival {
+    Accept,
+    Discard { refresh_now: bool },
+}
+
 struct Source {
     since: Instant,
     sample: Option<PreviewSurfaceFrame>,
@@ -284,6 +291,8 @@ struct Source {
     last_native_frame: Option<CGRect>,
     needs_refresh_on_arrival: bool,
     refresh_snapshot_at: Option<Instant>,
+    refresh_in_flight: bool,
+    refresh_attempts_remaining: u8,
     resize_poll_at: Option<Instant>,
     resize_poll_remaining: u8,
     previous_sample_at: Option<Instant>,
@@ -302,23 +311,16 @@ impl Source {
         let sample_mismatched = self
             .sample_native_size
             .is_some_and(|captured| !captured.is_within(SIZE_TOLERANCE, actual.size));
-        if size_changed || sample_mismatched {
-            self.previous_sample_at = None;
-            if self.sample.is_some() {
-                // Retain the previous sample so an immediate width toggle still
-                // has an opaque underlay while the foreground strip waits for
-                // the post-resize refresh to arrive.
-                self.since = now;
-                if self.sample_native_size.is_none() {
-                    self.needs_refresh_on_arrival = true;
-                }
-                self.refresh_snapshot_at = Some(now + SIZE_REFRESH_SETTLE);
-            } else {
-                // Keep waiting for any in-flight snapshot at the old size so we can
-                // discard it and trigger a fresh capture once it settles in cgs.
-                self.needs_refresh_on_arrival = true;
-                self.refresh_snapshot_at = Some(now + SIZE_REFRESH_SETTLE);
-            }
+        if size_changed {
+            self.refresh_in_flight = false;
+            self.refresh_attempts_remaining = SIZE_REFRESH_LIMIT;
+            self.schedule_refresh(now);
+        } else if sample_mismatched
+            && self.refresh_snapshot_at.is_none()
+            && !self.refresh_in_flight
+            && self.refresh_attempts_remaining > 0
+        {
+            self.schedule_refresh(now);
         }
         if !actual.size.is_within(SIZE_TOLERANCE, target_size) {
             if self.resize_poll_at.is_none() && self.resize_poll_remaining > 0 {
@@ -330,10 +332,84 @@ impl Source {
         }
     }
 
+    fn schedule_refresh(&mut self, now: Instant) {
+        self.previous_sample_at = None;
+        if self.sample.is_some() {
+            // Retain the previous sample so an immediate width toggle still
+            // has an opaque underlay while the foreground strip waits for
+            // the post-resize refresh to arrive.
+            self.since = now;
+            if self.sample_native_size.is_none() {
+                self.needs_refresh_on_arrival = true;
+            }
+            self.refresh_snapshot_at = Some(now + SIZE_REFRESH_SETTLE);
+        } else {
+            // Keep waiting for any in-flight snapshot at the old size so we can
+            // discard it and trigger a fresh capture once it settles in cgs.
+            self.needs_refresh_on_arrival = true;
+            self.refresh_snapshot_at = Some(now + SIZE_REFRESH_SETTLE);
+        }
+    }
+
+    fn take_due_refresh(&mut self, now: Instant) -> bool {
+        if !self.refresh_snapshot_at.is_some_and(|at| now >= at) {
+            return false;
+        }
+        self.refresh_snapshot_at = None;
+        self.since = now;
+        self.previous_sample_at = None;
+        if !self.backs_motion {
+            return false;
+        }
+        self.refresh_in_flight = true;
+        self.refresh_attempts_remaining = self.refresh_attempts_remaining.saturating_sub(1);
+        true
+    }
+
+    fn on_sample_arrival(&mut self, live_native: Option<CGSize>, now: Instant) -> SampleArrival {
+        let expected_native = self.last_native_frame.map(|f| f.size);
+        if self.needs_refresh_on_arrival
+            && live_native.is_none_or(|actual| {
+                expected_native.is_some_and(|expected| !actual.is_within(SIZE_TOLERANCE, expected))
+            })
+        {
+            self.needs_refresh_on_arrival = false;
+            self.refresh_in_flight = false;
+            self.since = now;
+            self.previous_sample_at = None;
+            self.sample = None;
+            self.sample_native_size = None;
+            let refresh_now = self.refresh_snapshot_at.is_none()
+                && self.refresh_attempts_remaining > 0
+                && self.backs_motion;
+            if refresh_now {
+                self.refresh_in_flight = true;
+                self.refresh_attempts_remaining -= 1;
+            }
+            return SampleArrival::Discard { refresh_now };
+        }
+        self.needs_refresh_on_arrival = false;
+        self.refresh_in_flight = false;
+        let verified_match = match (live_native, expected_native) {
+            (Some(actual), Some(expected)) => actual.is_within(SIZE_TOLERANCE, expected),
+            (None, Some(_)) => self.refresh_snapshot_at.is_none(),
+            _ => true,
+        };
+        if verified_match {
+            self.refresh_snapshot_at = None;
+            self.refresh_attempts_remaining = SIZE_REFRESH_LIMIT;
+        } else if self.refresh_snapshot_at.is_none() && self.refresh_attempts_remaining > 0 {
+            self.refresh_snapshot_at = Some(now + SIZE_REFRESH_SETTLE);
+        }
+        self.sample_native_size = live_native.or(expected_native);
+        SampleArrival::Accept
+    }
+
     fn has_fresh_sample_for(&self, native_size: Option<CGSize>) -> bool {
         if !self.backs_motion
             || self.sample.is_none()
             || self.refresh_snapshot_at.is_some()
+            || self.refresh_in_flight
             || self.needs_refresh_on_arrival
         {
             return false;
@@ -483,6 +559,8 @@ impl Previews {
                             last_native_frame: native_frame,
                             needs_refresh_on_arrival: false,
                             refresh_snapshot_at: None,
+                            refresh_in_flight: false,
+                            refresh_attempts_remaining: SIZE_REFRESH_LIMIT,
                             resize_poll_at,
                             resize_poll_remaining: SIZE_POLL_LIMIT,
                             previous_sample_at,
@@ -556,13 +634,8 @@ impl Previews {
                 {
                     source.sync_native_frame(actual, slice.frame.size, now);
                 }
-                if refresh_due && source.refresh_snapshot_at.is_some_and(|at| now >= at) {
-                    source.refresh_snapshot_at = None;
-                    source.since = now;
-                    source.previous_sample_at = None;
-                    if source.backs_motion {
-                        self.captures.refresh_snapshot(slice.wsid.as_u32(), slice.wid.pid);
-                    }
+                if refresh_due && source.take_due_refresh(now) {
+                    self.captures.refresh_snapshot(slice.wsid.as_u32(), slice.wid.pid);
                 }
             }
         }
@@ -616,36 +689,25 @@ impl Previews {
                             let live_native = sample.native_pixel_size().map(|(w, h)| {
                                 CGSize::new(w as f64 / slice.scale, h as f64 / slice.scale)
                             });
-                            let expected_native = source.last_native_frame.map(|f| f.size);
-                            if source.needs_refresh_on_arrival
-                                && live_native.is_none_or(|actual| {
-                                    expected_native.is_some_and(|expected| {
-                                        !actual.is_within(SIZE_TOLERANCE, expected)
-                                    })
-                                })
-                            {
-                                source.needs_refresh_on_arrival = false;
-                                source.since = now;
-                                source.previous_sample_at = None;
-                                source.sample = None;
-                                source.sample_native_size = None;
-                                if source.refresh_snapshot_at.is_none() && source.backs_motion {
-                                    self.captures
-                                        .refresh_snapshot(slice.wsid.as_u32(), slice.wid.pid);
+                            match source.on_sample_arrival(live_native, now) {
+                                SampleArrival::Discard { refresh_now } => {
+                                    if refresh_now {
+                                        self.captures
+                                            .refresh_snapshot(slice.wsid.as_u32(), slice.wid.pid);
+                                    }
                                 }
-                            } else {
-                                source.needs_refresh_on_arrival = false;
-                                if source.sample.is_none() {
-                                    tracing::debug!(
-                                        window_id = slice.wsid.as_u32(),
-                                        elapsed_ms = source.since.elapsed().as_millis() as u64,
-                                        in_motion = slice.in_motion,
-                                        reused = sample.received_at() < source.since,
-                                        "First scrolling preview sample received"
-                                    );
+                                SampleArrival::Accept => {
+                                    if source.sample.is_none() {
+                                        tracing::debug!(
+                                            window_id = slice.wsid.as_u32(),
+                                            elapsed_ms = source.since.elapsed().as_millis() as u64,
+                                            in_motion = slice.in_motion,
+                                            reused = sample.received_at() < source.since,
+                                            "First scrolling preview sample received"
+                                        );
+                                    }
+                                    source.sample = Some(sample);
                                 }
-                                source.sample_native_size = live_native.or(expected_native);
-                                source.sample = Some(sample);
                             }
                         }
                     }
@@ -1049,6 +1111,8 @@ mod tests {
             last_native_frame: Some(initial),
             needs_refresh_on_arrival: false,
             refresh_snapshot_at: None,
+            refresh_in_flight: false,
+            refresh_attempts_remaining: SIZE_REFRESH_LIMIT,
             resize_poll_at: Some(now + SIZE_POLL_INTERVAL),
             resize_poll_remaining: SIZE_POLL_LIMIT,
             previous_sample_at: None,
@@ -1063,6 +1127,147 @@ mod tests {
         assert_eq!(source.refresh_snapshot_at, Some(later + SIZE_REFRESH_SETTLE));
         assert!(source.resize_poll_at.is_none());
         assert!(!source.has_fresh_sample_for(Some(target.size)));
+    }
+
+    #[test]
+    fn mismatched_sample_refresh_fires_instead_of_rearming_forever() {
+        let now = Instant::now();
+        let stale = CGSize::new(2048., 1223.);
+        let actual = CGRect::new(CGPoint::new(2047., 45.), CGSize::new(2048., 1285.));
+        let mut source = Source {
+            since: now,
+            sample: None,
+            sample_native_size: Some(stale),
+            last_native_frame: Some(actual),
+            needs_refresh_on_arrival: false,
+            refresh_snapshot_at: None,
+            refresh_in_flight: false,
+            refresh_attempts_remaining: SIZE_REFRESH_LIMIT,
+            resize_poll_at: None,
+            resize_poll_remaining: SIZE_POLL_LIMIT,
+            previous_sample_at: None,
+            width_backing_size: None,
+            backs_motion: true,
+            corner_radius: 0.,
+            panel: None,
+        };
+
+        // First sync detects the size mismatch and arms one settle deadline.
+        source.sync_native_frame(actual, actual.size, now);
+        let deadline = now + SIZE_REFRESH_SETTLE;
+        assert_eq!(source.refresh_snapshot_at, Some(deadline));
+
+        // Repeated scene syncs at the same native size must not push the deadline forward.
+        let mid = now + Duration::from_millis(16);
+        source.sync_native_frame(actual, actual.size, mid);
+        assert_eq!(source.refresh_snapshot_at, Some(deadline));
+        assert_eq!(source.since, now);
+
+        // When poll_native_sizes runs at the deadline, syncing the unchanged native frame
+        // must preserve the due deadline so take_due_refresh actually triggers refresh_snapshot.
+        source.sync_native_frame(actual, actual.size, deadline);
+        assert_eq!(source.refresh_snapshot_at, Some(deadline));
+        assert!(source.take_due_refresh(deadline));
+        assert!(source.refresh_snapshot_at.is_none());
+        assert!(source.refresh_in_flight);
+        assert_eq!(source.since, deadline);
+
+        // Scene syncs while the refresh is in flight must not re-arm or advance `since`.
+        let inflight = deadline + Duration::from_millis(10);
+        source.sync_native_frame(actual, actual.size, inflight);
+        assert!(source.refresh_snapshot_at.is_none());
+        assert!(source.refresh_in_flight);
+        assert_eq!(source.since, deadline);
+
+        // Arrival of a matching-size sample clears in-flight state and restores retry budget.
+        let arrived = deadline + Duration::from_millis(20);
+        assert_eq!(
+            source.on_sample_arrival(Some(actual.size), arrived),
+            SampleArrival::Accept
+        );
+        assert!(source.refresh_snapshot_at.is_none());
+        assert!(!source.refresh_in_flight);
+        assert_eq!(source.sample_native_size, Some(actual.size));
+        assert_eq!(source.refresh_attempts_remaining, SIZE_REFRESH_LIMIT);
+    }
+
+    #[test]
+    fn matching_live_sample_clears_pending_refresh_deadline() {
+        let now = Instant::now();
+        let stale = CGSize::new(2048., 1223.);
+        let actual = CGRect::new(CGPoint::new(2047., 45.), CGSize::new(2048., 1285.));
+        let mut source = Source {
+            since: now,
+            sample: None,
+            sample_native_size: Some(stale),
+            last_native_frame: Some(actual),
+            needs_refresh_on_arrival: false,
+            refresh_snapshot_at: Some(now + SIZE_REFRESH_SETTLE),
+            refresh_in_flight: false,
+            refresh_attempts_remaining: SIZE_REFRESH_LIMIT,
+            resize_poll_at: None,
+            resize_poll_remaining: SIZE_POLL_LIMIT,
+            previous_sample_at: None,
+            width_backing_size: None,
+            backs_motion: true,
+            corner_radius: 0.,
+            panel: None,
+        };
+
+        let arrived = now + Duration::from_millis(5);
+        assert_eq!(
+            source.on_sample_arrival(Some(actual.size), arrived),
+            SampleArrival::Accept
+        );
+        assert!(source.refresh_snapshot_at.is_none());
+        assert!(!source.refresh_in_flight);
+        assert_eq!(source.sample_native_size, Some(actual.size));
+    }
+
+    #[test]
+    fn repeated_mismatched_arrivals_stop_after_refresh_limit_until_size_changes() {
+        let mut t = Instant::now();
+        let stale = CGSize::new(2048., 1223.);
+        let actual = CGRect::new(CGPoint::new(2047., 45.), CGSize::new(2048., 1285.));
+        let mut source = Source {
+            since: t,
+            sample: None,
+            sample_native_size: None,
+            last_native_frame: Some(actual),
+            needs_refresh_on_arrival: false,
+            refresh_snapshot_at: None,
+            refresh_in_flight: false,
+            refresh_attempts_remaining: SIZE_REFRESH_LIMIT,
+            resize_poll_at: None,
+            resize_poll_remaining: SIZE_POLL_LIMIT,
+            previous_sample_at: None,
+            width_backing_size: None,
+            backs_motion: true,
+            corner_radius: 0.,
+            panel: None,
+        };
+
+        for _ in 0..SIZE_REFRESH_LIMIT {
+            assert_eq!(source.on_sample_arrival(Some(stale), t), SampleArrival::Accept);
+            let deadline = source.refresh_snapshot_at.expect("refresh should be scheduled");
+            t = deadline;
+            source.sync_native_frame(actual, actual.size, t);
+            assert!(source.take_due_refresh(t));
+            t += Duration::from_millis(10);
+        }
+
+        // After exhausting retries, a mismatched arrival stops scheduling refreshes.
+        assert_eq!(source.on_sample_arrival(Some(stale), t), SampleArrival::Accept);
+        assert!(source.refresh_snapshot_at.is_none());
+        source.sync_native_frame(actual, actual.size, t + Duration::from_millis(5));
+        assert!(source.refresh_snapshot_at.is_none());
+
+        // A real native size change resets the budget and schedules a new refresh.
+        let resized = CGRect::new(CGPoint::new(0., 45.), CGSize::new(1024., 1285.));
+        let t_resize = t + Duration::from_millis(20);
+        source.sync_native_frame(resized, resized.size, t_resize);
+        assert_eq!(source.refresh_attempts_remaining, SIZE_REFRESH_LIMIT);
+        assert_eq!(source.refresh_snapshot_at, Some(t_resize + SIZE_REFRESH_SETTLE));
     }
 
     #[test]
