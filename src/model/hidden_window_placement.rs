@@ -95,9 +95,10 @@ impl ScrollingDisplayBounds {
     }
 
     pub(crate) fn tile_preview(self, logical: CGRect) -> Option<TilePreview> {
+        let warm_margin = self.screen.size.width * 2.0;
         if logical.is_empty()
-            || logical.max().x < self.screen.min().x - self.screen.size.width
-            || logical.min().x > self.screen.max().x + self.screen.size.width
+            || logical.max().x < self.screen.min().x - warm_margin
+            || logical.min().x > self.screen.max().x + warm_margin
             || logical.max().y <= self.screen.min().y
             || logical.min().y >= self.screen.max().y
         {
@@ -304,7 +305,7 @@ mod tests {
             let bounds = ScrollingDisplayBounds::for_screen(screen, &[screen, neighbor]).unwrap();
             let tile = |x: f64| rect(if right { 1000. - x - 400. } else { x }, 0., 400., 800.);
             for x in [
-                -1400., -600., -400., -100., 0., 200., 800., 999., 1000., 2000.,
+                -2400., -1400., -600., -400., -100., 0., 200., 800., 999., 1000., 2000., 3000.,
             ] {
                 assert!(
                     matches!(bounds.tile_preview(tile(x)), Some(TilePreview::Warm)),
@@ -317,7 +318,7 @@ mod tests {
                     matches!(bounds.tile_preview(frame), Some(TilePreview::Visible(clip)) if clip == screen.intersection(&frame))
                 );
             }
-            for x in [-1401., 2001.] {
+            for x in [-2401., 3001.] {
                 assert!(bounds.tile_preview(tile(x)).is_none());
             }
             let below = rect(0., 800., 1000., 400.);

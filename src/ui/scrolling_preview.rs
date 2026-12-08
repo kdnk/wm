@@ -379,8 +379,10 @@ fn capture_request(slice: &Slice, width_backing_size: &mut Option<CGSize>) -> Pr
             .max(0.);
         let priority = if distance <= slice.screen.size.width * 0.5 {
             -1
-        } else {
+        } else if distance <= slice.screen.size.width {
             -2
+        } else {
+            -3
         };
         (CaptureMode::Snapshot, priority)
     } else if cropped.is_some() {
