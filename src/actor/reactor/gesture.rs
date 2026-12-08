@@ -302,7 +302,7 @@ impl Reactor {
                         ..Default::default()
                     },
                     Some(space),
-                    None,
+                    Some(release.window),
                 );
             }
         } else {
@@ -365,6 +365,7 @@ mod tests {
 
     use super::*;
     use crate::actor::app::{AppThreadHandle, FrameSource, Request, WindowId};
+    use crate::actor::reactor::Event;
     use crate::sys::geometry::SameAs;
 
     impl Reactor {
@@ -1192,6 +1193,59 @@ mod tests {
                 Some(workspace)
             );
         }
+    }
+
+    #[test]
+    fn swipe_release_keeps_its_snap_when_native_focus_reports_the_outgoing_window() {
+        let (mut apps, mut r) = test_context();
+        let screen = CGRect::new(CGPoint::ZERO, CGSize::new(2048., 1285.));
+        let space = SpaceId::new(1);
+        r.config.settings.layout.scrolling.column_width_ratio = 1.0;
+        r.config.settings.layout.scrolling.max_column_width_ratio = 1.0;
+        r.config.settings.layout.scrolling.preserve_window_sizes = false;
+        r.layout_manager.layout_engine.set_layout_settings(&r.config.settings.layout);
+        apps.make_app_and_settle_on_screen(&mut r, screen, space, 1, make_windows(2));
+        let mut windows = [1, 2].map(|idx| WindowId::new(1, idx));
+        windows.sort_by(|a, b| {
+            apps.windows[a].frame.mid().x.total_cmp(&apps.windows[b].frame.mid().x)
+        });
+        let [source, destination] = windows;
+        r.handle_event(Event::WindowServerFocusChanged(source, space));
+        apps.simulate_until_quiet(&mut r);
+
+        let (raise_tx, _raise_rx) = crate::actor::channel();
+        r.communication_manager.raise_manager_tx = raise_tx;
+        let mut config = r.config.clone();
+        config.settings.layout.scrolling.gestures.enabled = true;
+        config.settings.layout.scrolling.animate = Some(true);
+        let (_, _, motion) = begin(&mut r, &config, space);
+        motion.publish(sample(1, 18.8, 8));
+        motion.publish(sample(1, 34.3, 16));
+        r.gesture_tick();
+        r.gesture_event(Lifecycle::End {
+            sample: sample(1, 34.3, 16),
+            cancelled: false,
+        });
+        assert_eq!(
+            r.layout_manager.layout_engine.focused_window(),
+            Some(destination)
+        );
+
+        r.handle_event(Event::WindowServerFocusChanged(source, space));
+        assert_eq!(
+            r.layout_manager.layout_engine.focused_window(),
+            Some(destination)
+        );
+        r.settle_motion();
+        assert_eq!(
+            r.state.windows.window(destination).unwrap().frame_monotonic.origin.x,
+            screen.origin.x
+        );
+
+        r.handle_event(Event::WindowServerFocusChanged(destination, space));
+        r.handle_event(Event::NativeMouseDown(None));
+        r.handle_event(Event::WindowServerFocusChanged(source, space));
+        assert_eq!(r.layout_manager.layout_engine.focused_window(), Some(source));
     }
 
     #[test]
