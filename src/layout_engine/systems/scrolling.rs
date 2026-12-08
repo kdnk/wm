@@ -1821,6 +1821,35 @@ impl ScrollingLayoutSystem {
         }
     }
 
+    /// Settle a cancelled gesture on the active workspace to the nearest snap
+    /// column with zero fling velocity so windows never strand mid-column.
+    pub fn snap_cancelled_viewport_gesture(
+        &mut self,
+        layout: LayoutId,
+        animate: bool,
+    ) -> Option<ViewportRelease> {
+        let state = self.layouts.get_mut(layout)?;
+        let Viewport::Gesture(offset) = state.viewport else {
+            return None;
+        };
+        let width = state.geometry.as_ref()?.tiling.size.width;
+        let rendered_offset = state.motion.rendered_offset(offset, width);
+        let mut release = self.settle(layout, offset, 0.0, false)?;
+        release.from_offset = rendered_offset;
+        release.velocity = 0.0;
+        let state = &mut self.layouts[layout];
+        state.motion = MotionHistory::default();
+        if animate {
+            state.viewport = Viewport::Animation(CameraSpring::new(
+                release.from_offset,
+                release.offset,
+                0.0,
+                Instant::now(),
+            ));
+        }
+        Some(release)
+    }
+
     /// Signed travel beyond resting bounds, in working-area widths.
     pub fn gesture_overscroll(&self, layout: LayoutId) -> f64 {
         self.layouts

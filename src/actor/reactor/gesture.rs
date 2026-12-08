@@ -98,7 +98,7 @@ impl Reactor {
                         }
                     }
                     let cancel = self.viewport_gesture.as_ref().is_some_and(|s| !s.released);
-                    self.finish_gesture(None, cancel);
+                    self.finish_gesture(None, cancel, false);
                 }
                 let engine = &mut self.layout_manager.layout_engine;
                 let Some((workspace, layout)) =
@@ -135,7 +135,7 @@ impl Reactor {
                     .as_ref()
                     .is_some_and(|s| !s.released && s.context.session == sample.session)
                 {
-                    self.finish_gesture(Some(sample), cancelled);
+                    self.finish_gesture(Some(sample), cancelled, true);
                 }
             }
             Lifecycle::Workspace { context, next, control } => {
@@ -143,7 +143,7 @@ impl Reactor {
                     self.gesture_workspace(&context, next);
                 }
             }
-            Lifecycle::Reset => self.finish_gesture(None, true),
+            Lifecycle::Reset => self.finish_gesture(None, true, false),
         }
     }
 
@@ -182,7 +182,12 @@ impl Reactor {
         }
     }
 
-    fn finish_gesture(&mut self, final_sample: Option<Motion>, cancelled: bool) {
+    fn finish_gesture(
+        &mut self,
+        final_sample: Option<Motion>,
+        cancelled: bool,
+        snap_on_cancel: bool,
+    ) {
         if self.viewport_gesture.is_none() {
             return;
         }
@@ -263,8 +268,12 @@ impl Reactor {
         let LayoutSystemKind::Scrolling(system) =
             &mut self.layout_manager.layout_engine.workspaces_mut()[s.workspace].layout_system;
         let release = if cancelled {
-            system.cancel_viewport_gesture(s.layout);
-            None
+            if snap_on_cancel && valid && visible {
+                system.snap_cancelled_viewport_gesture(s.layout, animate)
+            } else {
+                system.cancel_viewport_gesture(s.layout);
+                None
+            }
         } else {
             system.end_viewport_gesture(s.layout, s.timestamp, animate)
         };
@@ -341,7 +350,7 @@ impl Reactor {
         }
         // Reconcile cached viewport frames before the switch parks outgoing windows.
         // A late EndWindowAnimation would otherwise reapply the old visible frame.
-        self.finish_gesture(None, true);
+        self.finish_gesture(None, true, false);
         self.apply_event_outcome(outcome);
         if let Some(pattern) = haptic {
             let _ = crate::sys::haptics::perform_haptic(pattern);
@@ -361,7 +370,7 @@ mod tests {
     impl Reactor {
         fn gesture_tick(&mut self) {
             if self.viewport_gesture.as_ref().is_some_and(|s| !s.valid(self)) {
-                self.finish_gesture(None, true);
+                self.finish_gesture(None, true, false);
                 return;
             }
             if let Some(s) = &self.viewport_gesture
@@ -1237,5 +1246,35 @@ mod tests {
                 "seamless re-grab must not tear down window animation leases: {req:?}"
             );
         }
+    }
+
+    #[test]
+    fn cancelled_end_on_active_workspace_snaps_to_nearest_column_without_fling() {
+        let (mut r, _, _, motion) = setup_options_threshold(false, false, false, 0.25);
+        r.viewport_gesture.as_mut().unwrap().context.action.animate = Some(false);
+        let (workspace, layout) = {
+            let s = r.viewport_gesture.as_ref().unwrap();
+            (s.workspace, s.layout)
+        };
+        // Move halfway into column 1 with high velocity so a fling would overshoot
+        // further right, while a cancelled snap must settle cleanly on the nearest column.
+        motion.publish(sample(1, 0.35, 10));
+        r.gesture_tick();
+        motion.publish(sample(1, 0.45, 18));
+        r.gesture_tick();
+        r.gesture_event(Lifecycle::End {
+            sample: sample(1, 0.45, 18),
+            cancelled: true,
+        });
+        assert!(r.viewport_gesture.is_none());
+        let LayoutSystemKind::Scrolling(system) =
+            &r.layout_manager.layout_engine.workspaces()[workspace].layout_system;
+        let frames: Vec<_> =
+            crate::layout_engine::systems::scrolling::tests::presented_frames(system, layout)
+                .collect();
+        assert!(
+            frames.iter().any(|(_, frame)| frame.origin.x.abs() < 1.0),
+            "cancelled gesture on the active workspace must snap a column to the left edge: {frames:?}"
+        );
     }
 }

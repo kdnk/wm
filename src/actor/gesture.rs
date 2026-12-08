@@ -12,7 +12,6 @@ use parking_lot::Mutex;
 
 use crate::actor::reactor::{Event, Sender};
 use crate::common::config::{Config, HapticPattern, SwipeAxis};
-use crate::sys::dispatch::{DispatchExt, gesture_deadline_queue};
 use crate::sys::geometry::CGRectExt;
 use crate::sys::gesture::{Owner, Ownership};
 use crate::sys::screen::SpaceId;
@@ -375,7 +374,6 @@ struct DeviceSession {
     still_since: Option<Duration>,
     sample: Motion,
     max_contacts: usize,
-    lifting: Option<Duration>,
 }
 impl DeviceSession {
     fn new(context: Context, settings: Settings, scrolling_available: bool) -> Self {
@@ -409,15 +407,14 @@ impl DeviceSession {
             stationary: true,
             still_since: None,
             max_contacts: 0,
-            lifting: None,
         }
     }
 
-    fn end(&mut self, tx: &Sender, cancelled: bool, timestamp: Duration) {
+    fn end(&mut self, tx: &Sender, cancelled: bool, timestamp: Option<Duration>) {
         if self.active {
             // Preserve the last full-contact timestamp across staggered lifts so
             // velocity is not diluted by partial-lift frames.
-            if cancelled || self.lifting.is_none() {
+            if let Some(timestamp) = timestamp {
                 self.sample.timestamp = timestamp;
             }
             tx.send(Event::Gesture(Lifecycle::End { sample: self.sample, cancelled }));
@@ -425,7 +422,6 @@ impl DeviceSession {
         }
         // Ownership persists to suppress native delivery through its actual end.
         self.blocked = true;
-        self.lifting = None;
     }
 
     /// Semantic end is idempotent, including after a recognizer topology end/timeout.
@@ -438,35 +434,26 @@ impl DeviceSession {
         control: &Control,
     ) {
         if !control.valid(self.context.epoch) {
-            self.end(tx, true, time);
+            self.end(tx, true, Some(time));
             self.owner = Owner::System;
         }
-        if self.lifting.is_some_and(|deadline| time >= deadline) {
-            self.end(tx, true, time);
-        }
         if count == 0 {
-            self.end(tx, false, time);
-            return;
-        }
-        if self.lifting.is_some() {
-            if count >= self.recognizer.required_finger_count {
-                self.end(tx, true, time);
-            }
+            self.end(tx, false, Some(time));
             return;
         }
         if self.blocked || self.owner == Owner::System {
             return;
         }
         if self.owner == Owner::Wm && count < self.recognizer.required_finger_count {
-            // Real lifts are staggered. Freeze the last complete frame while
-            // waiting briefly for full lift; persistent topology changes cancel.
-            self.blocked = true;
-            self.lifting = Some(time + Duration::from_millis(50));
+            // Real lifts are staggered and often leave one finger down for cursor
+            // movement. Release immediately with the last full-contact timestamp
+            // and block re-arming until all fingers lift.
+            self.end(tx, false, None);
             return;
         }
         if self.owner == Owner::Undecided {
             if count < self.max_contacts || count > self.max_fingers {
-                self.end(tx, true, time);
+                self.end(tx, true, Some(time));
                 self.owner = Owner::System;
                 return;
             }
@@ -595,13 +582,13 @@ impl DeviceSession {
                 GesturePhase::Ended(reason) => self.end(
                     tx,
                     !matches!(reason, GestureEndReason::Lifted | GestureEndReason::TimedOut),
-                    time,
+                    Some(time),
                 ),
-                GesturePhase::Cancelled | GesturePhase::Failed => self.end(tx, true, time),
+                GesturePhase::Cancelled | GesturePhase::Failed => self.end(tx, true, Some(time)),
                 _ => {}
             }
         } else if let GestureEvent::UnresolvedEnded(_) = event {
-            self.end(tx, true, time);
+            self.end(tx, true, Some(time));
             self.owner = Owner::System;
         }
     }
@@ -628,7 +615,7 @@ impl DeviceInput {
             multitouch::ContactEvent::Reset => {
                 let Self { session, control, tx, .. } = &mut *input;
                 if let Some(s) = session {
-                    s.end(tx, true, time);
+                    s.end(tx, true, Some(time));
                     s.owner = Owner::System;
                     control.retire_session(s.context.epoch, s.sample.session);
                 }
@@ -660,7 +647,6 @@ impl DeviceInput {
         }
         let Self { session, tx, control, .. } = &mut *input;
         let Some(s) = session else { return };
-        let prior_lift = s.lifting;
         s.frame(contacts, count, time, tx, control);
         {
             let routing = control.routing.lock();
@@ -683,39 +669,11 @@ impl DeviceInput {
                 };
             }
         }
-        if prior_lift != s.lifting
-            && let Some(deadline) = s.lifting
-        {
-            let weak = Arc::downgrade(state);
-            let session = s.sample.session;
-            let delay = deadline.saturating_sub(time).as_nanos() as i64;
-            gesture_deadline_queue().after_f_s(
-                dispatchr::time::Time::new_after(dispatchr::time::Time::NOW, delay),
-                (weak, session, deadline),
-                |(state, session, deadline)| {
-                    if let Some(state) = state.upgrade() {
-                        state.lock().expire_lift(session, deadline);
-                    }
-                },
-            );
-        }
-    }
-
-    fn expire_lift(&mut self, session: u64, deadline: Duration) {
-        let Some(s) = &mut self.session else { return };
-        if s.sample.session != session || s.lifting != Some(deadline) {
-            return;
-        }
-        let time = self.origin.elapsed();
-        if !self.control.valid(s.context.epoch) || time >= deadline {
-            s.end(&self.tx, true, time);
-        }
     }
 
     fn finish(&mut self, cancelled: bool, time: Duration) {
         if let Some(mut s) = self.session.take() {
-            let expired = s.lifting.is_some_and(|deadline| time >= deadline);
-            s.end(&self.tx, cancelled || expired, time);
+            s.end(&self.tx, cancelled, Some(time));
             let mut routing = self.control.routing.lock();
             if routing.ui_session == s.sample.session {
                 routing.ui_session = 0;
@@ -948,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_lift_deadline_cancels_without_another_contact_frame() {
+    fn partial_lift_releases_immediately_and_blocks_rearm_until_full_lift() {
         let (session, control, tx, mut rx) = setup(true);
         control.routing.lock().ui_session = 1;
         let input = Arc::new(Mutex::new(DeviceInput {
@@ -965,65 +923,41 @@ mod tests {
             rx.try_recv().unwrap().1,
             Event::Gesture(Lifecycle::Begin { .. })
         ));
-        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
-        let receiver = std::thread::spawn(move || {
-            ended_tx.send(rx.blocking_recv().unwrap().1).unwrap();
-            rx
-        });
-        let event = ended_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(matches!(
-            event,
-            Event::Gesture(Lifecycle::End { cancelled: true, .. })
+            rx.try_recv().unwrap().1,
+            Event::Gesture(Lifecycle::End { cancelled: false, .. })
         ));
-        let mut rx = receiver.join().unwrap();
+        DeviceInput::deliver(&input, multitouch::ContactEvent::Frame(&frame(3, 0.7, 0.5)));
+        assert!(rx.try_recv().is_err());
         DeviceInput::deliver(&input, multitouch::ContactEvent::Frame(&[]));
         assert!(rx.try_recv().is_err());
     }
 
     #[test]
-    fn delayed_lift_is_stale_safe_and_reset_requires_a_full_lift() {
-        for full_lift in [false, true] {
-            let (mut session, control, tx, mut rx) = setup(true);
-            // A deadline from the prior stroke cannot cancel this active session.
-            session.active = true;
-            session.lifting = Some(Duration::from_millis(50));
-            control.routing.lock().ui_session = 1;
-            control.owner.lock().session = 1;
-            let input = Arc::new(Mutex::new(DeviceInput {
-                session: Some(session),
-                control: control.clone(),
-
-                tx,
-                origin: Instant::now() - Duration::from_millis(60),
-                last_count: 2,
-            }));
-            input.lock().expire_lift(99, Duration::from_millis(50));
-            input.lock().expire_lift(1, Duration::from_millis(49));
-            assert!(rx.try_recv().is_err());
-            if full_lift {
-                DeviceInput::deliver(&input, multitouch::ContactEvent::Frame(&[]));
-            } else {
-                input.lock().expire_lift(1, Duration::from_millis(50));
-            }
-            assert!(matches!(
-                rx.try_recv().unwrap().1,
-                Event::Gesture(Lifecycle::End { cancelled: true, .. })
-            ));
-            input.lock().expire_lift(1, Duration::from_millis(50));
-            if full_lift {
-                assert!(input.lock().session.is_none());
-                assert!(rx.try_recv().is_err());
-                continue;
-            }
-            DeviceInput::deliver(&input, multitouch::ContactEvent::Reset);
-            for x in [0.5, 0.6, 0.7] {
-                DeviceInput::deliver(&input, multitouch::ContactEvent::Frame(&frame(3, x, 0.5)));
-            }
-            assert!(rx.try_recv().is_err());
-            assert_eq!(control.owner.lock().owner, Owner::System);
-            DeviceInput::deliver(&input, multitouch::ContactEvent::Frame(&[]));
-            assert!(input.lock().session.is_none());
+    fn contact_reset_cancels_active_session_and_requires_a_full_lift() {
+        let (mut session, control, tx, mut rx) = setup(true);
+        session.active = true;
+        control.routing.lock().ui_session = 1;
+        control.owner.lock().session = 1;
+        let input = Arc::new(Mutex::new(DeviceInput {
+            session: Some(session),
+            control: control.clone(),
+            tx,
+            origin: Instant::now(),
+            last_count: 3,
+        }));
+        DeviceInput::deliver(&input, multitouch::ContactEvent::Reset);
+        assert!(matches!(
+            rx.try_recv().unwrap().1,
+            Event::Gesture(Lifecycle::End { cancelled: true, .. })
+        ));
+        for x in [0.5, 0.6, 0.7] {
+            DeviceInput::deliver(&input, multitouch::ContactEvent::Frame(&frame(3, x, 0.5)));
         }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(control.owner.lock().owner, Owner::System);
+        DeviceInput::deliver(&input, multitouch::ContactEvent::Frame(&[]));
+        assert!(input.lock().session.is_none());
     }
 
     fn frame(count: usize, x: f32, y: f32) -> Vec<Contact> {
@@ -1549,18 +1483,19 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
     #[test]
-    fn partial_lift_that_stays_down_cancels_and_never_rearms() {
+    fn partial_lift_that_stays_down_releases_cleanly_and_never_rearms() {
         let (mut s, c, tx, mut rx) = setup(true);
         s.frame(&frame(3, 0.5, 0.5), 3, Duration::ZERO, &tx, &c);
         s.frame(&frame(3, 0.55, 0.5), 3, Duration::from_millis(10), &tx, &c);
         rx.try_recv().unwrap();
         s.frame(&frame(2, 0.55, 0.5), 2, Duration::from_millis(20), &tx, &c);
-        assert!(rx.try_recv().is_err());
+        let Event::Gesture(Lifecycle::End { sample, cancelled }) = rx.try_recv().unwrap().1 else {
+            panic!("release");
+        };
+        assert!(!cancelled);
+        assert_eq!(sample.timestamp, Duration::from_millis(10));
         s.frame(&frame(2, 0.55, 0.5), 2, Duration::from_millis(75), &tx, &c);
-        assert!(matches!(
-            rx.try_recv().unwrap().1,
-            Event::Gesture(Lifecycle::End { cancelled: true, .. })
-        ));
+        assert!(rx.try_recv().is_err());
         s.frame(&frame(3, 0.7, 0.5), 3, Duration::from_millis(80), &tx, &c);
         assert!(rx.try_recv().is_err());
         s.frame(&[], 0, Duration::from_millis(90), &tx, &c);
