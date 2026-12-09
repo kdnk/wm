@@ -3058,10 +3058,12 @@ mod tests {
         input.bindings.borrow_mut().enable();
 
         let b = CGEvent::new_keyboard_event(None, 11, true).unwrap();
+        CGEvent::set_flags(Some(&b), CGEventFlags::empty());
         assert!(!input.on_event(CGEventType::KeyDown, &b, None));
         assert_eq!(input.bindings.borrow().active_name(), "resize");
 
         let a = CGEvent::new_keyboard_event(None, 0, true).unwrap();
+        CGEvent::set_flags(Some(&a), CGEventFlags::empty());
         assert!(input.on_event(CGEventType::KeyDown, &a, None));
         assert!(wm_rx.try_recv().is_err());
 
@@ -3070,6 +3072,7 @@ mod tests {
         assert_eq!(input.bindings.borrow().active_name(), "resize");
 
         let escape = CGEvent::new_keyboard_event(None, 53, true).unwrap();
+        CGEvent::set_flags(Some(&escape), CGEventFlags::empty());
         assert!(!input.on_event(CGEventType::KeyDown, &escape, None));
         assert_eq!(input.bindings.borrow().active_name(), "default");
 

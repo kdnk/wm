@@ -13018,11 +13018,13 @@ fn ax_reclassification_updates_blocking_and_preserves_native_only_identity() {
     assert!(reactor.transient_blocks_mouse_focus());
     window_server::set_window_spaces_override(native.id, Some(vec![]));
     window_server::set_window_ordered_in_override(native.id, Some(false));
+    window_server::set_window_suitability_override(native.id, Some(false));
     reactor.handle_event(Event::WindowServerDestroyed(
         native.id,
         space,
         SpaceEventKind::User,
     ));
+    window_server::set_window_suitability_override(native.id, None);
     window_server::set_window_spaces_override(native.id, None);
     window_server::set_window_ordered_in_override(native.id, None);
     assert!(!reactor.transient_blocks_mouse_focus());
