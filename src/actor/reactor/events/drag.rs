@@ -112,7 +112,6 @@ pub fn handle_mouse_up(
             action: target.intent.action,
         }) {
             needs_layout = true;
-            outcome.drop_haptic = drag.haptics_enabled;
             outcome.finish_drop_preview = true;
         }
     }
@@ -241,7 +240,6 @@ mod tests {
         } else {
             WindowId::new(99, 1)
         };
-        reactor.drag_manager.haptics_enabled = false;
         reactor.drag_manager.actor.begin_native(
             DragSource {
                 window: source,
@@ -283,10 +281,9 @@ mod tests {
     }
 
     #[test]
-    fn accepted_drop_requests_preview_handoff_even_without_haptics() {
+    fn accepted_drop_requests_preview_handoff() {
         let outcome = drop_outcome(true);
         assert!(outcome.finish_drop_preview);
-        assert!(!outcome.drop_haptic);
         assert_eq!(outcome.arrange.passes, 1);
     }
 

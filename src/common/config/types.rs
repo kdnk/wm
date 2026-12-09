@@ -614,9 +614,8 @@ pub enum MouseDropAction {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
 #[serde(deny_unknown_fields)]
 pub struct DragDropSettings {
-    /// Enable trackpad feedback after a successful window drop.
-    #[serde(default = "yes")]
-    pub haptics_enabled: bool,
+    #[serde(default, skip_serializing, rename = "haptics_enabled")]
+    _legacy_haptics_enabled: serde::de::IgnoredAny,
     /// Enables native drag targeting and modifier mouse actions.
     #[serde(default = "yes")]
     pub enabled: bool,
@@ -649,7 +648,7 @@ impl Default for DragDropSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            haptics_enabled: true,
+            _legacy_haptics_enabled: serde::de::IgnoredAny,
             modifier: MouseModifier::Fn,
             action1: MouseAction::Move,
             action2: MouseAction::None,

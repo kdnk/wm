@@ -642,6 +642,24 @@ fn drag_drop_settings_take_precedence_over_legacy_window_snapping() {
 }
 
 #[test]
+fn legacy_drop_haptics_are_ignored_in_config_and_snapshots() {
+    for enabled in [true, false] {
+        let config = Config::parse(&format!(
+            "[settings.drag_drop]\nhaptics_enabled = {enabled}\ndrop_action = \"stack\"\n[keys]"
+        ))
+        .unwrap();
+        assert_eq!(config.settings.drag_drop.drop_action, MouseDropAction::Stack);
+
+        let mut snapshot = serde_json::to_value(&config).unwrap();
+        let drag_drop = &mut snapshot["settings"]["drag_drop"];
+        assert!(drag_drop.get("haptics_enabled").is_none());
+        drag_drop["haptics_enabled"] = serde_json::json!(enabled);
+        let restored: Config = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(restored.settings.drag_drop, config.settings.drag_drop);
+    }
+}
+
+#[test]
 fn invalid_drop_zone_fraction_has_clear_validation_error() {
     let mut cfg = Config::default();
     cfg.settings.drag_drop.drop_zone_fraction = 0.09;
