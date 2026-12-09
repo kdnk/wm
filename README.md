@@ -77,6 +77,11 @@ and draws them behind the moving windows while their apps catch up. At an edge
 shared with another display, click the visible slice to bring its window back
 into view.
 
+Run `wm --doctor` to check Accessibility and Screen Recording access before you
+start wm. The command reads the current grants and exits with status 1 if either
+is missing. The result applies to that invocation of wm. macOS can report
+different grants when wm runs as a launchd service.
+
 ```sh
 wm service install
 wm service start

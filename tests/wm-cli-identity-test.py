@@ -22,6 +22,27 @@ def command_help(binary, arguments, environment):
     return result.stdout
 
 
+def check_doctor(binary, environment):
+    with tempfile.TemporaryDirectory(prefix="wm-doctor-") as directory:
+        home = Path(directory)
+        env = dict(environment, HOME=str(home))
+        result = run(binary, ["--doctor"], env)
+        statuses = re.findall(r"^(Accessibility|Screen Recording): (granted|missing)$",
+                              result.stdout, re.M)
+        assert [name for name, _ in statuses] == ["Accessibility", "Screen Recording"], result
+        assert result.returncode == int(any(status == "missing" for _, status in statuses)), result
+        assert not result.stderr and not list(home.iterdir()), result
+        for name, status in statuses:
+            if status == "missing":
+                pane = "Accessibility" if name == "Accessibility" else "Screen & System Audio Recording"
+                assert f"System Settings > Privacy & Security > {pane}" in result.stdout, result
+
+        for arguments in [["--doctor", "--validate"], ["--doctor", "query", "windows"]]:
+            conflict = run(binary, arguments, env)
+            assert conflict.returncode == 2, conflict
+    print("PASS: wm --doctor reports both permissions without a daemon")
+
+
 def check_config_file(binary, environment):
     template = Path(__file__).resolve().parents[1] / "wm.default.toml"
     with tempfile.TemporaryDirectory(prefix="wm-config-check-") as directory:
@@ -149,6 +170,8 @@ def main():
     assert version.returncode == 0 and version.stdout.startswith("wm "), version
     help_text = command_help(binary, [], environment)
     assert "rift" not in help_text.lower(), help_text
+    assert "--doctor" in help_text, help_text
+    check_doctor(binary, environment)
     check_config_file(binary, environment)
     check_config_command_help(binary, environment)
     check_execute_wire_errors(binary, environment)

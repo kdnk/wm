@@ -5,6 +5,7 @@ use std::process;
 
 use clap::{Parser, Subcommand};
 use objc2::MainThreadMarker;
+use objc2_core_graphics::CGPreflightScreenCaptureAccess;
 use serde::de::value::{Error as DeserializeError, StrDeserializer};
 use serde::{Deserialize, Serialize};
 use wm_protocol::{DEFAULT_SERVICE_NAME, EventKind, WindowId, WmRequest, WmResponse};
@@ -15,6 +16,7 @@ use crate::actor::app::WindowId as InternalWindowId;
 use crate::common::config::{Config, config_file, restore_file};
 use crate::ipc::{WmMachClient, WmMachClientError};
 use crate::layout_engine::LayoutEngine;
+use crate::sys::accessibility::ax_is_trusted;
 use crate::sys::service::{ServiceCommands, handle_service_command};
 
 mod execute;
@@ -40,6 +42,13 @@ pub struct Cli {
     /// Check whether the saved layout snapshot can be loaded without starting wm.
     #[arg(long)]
     pub validate: bool,
+
+    /// Check Accessibility and Screen Recording access for this wm process.
+    ///
+    /// The check runs without starting the daemon or prompting for access. It
+    /// exits with status 0 if both permissions are granted and 1 otherwise.
+    #[arg(long, exclusive = true)]
+    doctor: bool,
 
     /// Record reactor events to the specified file path. Overwrites the file if
     /// exists.
@@ -157,6 +166,11 @@ impl Cli {
         }
 
         match command {
+            None if self.doctor => {
+                if !report_permissions() {
+                    process::exit(1);
+                }
+            }
             None if self.validate => {
                 let path = restore_file();
                 if let Err(error) = LayoutEngine::validate_file(path.clone()) {
@@ -206,6 +220,34 @@ impl Cli {
         }
         true
     }
+}
+
+fn report_permissions() -> bool {
+    let permissions = [
+        (
+            "Accessibility",
+            ax_is_trusted(),
+            "wm needs this permission to manage windows.",
+            "Accessibility",
+        ),
+        (
+            "Screen Recording",
+            CGPreflightScreenCaptureAccess(),
+            "wm needs this permission for window previews during fast swipes.",
+            "Screen & System Audio Recording (Screen Recording on older macOS versions)",
+        ),
+    ];
+
+    for (name, granted, purpose, pane) in permissions {
+        let status = if granted { "granted" } else { "missing" };
+        println!("{name}: {status}");
+        if !granted {
+            println!("  {purpose}");
+            println!("  Enable access in System Settings > Privacy & Security > {pane}.");
+        }
+    }
+
+    permissions.iter().all(|(_, granted, _, _)| *granted)
 }
 
 fn exit_with_error(error: impl std::fmt::Display) -> ! {
