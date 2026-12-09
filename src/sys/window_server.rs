@@ -19,6 +19,10 @@ use objc2_core_graphics::{
     CGError, CGWindowID, CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID,
     kCGWindowLayer, kCGWindowName, kCGWindowOwnerName,
 };
+#[cfg(not(test))]
+use objc2_core_graphics::{
+    CGWindowLevelForKey, CGWindowLevelKey, kCGWindowNumber, kCGWindowOwnerPID,
+};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
@@ -669,26 +673,45 @@ pub fn focus_desktop_window(screen: &ScreenInfo) -> bool {
     let Some(display_uuid) = screen.display_uuid_opt() else {
         return false;
     };
+    let focus_on_display = |id| {
+        let wsid = WindowServerId::new(id);
+        get_window(wsid).is_some_and(|info| {
+            info.layer < 0
+                && screen.frame.contains(info.frame.mid())
+                && make_key_window(info.pid, wsid).is_ok()
+        })
+    };
+
     let uuid = CFString::from_str(display_uuid);
     let displays = CFArray::from_objects(&[&*uuid]);
-    let Some(windows) = NonNull::new(unsafe {
+    let role_windows = NonNull::new(unsafe {
         SLSManagedDisplaysCopyRoleWindows(*G_CONNECTION, CFRetained::as_ptr(&displays).as_ptr(), 1)
-    }) else {
-        return false;
-    };
-    let windows = unsafe { CFRetained::from_raw(windows) };
-    windows.iter().any(|number| {
-        let Some(id) = number.as_i64().and_then(|id| u32::try_from(id).ok()) else {
-            return false;
-        };
-        let wsid = WindowServerId::new(id);
-        let Some(info) = get_window(wsid) else {
-            return false;
-        };
-        info.layer < 0
-            && screen.frame.contains(info.frame.mid())
-            && make_key_window(info.pid, wsid).is_ok()
+    });
+    if let Some(windows) = role_windows
+        && unsafe { CFRetained::from_raw(windows) }
+            .iter()
+            .filter_map(|number| u32::try_from(number.as_i64()?).ok())
+            .any(&focus_on_display)
+    {
+        return true;
+    }
+
+    // The role lookup can return a desktop window on another display.
+    let desktop_layer = CGWindowLevelForKey(CGWindowLevelKey::DesktopIconWindowLevelKey);
+    let finder_pids = crate::sys::app::running_bundle_pids("com.apple.finder");
+    get_windows_raw::<CFDictionary<CFString, CFType>>(
+        CGWindowListOption::OptionOnScreenOnly,
+        kCGNullWindowID,
+    )
+    .iter()
+    .filter(|window| {
+        get_num(window, unsafe { kCGWindowLayer }) == Some(i64::from(desktop_layer))
+            && get_num(window, unsafe { kCGWindowOwnerPID })
+                .and_then(|pid| pid_t::try_from(pid).ok())
+                .is_some_and(|pid| finder_pids.contains(&pid))
     })
+    .filter_map(|window| u32::try_from(get_num(&window, unsafe { kCGWindowNumber })?).ok())
+    .any(focus_on_display)
 }
 
 #[cfg(test)]
