@@ -2428,16 +2428,28 @@ impl LayoutSystem for ScrollingLayoutSystem {
         if let WindowDropAction::Move(direction) = action {
             return self.select_window(layout, source) && self.move_selection(layout, direction);
         }
-        if action == WindowDropAction::Swap {
-            return self.swap_windows(layout, source, target);
-        }
         let Some(state) = self.layouts.get_mut(layout) else {
             return false;
         };
-        state.transient_restore = None;
-        state.mutate(&self.settings, &self.inactive, |s| {
-            s.transfer(source, target, action, &self.inactive)
-        })
+        let viewport = (state.selected(&self.inactive) == Some(source))
+            .then(|| (state.viewport.clone(), state.rebase));
+        let changed = if action == WindowDropAction::Swap {
+            self.swap_windows(layout, source, target)
+        } else {
+            state.transient_restore = None;
+            state.mutate(&self.settings, &self.inactive, |state| {
+                state.transfer(source, target, action, &self.inactive)
+            })
+        };
+        if changed && let Some((viewport, rebase)) = viewport {
+            // Keep the viewport fixed while the tile moves to its drop destination.
+            let state = &mut self.layouts[layout];
+            state.viewport = viewport;
+            state.rebase = rebase;
+            state.reconcile_camera_bounds();
+            state.reveal(&self.settings);
+        }
+        changed
     }
 
     fn reorder_column(
@@ -4501,6 +4513,41 @@ pub(crate) mod tests {
         assert_eq!(column_members(&f), vec![vec![wid(1)], vec![wid(2)], vec![wid(
             3
         )]]);
+    }
+
+    #[test]
+    fn dropping_a_focused_tile_moves_it_to_the_drop_location() {
+        use crate::sys::geometry::CGRectExt;
+
+        for (source, target, action) in [
+            (2, 1, WindowDropAction::Swap),
+            (2, 1, WindowDropAction::Insert(Direction::Left)),
+            (1, 2, WindowDropAction::Swap),
+            (1, 2, WindowDropAction::Insert(Direction::Right)),
+        ] {
+            let mut f = Fixture::new(3);
+            f.select(source);
+            let target_frame = f.frame(target);
+            let mut drop_point = target_frame.mid();
+            match action {
+                WindowDropAction::Insert(Direction::Left) => {
+                    drop_point.x = target_frame.min().x + 10.0
+                }
+                WindowDropAction::Insert(Direction::Right) => {
+                    drop_point.x = target_frame.max().x - 10.0
+                }
+                _ => {}
+            }
+
+            f.drop(source, target, action);
+
+            assert_eq!(f.selected(), Some(wid(source)));
+            let frame = f.frame(source);
+            assert!(
+                frame.contains(drop_point),
+                "{action:?}: dropped window {frame:?} should contain {drop_point:?}"
+            );
+        }
     }
 
     #[test]

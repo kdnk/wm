@@ -15433,7 +15433,15 @@ fn tiled_drag_drop_seam_noop_and_vertical_split_previews() {
         let gap_mid_x = (b_frame.max().x + c_frame.min().x) / 2.0;
         assert!((c_west_preview.preview_area.mid().x - gap_mid_x).abs() < 1e-6);
 
+        // WindowServer can still hit the old neighbor before the new frames are applied.
+        window_server::set_window_under_cursor_override(Some(Some(
+            reactor.test_window_server_id(c),
+        )));
         finish_drag(&mut reactor, wsid);
+        assert_eq!(
+            reactor.layout_manager.layout_engine.selected_window(space),
+            Some(a)
+        );
         let frames = test_layout(&mut reactor, space, screen);
         let mut ordered: Vec<(WindowId, f64)> =
             frames.into_iter().map(|(w, f)| (w, f.min().x)).collect();

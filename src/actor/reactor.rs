@@ -2960,7 +2960,9 @@ impl Reactor {
                     self,
                     interaction_workflow::MouseUpPayload { button, final_space },
                 )?;
-                if let Some(window) = self.window_id_under_cursor()
+                // A committed drop owns layout selection. Hit testing still uses the old frames.
+                if !outcome.finish_drop_preview
+                    && let Some(window) = self.window_id_under_cursor()
                     && let Some(space) = self
                         .assigned_space_for_window_id(window)
                         .or_else(|| self.best_space_for_window_id(window))
