@@ -18,6 +18,7 @@ pub struct WindowLayoutConstraints {
     pub min_height: f64,
     pub max_width: f64,
     pub max_height: f64,
+    pub(crate) width_readback: Option<(f64, f64)>,
 }
 
 impl WindowLayoutConstraints {
@@ -41,6 +42,7 @@ impl WindowLayoutConstraints {
             min_height,
             max_width,
             max_height,
+            width_readback: self.width_readback,
         }
     }
 
@@ -380,6 +382,7 @@ mod tests {
             min_height: 470.0,
             max_width: 723.0,
             max_height: 0.0,
+            width_readback: None,
         }
         .normalized();
 
@@ -400,6 +403,7 @@ mod tests {
             min_height: 0.0,
             max_width: 0.0,
             max_height: 0.0,
+            width_readback: None,
         }
         .normalized();
 
@@ -419,6 +423,7 @@ mod tests {
             min_height: 0.0,
             max_width: 0.0,
             max_height: 0.0,
+            width_readback: None,
         }
         .normalized();
 
@@ -439,6 +444,7 @@ mod tests {
             min_height: 0.0,
             max_width: 600.0,
             max_height: 480.0,
+            width_readback: None,
         }
         .normalized();
 

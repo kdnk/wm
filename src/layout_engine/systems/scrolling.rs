@@ -630,11 +630,7 @@ impl Geometry {
             } else {
                 min.max(fixed)
             };
-            columns.push(ColumnGeometry {
-                id: column.id,
-                world_x: x,
-                width,
-            });
+            let mut occupied_width = width;
             let available = (tiling.size.height
                 - gaps.inner.vertical * row_count.saturating_sub(1) as f64)
                 .max(0.0);
@@ -663,13 +659,24 @@ impl Geometry {
                 if c.max_width > 0.0 {
                     size.width = size.width.min(c.max_width);
                 }
+                if let Some((requested, accepted)) = c.width_readback
+                    && (size.width - requested).abs() <= 1.0
+                {
+                    size.width = size.width.max(accepted);
+                    occupied_width = occupied_width.max(size.width);
+                }
                 if c.max_height > 0.0 {
                     size.height = size.height.min(c.max_height);
                 }
                 frames.push((wid, CGRect::new(CGPoint::new(x, y), size)));
                 y += height + gaps.inner.vertical;
             }
-            x += width + gaps.inner.horizontal;
+            columns.push(ColumnGeometry {
+                id: column.id,
+                world_x: x,
+                width: occupied_width,
+            });
+            x += occupied_width + gaps.inner.horizontal;
         }
         let mut geometry = Self {
             screen,

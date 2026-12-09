@@ -1699,6 +1699,23 @@ impl LayoutEngine {
         }
     }
 
+    pub(crate) fn record_width_readback(
+        &mut self,
+        window: WindowId,
+        requested: f64,
+        accepted: f64,
+    ) -> bool {
+        let Some(constraints) = self.window_layout_constraints.get_mut(&window) else {
+            return false;
+        };
+        let readback = Some((requested, accepted));
+        if constraints.width_readback == readback {
+            return false;
+        }
+        constraints.width_readback = readback;
+        true
+    }
+
     pub fn debug_tree(&self, space: SpaceId) { self.debug_tree_desc(space, "", false); }
 
     pub fn debug_tree_desc(&self, space: SpaceId, desc: &'static str, print: bool) {
@@ -1826,6 +1843,10 @@ impl LayoutEngine {
                 let space = self.workspaces[effects.workspace_id].space;
                 self.debug_tree(space);
                 let wid = info.window_id;
+                let width_readback = self
+                    .window_layout_constraints
+                    .get(&wid)
+                    .and_then(|constraints| constraints.width_readback);
                 self.window_layout_constraints.insert(
                     wid,
                     WindowLayoutConstraints {
@@ -1836,6 +1857,7 @@ impl LayoutEngine {
                         min_height: info.min_size.map_or(0.0, |s| s.height),
                         max_width: info.max_size.map_or(0.0, |s| s.width),
                         max_height: info.max_size.map_or(0.0, |s| s.height),
+                        width_readback,
                     }
                     .normalized(),
                 );
@@ -2068,6 +2090,9 @@ impl LayoutEngine {
                     return EventResponse::default();
                 }
                 if let Some(constraints) = self.window_layout_constraints.get_mut(&wid) {
+                    if (old_frame.size.width - new_frame.size.width).abs() > 0.5 {
+                        constraints.width_readback = None;
+                    }
                     constraints.locked_width = new_frame.size.width;
                 }
                 for (space, screen_frame, display_uuid) in screens.iter() {

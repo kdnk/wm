@@ -347,6 +347,64 @@ fn scrolling_width_commands_keep_adjacent_windows_together_during_resize() {
 }
 
 #[test]
+fn scrolling_layout_places_the_next_window_after_the_accepted_width() {
+    let (mut apps, mut reactor) = test_context();
+    let space = SpaceId::new(1);
+    let screen = CGRect::new(CGPoint::ZERO, CGSize::new(1920., 1080.));
+    let layout = &mut reactor.config.settings.layout;
+    layout.gaps = Default::default();
+    layout.scrolling.animate = Some(false);
+    layout.scrolling.column_width_ratio = 0.5;
+    layout.scrolling.min_column_width_ratio = 0.2;
+    layout.scrolling.preserve_window_sizes = false;
+    reactor.layout_manager.layout_engine.set_layout_settings(layout);
+    apps.make_app_and_settle_on_screen(&mut reactor, screen, space, 1, make_windows(2));
+    let mut windows = [WindowId::new(1, 1), WindowId::new(1, 2)];
+    windows.sort_by(|a, b| apps.windows[a].frame.min().x.total_cmp(&apps.windows[b].frame.min().x));
+    let [left, right] = windows;
+    reactor.send_layout_event(LayoutEvent::WindowFocused(space, left));
+    reactor.update_layout_or_warn(false, false, Some(space));
+    apps.simulate_until_quiet(&mut reactor);
+    assert_eq!(apps.windows[&left].frame.size.width, 960.);
+
+    reactor.handle_test_layout_command(LayoutCommand::ResizeWindowBy { amount: -0.25 });
+    let mut events = apps.simulate_events();
+    let (frame, txid) = events
+        .iter_mut()
+        .find_map(|event| match event {
+            Event::WindowFrameChanged(window, frame, Some(txid), Requested(true), _)
+                if *window == left =>
+            {
+                Some((frame, *txid))
+            }
+            _ => None,
+        })
+        .expect("left window received a resize request");
+    assert_eq!(frame.size.width, 480.);
+    frame.size.width = 500.;
+    apps.windows.get_mut(&left).unwrap().frame = *frame;
+    events.push(Event::WindowWidthAdjusted {
+        window: left,
+        txid,
+        requested: 480.,
+        accepted: 500.,
+    });
+    reactor.handle_events(events);
+    apps.simulate_until_quiet(&mut reactor);
+
+    let left_frame = apps.windows[&left].frame;
+    let right_frame = apps.windows[&right].frame;
+    assert_eq!(left_frame.size.width, 500.);
+    assert_eq!(left_frame.max().x, right_frame.min().x);
+
+    reactor.handle_test_layout_command(LayoutCommand::ResizeWindowBy { amount: -0.05 });
+    apps.simulate_until_quiet(&mut reactor);
+    let left_frame = apps.windows[&left].frame;
+    assert!(left_frame.size.width < 480.);
+    assert_eq!(left_frame.max().x, apps.windows[&right].frame.min().x);
+}
+
+#[test]
 fn no_op_layout_command_does_not_schedule_arrange() {
     let mut reactor = test_reactor();
     let screen = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1000., 1000.));

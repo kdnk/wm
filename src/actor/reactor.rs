@@ -387,6 +387,12 @@ pub enum Event {
         Requested,
         Option<MouseState>,
     ),
+    WindowWidthAdjusted {
+        window: WindowId,
+        txid: TransactionId,
+        requested: f64,
+        accepted: f64,
+    },
     WindowTitleChanged(WindowId, String),
     MenuOpened(pid_t),
     MenuWindowOpened(pid_t, WindowServerId),
@@ -1431,6 +1437,7 @@ impl Reactor {
                 | Event::WindowServerDestroyed(..)
                 | Event::WindowServerAppeared(..)
                 | Event::WindowFrameChanged(..)
+                | Event::WindowWidthAdjusted { .. }
                 | Event::WindowMinimized(..)
                 | Event::WindowDeminiaturized(..)
                 | Event::WindowTitleChanged(..)
@@ -1787,6 +1794,7 @@ impl Reactor {
         if !matches!(
             event,
             Event::WindowFrameChanged(_, _, _, Requested(true), _)
+                | Event::WindowWidthAdjusted { .. }
                 | Event::WindowTitleChanged(..)
                 | Event::MenuOpened(_)
                 | Event::MenuWindowOpened(..)
@@ -2444,6 +2452,45 @@ impl Reactor {
                 )?;
                 if was_unavailable != self.state.windows.is_temporarily_unavailable(wid) {
                     outcome.wm_events.push(WmEvent::OverviewChanged);
+                }
+                return Ok(outcome);
+            }
+            Event::WindowWidthAdjusted {
+                window,
+                txid,
+                requested,
+                accepted,
+            } => {
+                let mut outcome = EventOutcome::no_change();
+                let Some(space) = self.assigned_space_for_window_id(window) else {
+                    return Ok(outcome);
+                };
+                let engine = &mut self.layout_manager.layout_engine;
+                if !self.active_spaces.contains(&space)
+                    || !self.state.windows.can_place_window(window)
+                    || self.state.windows.workspace_for_window(window)
+                        != engine.workspaces().active_workspace(space)
+                    || engine.is_window_floating(window)
+                    || engine.active_layout_mode_at(space)
+                        != crate::common::config::LayoutMode::Scrolling
+                {
+                    return Ok(outcome);
+                }
+                let current = self
+                    .state
+                    .windows
+                    .window(window)
+                    .and_then(|state| state.info.sys_id)
+                    .and_then(|id| self.transaction_manager.store.get(&id));
+                if current.is_some_and(|record| {
+                    record.txid == txid
+                        && record
+                            .target
+                            .is_none_or(|frame| (frame.size.width - requested).abs() <= 1.)
+                }) && engine.record_width_readback(window, requested, accepted)
+                {
+                    outcome =
+                        EventOutcome::layout_changed(true).with_arrange_space_scope(Some(space));
                 }
                 return Ok(outcome);
             }

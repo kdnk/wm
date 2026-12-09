@@ -1826,13 +1826,11 @@ impl State {
                         None => continue,
                     };
 
-                    self.send_event(Event::WindowFrameChanged(
-                        wid,
-                        frame,
-                        Some(txid),
-                        Requested(true),
-                        None,
-                    ));
+                    let attempted_width = (mode == FrameMode::Full
+                        && authority.1.is_some()
+                        && authority.is_current())
+                    .then_some(desired.size.width);
+                    self.send_frame_readback(wid, frame, Some(txid), attempted_width);
                 }
             }
             Request::BeginWindowAnimation(wid, _) => {
@@ -1936,6 +1934,7 @@ impl State {
                 // Intermediate AX writes can be clamped while a growing column
                 // still overlaps the screen edge. The intended-frame cache is
                 // only a hint: repair against observed geometry once motion ends.
+                let mut attempted_width = None;
                 if let Some((requested, authority, source)) = last_animation_frame
                     && authority.is_current()
                     && !frame.same_as(source.target(requested, frame))
@@ -1964,15 +1963,15 @@ impl State {
                         Some(frame) => frame,
                         None => return Ok(false),
                     };
+                    if matches!(source, FrameSource::Ordinary | FrameSource::Viewport)
+                        && authority.1.is_some()
+                        && authority.is_current()
+                    {
+                        attempted_width = Some(target.size.width);
+                    }
                 }
                 self.window_mut(wid)?.last_known_frame = frame;
-                self.send_event(Event::WindowFrameChanged(
-                    wid,
-                    frame,
-                    txid,
-                    Requested(true),
-                    None,
-                ));
+                self.send_frame_readback(wid, frame, txid, attempted_width);
             }
             Request::Raise(wids, token, sequence_id, quiet) => {
                 self.raises_tx.send(RaiseRequest(wids, token, sequence_id, quiet));
@@ -2925,6 +2924,32 @@ impl State {
     }
 
     fn send_event(&self, event: Event) { self.events_tx.send(event); }
+
+    fn send_frame_readback(
+        &self,
+        window: WindowId,
+        frame: CGRect,
+        txid: Option<TransactionId>,
+        attempted_width: Option<f64>,
+    ) {
+        self.send_event(Event::WindowFrameChanged(
+            window,
+            frame,
+            txid,
+            Requested(true),
+            None,
+        ));
+        if let (Some(txid), Some(requested)) = (txid, attempted_width)
+            && frame.size.width > requested + 0.5
+        {
+            self.send_event(Event::WindowWidthAdjusted {
+                window,
+                txid,
+                requested,
+                accepted: frame.size.width,
+            });
+        }
+    }
 
     fn window(&self, wid: WindowId) -> Result<&AppWindowState, AxError> {
         assert_eq!(wid.pid, self.pid);
