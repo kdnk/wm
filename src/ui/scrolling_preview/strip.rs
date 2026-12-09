@@ -556,6 +556,7 @@ impl Strips {
         let missing = visible.iter().find(|slice| {
             !sources.get(&(space, slice.wid, slice.wsid)).is_some_and(|source| {
                 source.has_fresh_sample_for(source.last_native_frame.map(|f| f.size))
+                    && source.has_current_pixels_for_visible_window(screen, now)
             })
         });
         if let Some(slice) = missing {

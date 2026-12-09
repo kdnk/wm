@@ -259,6 +259,7 @@ impl Underlay {
 }
 
 const SIZE_TOLERANCE: f64 = 2.;
+const MAX_VISIBLE_SNAPSHOT_AGE: Duration = Duration::from_millis(250);
 const SIZE_POLL_INTERVAL: Duration = Duration::from_millis(40);
 const SIZE_REFRESH_SETTLE: Duration = Duration::from_millis(35);
 const SIZE_POLL_LIMIT: u8 = 15;
@@ -419,6 +420,13 @@ impl Source {
             _ => true,
         }
     }
+
+    fn has_current_pixels_for_visible_window(&self, screen: CGRect, now: Instant) -> bool {
+        self.last_native_frame.is_none_or(|frame| !substantially_visible(frame, screen))
+            || self.sample.as_ref().is_some_and(|sample| {
+                now.saturating_duration_since(sample.received_at()) <= MAX_VISIBLE_SNAPSHOT_AGE
+            })
+    }
 }
 
 struct Previews {
@@ -427,6 +435,11 @@ struct Previews {
     underlays: BTreeMap<SpaceId, Underlay>,
     recent_samples: VecDeque<(WindowId, WindowServerId, Instant, Option<CGSize>)>,
     sources: BTreeMap<(SpaceId, WindowId, WindowServerId), Source>,
+}
+
+fn substantially_visible(frame: CGRect, screen: CGRect) -> bool {
+    let visible = screen.intersection(&frame);
+    !visible.is_empty() && visible.size.width * 2.0 >= frame.size.width
 }
 
 fn capture_request(slice: &Slice, width_backing_size: &mut Option<CGSize>) -> PreviewSource {
@@ -447,8 +460,8 @@ fn capture_request(slice: &Slice, width_backing_size: &mut Option<CGSize>) -> Pr
         *width_backing_size = None;
         slice.frame.size
     };
-    let (mode, priority) = if slice.clip.is_some() {
-        (CaptureMode::Live, 2)
+    let (mode, priority, fps) = if slice.clip.is_some() {
+        (CaptureMode::Live, 2, 60.)
     } else if visible.is_none() {
         let distance = (slice.screen.min().x - slice.frame.max().x)
             .max(slice.frame.min().x - slice.screen.max().x)
@@ -460,13 +473,17 @@ fn capture_request(slice: &Slice, width_backing_size: &mut Option<CGSize>) -> Pr
         } else {
             -3
         };
-        (CaptureMode::Snapshot, priority)
+        (CaptureMode::Snapshot, priority, 60.)
     } else if cropped.is_some() {
-        (CaptureMode::Snapshot, 1)
+        (CaptureMode::Snapshot, 1, 60.)
     } else if slice.in_motion {
-        (CaptureMode::Live, 1)
+        (CaptureMode::Live, 1, 60.)
+    } else if slice.strip_eligible
+        && visible.is_some_and(|tile| substantially_visible(tile.crop, slice.screen))
+    {
+        (CaptureMode::Live, 0, 15.)
     } else {
-        (CaptureMode::Snapshot, 0)
+        (CaptureMode::Snapshot, 0, 60.)
     };
     PreviewSource {
         window_id: slice.wsid.as_u32(),
@@ -477,7 +494,7 @@ fn capture_request(slice: &Slice, width_backing_size: &mut Option<CGSize>) -> Pr
             height: (size.height * slice.scale).round().max(1.) as usize,
         },
         priority,
-        frame_interval: Duration::from_secs_f64(1. / 60.),
+        frame_interval: Duration::from_secs_f64(1. / fps),
     }
 }
 
@@ -1057,6 +1074,8 @@ mod tests {
             strip_epoch: 0,
         };
         let mut backing_size = None;
+        let idle_without_strip = capture_request(&tile, &mut backing_size);
+        tile.strip_eligible = true;
         let idle = capture_request(&tile, &mut backing_size);
         tile.in_motion = true;
         let moving = capture_request(&tile, &mut backing_size);
@@ -1074,10 +1093,20 @@ mod tests {
         );
         assert_eq!(
             (idle.mode, outside.mode),
-            (CaptureMode::Snapshot, CaptureMode::Snapshot)
+            (CaptureMode::Live, CaptureMode::Snapshot)
         );
+        assert_eq!(idle_without_strip.mode, CaptureMode::Snapshot);
+        assert!(idle.frame_interval > moving.frame_interval);
         assert!(clipped.priority > moving.priority && moving.priority > idle.priority);
         assert!(idle.priority > outside.priority && outside.priority < 0);
+
+        tile.in_motion = false;
+        tile.frame.origin.x = 925.;
+        tile.backing = Some(Backing::whole(tile.frame));
+        assert_eq!(
+            capture_request(&tile, &mut backing_size).mode,
+            CaptureMode::Snapshot
+        );
     }
 
     #[test]

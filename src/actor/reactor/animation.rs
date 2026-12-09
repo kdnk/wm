@@ -639,10 +639,12 @@ impl CameraAnimation {
         let in_motion = ongoing || progress < 1.0;
         let strip_eligible = self.preview.is_some()
             && !self.drag_active
-            && self.resize_backing.is_none()
+            && (!in_motion || self.resize_backing.is_none())
             && self.windows.len() >= 2
             && self.windows.iter().all(|window| {
-                !window.fixed && window.parent_offset.is_none() && window.motion.is_none()
+                !window.fixed
+                    && window.parent_offset.is_none()
+                    && (!in_motion || window.motion.is_none())
             });
         let resize_gate_eligible =
             self.preview.is_some() && !self.drag_active && self.resize_backing.is_some();
@@ -5697,5 +5699,11 @@ mod tests {
             matches!(rx.try_recv(), Ok((_, Request::InteractiveFramesPending(_)))),
             "native resize must proceed after underlay gate ack"
         );
+
+        camera.sample(camera.geometry_started + camera.duration);
+        let settled = observer.snapshot();
+        let slices = &settled[&camera.identity.space].slices;
+        assert!(!slices.is_empty());
+        assert!(slices.iter().all(|s| s.strip_eligible && !s.in_motion));
     }
 }
