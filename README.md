@@ -14,11 +14,14 @@ The installer downloads the latest macOS release for Apple silicon and verifies 
 
 `wm` now includes the former `wm-cli` commands. Update scripts and shortcuts to use `wm query`, `wm execute`, and `wm subscribe`. Existing `wm-cli` installations are left untouched. Older two-binary releases require a compatible older installer; see the [release installation notes](docs/release-signing.md#install-a-signed-release).
 
-Pass `--version TAG` to select a single-binary release, or `--prefix PATH` to change the installation prefix:
+To install a specific version from its release archive URL, pass `--url` after the pipe.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kdnk/wm/main/install.sh | sh -s -- --prefix "$HOME/.local"
+curl -fsSL https://raw.githubusercontent.com/kdnk/wm/main/install.sh | sh -s -- \
+  --url 'https://github.com/kdnk/wm/releases/download/v0.23.1/wm-universal-macos-0.23.1.tar.gz'
 ```
+
+You can also pass `--version v0.23.1` to select the same release. Use `--prefix PATH` to choose an installation directory.
 
 From a checkout, `python3 scripts/install-release.py` accepts the same options and a local `.tar.gz` archive for offline installation. The installer preserves the release signatures and your configuration. Service control remains explicit.
 

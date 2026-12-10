@@ -54,7 +54,14 @@ On macOS with Python 3.8 or later and curl, run:
 curl -fsSL https://raw.githubusercontent.com/kdnk/wm/main/install.sh | sh
 ```
 
-The bootstrap downloads the standalone Python installer to a temporary directory and forwards its arguments. No repository checkout or GitHub CLI is required. Use `sh -s -- --version TAG` after the pipe to select a release. From a checkout, `python3 scripts/install-release.py` also accepts a local release archive for offline installation.
+The bootstrap downloads the standalone Python installer to a temporary directory and forwards its arguments. No repository checkout or GitHub CLI is required. To install a specific version, pass its release archive URL.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kdnk/wm/main/install.sh | sh -s -- \
+  --url 'https://github.com/kdnk/wm/releases/download/v0.23.1/wm-universal-macos-0.23.1.tar.gz'
+```
+
+The URL must point to a versioned archive in `kdnk/wm` and include the same version in the tag and archive name. You can also pass `--version v0.23.1` after the pipe. From a checkout, `python3 scripts/install-release.py` accepts a local release archive for offline installation.
 
 The installer downloads public releases over HTTPS and checks the bundled certificate against its embedded SHA-256 pin before verifying the `git.kdnk.wm` identifier and signature. A test checks that the pin matches `assets/release-signing.pem`. The installer verifies every architecture before replacing installed files.
 

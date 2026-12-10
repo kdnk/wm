@@ -232,6 +232,38 @@ class ReleaseInstallerTests(unittest.TestCase):
         self.assertEqual(downloads[0][-1], "https://raw.githubusercontent.com/kdnk/wm/main/scripts/install-release.py")
         self.assertEqual(downloads[1][-1], "https://github.com/kdnk/wm/releases/download/v0.8.2/wm-universal-macos-0.8.2.tar.gz")
 
+    def test_bootstrap_installs_the_release_from_an_archive_url(self):
+        url = ("https://github.com/kdnk/wm/releases/download/v0.8.2%2Bbuild.1/"
+               "wm-universal-macos-0.8.2%2Bbuild.1.tar.gz")
+        self.bootstrap("--url", url, "--prefix", str(self.prefix),
+                       environment=dict(self.environment, INSTALL_TEST_TAG="v0.8.2+build.1"))
+        self.assertEqual((self.prefix / "bin/wm").read_bytes(), self.payload["wm"])
+        self.assertEqual([call[0] for call in self.calls()], ["uname", "curl", "curl", "codesign"])
+
+    def test_invalid_release_urls_preserve_installation(self):
+        self.seed_installation()
+        for url in (
+            "http://github.com/kdnk/wm/releases/download/v0.8.2/wm-universal-macos-0.8.2.tar.gz",
+            "https://github.com/elsewhere/wm/releases/download/v0.8.2/wm-universal-macos-0.8.2.tar.gz",
+            "https://github.com/kdnk/wm/releases/latest/download/wm-universal-macos-0.8.2.tar.gz",
+            "https://github.com/kdnk/wm/releases/download/v0.8.2/wm-universal-macos-0.8.3.tar.gz",
+            "https://github.com/kdnk/wm/releases/download/v0.8.2%2Fother/wm-universal-macos-0.8.2.tar.gz",
+            "https://github.com/kdnk/wm/releases/download/v0.8.2/wm-universal-macos-0.8.2.tar.gz?download=1",
+        ):
+            with self.subTest(url=url):
+                result = self.invoke("--url", url, successful=False)
+                self.assertIn("versioned kdnk/wm release archive URL", result.stderr)
+                self.assert_old_installation()
+        self.assertEqual(self.calls(), [])
+
+    def test_release_url_cannot_be_combined_with_other_sources(self):
+        url = "https://github.com/kdnk/wm/releases/download/v0.8.2/wm-universal-macos-0.8.2.tar.gz"
+        for arguments in (("--version", "v0.8.2"), (str(self.archive),)):
+            with self.subTest(arguments=arguments):
+                result = self.invoke("--url", url, *arguments, successful=False)
+                self.assertIn("not allowed with argument", result.stderr)
+        self.assertEqual(self.calls(), [])
+
     def test_bootstrap_never_executes_a_partial_download(self):
         self.seed_installation()
         result = self.bootstrap("--prefix", str(self.prefix), successful=False,

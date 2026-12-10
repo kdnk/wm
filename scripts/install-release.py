@@ -46,6 +46,20 @@ def certificate_der(path):
         raise InstallError(f"Invalid signing certificate: {path}") from error
 
 
+def release_archive_name(tag):
+    return f"wm-universal-macos-{tag[1:]}.tar.gz"
+
+
+def release_tag_from_url(url):
+    prefix = RELEASES_URL + "/download/"
+    if url.startswith(prefix):
+        encoded_tag, _, encoded_name = url[len(prefix):].partition("/")
+        tag = unquote(encoded_tag)
+        if re.fullmatch(VERSION_TAG, tag) and unquote(encoded_name) == release_archive_name(tag):
+            return tag
+    raise InstallError("Use a versioned kdnk/wm release archive URL with a matching tag and filename.")
+
+
 def download_release(tag, directory):
     if shutil.which("curl") is None:
         raise InstallError("curl is required to download a release; a local archive can be installed offline.")
@@ -58,7 +72,7 @@ def download_release(tag, directory):
         tag = unquote(latest[len(prefix):])
     if not re.fullmatch(VERSION_TAG, tag):
         raise InstallError("Release version must be a tag such as v0.8.2.")
-    name = f"wm-universal-macos-{tag[1:]}.tar.gz"
+    name = release_archive_name(tag)
     archive = directory / name
     run(*CURL, "--output", str(archive), f"{RELEASES_URL}/download/{tag}/{name}")
     return archive
@@ -155,20 +169,21 @@ def install(directory, prefix):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("archive", nargs="?", type=Path, help="install a local release archive")
-    parser.add_argument("--version", help="download a specific release tag, such as v0.8.2")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("archive", nargs="?", type=Path, help="install a local release archive")
+    source.add_argument("--version", help="download a specific release tag, such as v0.8.2")
+    source.add_argument("--url", help="download a versioned kdnk/wm release archive by URL")
     parser.add_argument("--prefix", type=Path, default=Path.home() / ".local")
     args = parser.parse_args()
-    if args.archive and args.version:
-        parser.error("archive and --version cannot be used together")
     if args.version and not re.fullmatch(VERSION_TAG, args.version):
         parser.error("--version must be a release tag such as v0.8.2")
+    tag = release_tag_from_url(args.url) if args.url is not None else args.version
     prefix = Path(os.path.abspath(args.prefix.expanduser()))
     with tempfile.TemporaryDirectory(prefix="wm-release-") as temporary:
         scratch = Path(temporary)
         archive = args.archive
         if archive is None:
-            archive = download_release(args.version, scratch)
+            archive = download_release(tag, scratch)
         extracted = scratch / "extracted"
         extracted.mkdir()
         extract_archive(archive, extracted)
