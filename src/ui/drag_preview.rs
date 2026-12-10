@@ -95,7 +95,7 @@ impl PreviewAppearance {
                     backdrop.setHidden(true);
                 }
             }
-            PreviewKind::Tile | PreviewKind::Stack => {
+            PreviewKind::Swap | PreviewKind::Tile | PreviewKind::Stack => {
                 let border = if self.increase_contrast {
                     &*CONTRAST_BORDER
                 } else {
@@ -106,13 +106,14 @@ impl PreviewAppearance {
                 shape.setBorderWidth(if self.increase_contrast { 3.0 } else { 2.0 });
                 card.setBorderColor(Some(border));
                 card.setBorderWidth(if self.increase_contrast { 2.0 } else { 1.0 });
-                tint.setBackgroundColor(Some(if self.reduce_transparency {
+                let fill: &CGColor = if self.reduce_transparency {
                     &OPAQUE_FILL
                 } else if self.increase_contrast {
                     &CONTRAST_FILL
                 } else {
                     &FILL
-                }));
+                };
+                tint.setBackgroundColor((kind != PreviewKind::Swap).then_some(fill));
                 card.setBackgroundColor(Some(
                     if self.reduce_transparency || self.increase_contrast {
                         &OPAQUE_STACK_FILL
@@ -122,7 +123,7 @@ impl PreviewAppearance {
                 ));
                 card.setOpacity(if kind == PreviewKind::Stack { 1.0 } else { 0.0 });
                 if let Some(backdrop) = backdrop {
-                    backdrop.setHidden(self.reduce_transparency);
+                    backdrop.setHidden(self.reduce_transparency || kind == PreviewKind::Swap);
                 }
             }
         });
@@ -325,6 +326,13 @@ impl DragPreview {
         } else {
             MOTION_DURATION
         };
+        let frame_duration = if matches!(self.style, PreviewKind::Tile | PreviewKind::Stack)
+            && matches!(style, PreviewKind::Tile | PreviewKind::Stack)
+        {
+            duration
+        } else {
+            0.0
+        };
         if style_changed || settle_motion {
             fade(
                 &self.card,
@@ -333,7 +341,7 @@ impl DragPreview {
                 } else {
                     0.0
                 },
-                duration,
+                frame_duration,
             );
             self.style = style;
         }
@@ -347,26 +355,28 @@ impl DragPreview {
             );
             self.appearance = appearance;
         }
-        if frame_changed || !tracking || settle_motion {
-            let presented = self.presented_frame();
-            let started = CACurrentMediaTime();
-            let fading = unsafe { self.stage.presentationLayer() }
-                .is_some_and(|layer| layer.opacity() > 0.0);
-            let from = if (tracking || fading) && duration > 0.0 {
-                presented
+        if frame_changed || !tracking || settle_motion || (style_changed && frame_duration == 0.0) {
+            let from = if frame_duration > 0.0
+                && (tracking
+                    || self.visibility == Visibility::Committed
+                        && unsafe { self.stage.presentationLayer() }
+                            .is_some_and(|layer| layer.opacity() > 0.0))
+            {
+                self.presented_frame()
             } else {
                 frame
             };
-            let initial = if tracking {
-                self.motion.map_or_else(
-                    || RectSample::stationary(from),
-                    |motion| motion.presented(from, started),
-                )
-            } else {
-                RectSample::stationary(from)
+            let started = CACurrentMediaTime();
+            let initial = match self.motion {
+                Some(motion) if tracking && frame_duration > 0.0 => motion.presented(from, started),
+                _ => RectSample::stationary(from),
             };
-            let geometry =
-                PreviewGeometry::new(initial, frame, duration > 0.0, self.shape.contentsScale());
+            let geometry = PreviewGeometry::new(
+                initial,
+                frame,
+                frame_duration > 0.0,
+                self.shape.contentsScale(),
+            );
             let prepared = self.prepare_geometry(&geometry);
             let transaction = WindowTransaction::new()?;
             transaction.set_rounded_frame(&self.window, geometry.carrier, 0.0)?;
@@ -408,7 +418,9 @@ impl DragPreview {
         if self.visibility != Visibility::Tracking {
             return std::time::Duration::ZERO;
         }
-        let duration = if NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
+        let duration = if visibility == Visibility::Hidden
+            || NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+        {
             0.0
         } else {
             EXIT_DURATION

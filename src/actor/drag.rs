@@ -24,6 +24,7 @@ const SEAM_WIDTH: f64 = 6.0;
 const SEAM_VERTICAL_INSET: f64 = 8.0;
 const SEAM_EDGE_MARGIN: f64 = 2.0;
 const SEAM_MAX_GAP: f64 = 64.0;
+const DROP_GUTTER: f64 = SEAM_MAX_GAP / 2.0;
 const COLUMN_TOLERANCE: f64 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -289,14 +290,6 @@ impl DragActor {
             .intent()
             .is_some_and(|current| current.window == intent.window && current.zone == intent.zone)
         {
-            return false;
-        }
-        if intent.window == session.source.window
-            && !matches!(intent.action, WindowDropAction::Move(_))
-        {
-            if matches!(resolution, PreviewResolution::NoOp) {
-                session.target = TargetState::NoOp(intent);
-            }
             return false;
         }
         match resolution {
@@ -732,56 +725,51 @@ fn hit_test_available(
         }
     }
 
-    if let Some(source) = source
-        && let Some(space) = source.current_space
-        && let Some(zone) = classify_zone(source.origin_frame, point, fraction)
-    {
-        if let (None, WindowDropAction::Insert(direction)) =
-            (scene.action_override, resolve_action(zone, center))
-            && !scene.source_neighbors[match direction {
-                Direction::Left => 0,
-                Direction::Right => 1,
-                Direction::Up => 2,
-                Direction::Down => 3,
-            }]
-            && !unavailable.contains(&(source.window, zone, WindowDropAction::Move(direction)))
+    if let Some(source) = source {
+        let frame = source.origin_frame;
+        if point.y >= frame.min().y
+            && point.y <= frame.max().y
+            && point.x >= frame.min().x - DROP_GUTTER
+            && point.x <= frame.max().x + DROP_GUTTER
+            && let Some(zone @ (DropZone::West | DropZone::East)) = classify_zone(
+                frame,
+                CGPoint::new(point.x.clamp(frame.min().x, frame.max().x), point.y),
+                fraction,
+            )
+            && let Some(target) = scene.targets.iter().find(|target| {
+                Some(target.window) == scene.source_column_member
+                    && Some(target.space) == source.current_space
+            })
+            && scene.action_override.is_none()
         {
-            return Some(DropIntent {
-                window: source.window,
-                space,
-                frame: source.origin_frame,
+            let action = resolve_action(zone, center);
+            return (!unavailable.contains(&(target.window, zone, action))).then_some(DropIntent {
+                window: target.window,
+                space: target.space,
+                frame: target.frame,
                 zone,
-                action: WindowDropAction::Move(direction),
+                action,
             });
         }
-        return None;
+        if contains(frame, point, 0.0) {
+            return None;
+        }
     }
 
-    let nearest = scene.targets.iter().enumerate().filter(|(_, target)| {
-        Some(target.window) != excluded
-            && target.frame.size.width > 0.0
-            && target.frame.size.height > 0.0
-    });
-    if unavailable.is_empty() {
-        let (_, target) = nearest.min_by(|(a_order, a), (b_order, b)| {
-            distance_to_rect_squared(a.frame, point)
-                .total_cmp(&distance_to_rect_squared(b.frame, point))
-                .then_with(|| a_order.cmp(b_order))
-        })?;
-        let clamped = CGPoint::new(
-            point.x.clamp(
-                target.frame.origin.x,
-                target.frame.origin.x + target.frame.size.width,
-            ),
-            point.y.clamp(
-                target.frame.origin.y,
-                target.frame.origin.y + target.frame.size.height,
-            ),
-        );
-        return intent_for(target, clamped);
-    }
-    nearest
+    scene
+        .targets
+        .iter()
+        .enumerate()
+        .filter(|(_, target)| {
+            Some(target.window) != excluded
+                && target.frame.size.width > 0.0
+                && target.frame.size.height > 0.0
+        })
         .filter_map(|(order, target)| {
+            let distance = distance_to_rect_squared(target.frame, point);
+            if source.is_some() && distance > DROP_GUTTER * DROP_GUTTER {
+                return None;
+            }
             let clamped = CGPoint::new(
                 point.x.clamp(
                     target.frame.origin.x,
@@ -793,11 +781,8 @@ fn hit_test_available(
                 ),
             );
             let intent = intent_for(target, clamped)?;
-            (!unavailable.contains(&(intent.window, intent.zone, intent.action))).then_some((
-                distance_to_rect_squared(target.frame, point),
-                order,
-                intent,
-            ))
+            (!unavailable.contains(&(intent.window, intent.zone, intent.action)))
+                .then_some((distance, order, intent))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
         .map(|(_, _, intent)| intent)
@@ -900,17 +885,44 @@ pub fn preview_area_for_intent(
             let bar_h = (col_max_y - col_min_y - 2.0 * inset).max(0.0);
             CGRect::new(CGPoint::new(bar_x, bar_y), CGSize::new(SEAM_WIDTH, bar_h))
         }
-        WindowDropAction::Insert(Direction::Up) => CGRect::new(
-            intent.frame.origin,
-            CGSize::new(intent.frame.size.width, intent.frame.size.height / 2.0),
-        ),
-        WindowDropAction::Insert(Direction::Down) => CGRect::new(
-            CGPoint::new(
-                intent.frame.origin.x,
-                intent.frame.origin.y + intent.frame.size.height / 2.0,
-            ),
-            CGSize::new(intent.frame.size.width, intent.frame.size.height / 2.0),
-        ),
+        WindowDropAction::Insert(direction @ (Direction::Up | Direction::Down)) => {
+            let above = direction == Direction::Up;
+            let edge = if above {
+                intent.frame.min().y
+            } else {
+                intent.frame.max().y
+            };
+            let gap = scene
+                .targets
+                .iter()
+                .filter(|target| target.space == intent.space)
+                .map(|target| target.frame)
+                .chain((source.origin_space == Some(intent.space)).then_some(source.origin_frame))
+                .filter(|frame| same_column(*frame, intent.frame))
+                .map(|frame| {
+                    if above {
+                        edge - frame.max().y
+                    } else {
+                        frame.min().y - edge
+                    }
+                })
+                .filter(|gap| (0.0..=SEAM_MAX_GAP).contains(gap))
+                .min_by(f64::total_cmp)
+                .unwrap_or(0.0);
+            let seam_y = if above {
+                edge - gap / 2.0
+            } else {
+                edge + gap / 2.0
+            };
+            let min_y = screen.min().y + SEAM_EDGE_MARGIN;
+            let max_y = (screen.max().y - SEAM_WIDTH - SEAM_EDGE_MARGIN).max(min_y);
+            let y = (seam_y - SEAM_WIDTH / 2.0).clamp(min_y, max_y);
+            let inset = SEAM_VERTICAL_INSET.min(intent.frame.size.width / 4.0);
+            CGRect::new(
+                CGPoint::new(intent.frame.min().x + inset, y),
+                CGSize::new(intent.frame.size.width - 2.0 * inset, SEAM_WIDTH),
+            )
+        }
         WindowDropAction::Swap | WindowDropAction::Stack => intent.frame,
         WindowDropAction::Move(_) | WindowDropAction::ConsumeOrExpel(_) => simulated_frame,
     }
@@ -962,14 +974,14 @@ mod tests {
     fn scene(frame: CGRect) -> DragScene {
         DragScene {
             action_override: None,
-            source_neighbors: [false; 4],
+            source_column_member: None,
             targets: vec![target(2, frame)],
         }
     }
     fn scene_with(targets: Vec<DragSceneTarget>) -> DragScene {
         DragScene {
             action_override: None,
-            source_neighbors: [false; 4],
+            source_column_member: None,
             targets,
         }
     }
@@ -1110,24 +1122,24 @@ mod tests {
     }
 
     #[test]
-    fn original_tile_edges_offer_keyboard_equivalent_moves() {
-        // Diagonal, so no window lies straight past any edge of the source's tile.
-        let scene = scene(frame(220.0, 120.0, 200.0, 100.0));
+    fn dragging_to_either_side_of_the_source_row_offers_a_new_column() {
+        let scene = DragScene {
+            source_column_member: Some(w(2)),
+            ..scene(frame(0.0, 110.0, 200.0, 100.0))
+        };
         for ((x, y), direction) in [
             ((1.0, 50.0), Direction::Left),
-            ((199.0, 50.0), Direction::Right),
-            ((100.0, 1.0), Direction::Up),
-            ((100.0, 99.0), Direction::Down),
+            ((208.0, 50.0), Direction::Right),
         ] {
             let mut actor = native(true, rect(), scene.clone());
             motion(&mut actor, x, y);
             let intent = actor.intent().unwrap();
-            assert_eq!(intent.window, w(1));
-            assert_eq!(intent.action, WindowDropAction::Move(direction));
+            assert_eq!(intent.window, w(2));
+            assert_eq!(intent.action, WindowDropAction::Insert(direction));
             actor.set_preview(intent, PreviewResolution::Valid(rect()));
             assert_eq!(
                 actor.finish(MouseButton::Left).unwrap().target.unwrap().intent.action,
-                WindowDropAction::Move(direction)
+                WindowDropAction::Insert(direction)
             );
         }
     }
@@ -1152,8 +1164,7 @@ mod tests {
 
     #[test]
     fn source_tile_shows_no_home_overlay_before_or_after_leaving() {
-        let mut drag_scene = scene(frame(200.0, 0.0, 200.0, 100.0));
-        drag_scene.source_neighbors[1] = true;
+        let drag_scene = scene(frame(200.0, 0.0, 200.0, 100.0));
         let mut actor = native(true, rect(), drag_scene.clone());
         motion(&mut actor, 199.0, 50.0);
         assert!(actor.intent().is_none());
@@ -1196,7 +1207,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_area_places_seams_in_column_gaps_and_splits_vertically() {
+    fn preview_area_places_seams_at_column_and_row_edges() {
         let screen = frame(0.0, 0.0, 1200.0, 800.0);
         let a = frame(0.0, 0.0, 392.0, 800.0);
         let b = frame(400.0, 0.0, 392.0, 800.0);
@@ -1276,11 +1287,11 @@ mod tests {
         };
         assert_eq!(
             preview_area_for_intent(&drag_scene, src, b_north, screen, a),
-            frame(400.0, 0.0, 392.0, 400.0)
+            frame(408.0, 2.0, 376.0, 6.0)
         );
         assert_eq!(
             preview_area_for_intent(&drag_scene, src, b_south, screen, a),
-            frame(400.0, 400.0, 392.0, 400.0)
+            frame(408.0, 792.0, 376.0, 6.0)
         );
     }
 
@@ -1307,27 +1318,18 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_source_tile_edge_does_not_retry_the_same_move() {
-        for ((x, y), direction) in [
-            ((1.0, 50.0), Direction::Left),
-            ((199.0, 50.0), Direction::Right),
-            ((100.0, 1.0), Direction::Up),
-            ((100.0, 99.0), Direction::Down),
-        ] {
-            let mut actor = native(true, rect(), scene_with(vec![]));
-            motion(&mut actor, x, y);
-            let intent = actor.intent().unwrap();
-            assert_eq!(intent.window, w(1));
-            assert_eq!(intent.action, WindowDropAction::Move(direction));
+    fn desktop_background_beyond_the_gutter_clears_the_drop() {
+        let mut actor = native(true, rect(), scene(frame(210.0, 0.0, 200.0, 100.0)));
+        motion(&mut actor, 420.0, 50.0);
+        let intent = actor.pending_intent().unwrap();
+        assert_eq!(intent.action, WindowDropAction::Insert(Direction::Right));
+        actor.set_preview(intent, PreviewResolution::Valid(rect()));
+        assert!(actor.preview_target().is_some());
 
-            // A rejected preview must terminate the reactor's resolution loop.
-            assert!(
-                !actor.set_preview(intent, PreviewResolution::Unavailable),
-                "retries rejected {direction:?} move"
-            );
-            assert!(actor.intent().is_none());
-            assert!(actor.finish(MouseButton::Left).unwrap().target.is_none());
-        }
+        motion(&mut actor, 500.0, 50.0);
+        assert!(actor.intent().is_none());
+        assert!(actor.preview_target().is_none());
+        assert!(actor.finish(MouseButton::Left).unwrap().target.is_none());
     }
 
     #[test]
@@ -1346,7 +1348,7 @@ mod tests {
         let fallback = w(3);
         let scene = scene_with(vec![
             target(2, frame(220.0, 0.0, 200.0, 100.0)),
-            target(3, frame(440.0, 0.0, 200.0, 100.0)),
+            target(3, frame(250.0, 0.0, 200.0, 100.0)),
         ]);
         let mut actor = native(true, rect(), scene);
         motion(&mut actor, 230.0, 50.0);
@@ -1386,7 +1388,7 @@ mod tests {
         actor.set_preview(intent, PreviewResolution::Valid(rect()));
         assert!(actor.target().is_some());
 
-        let moved = frame(300.0, 0.0, 200.0, 100.0);
+        let moved = frame(225.0, 0.0, 200.0, 100.0);
         actor.replace_scene(scene(moved));
         assert!(actor.target().is_none());
         let moved_intent = actor.intent().unwrap();

@@ -15452,27 +15452,41 @@ fn tiled_drag_drop_seam_noop_and_vertical_split_previews() {
     }
 
     {
-        let (_, mut reactor, screen, space, (a, b, _), (a_frame, b_frame, _)) = setup();
+        let (mut apps, mut reactor, screen, space, (a, b, _), (a_frame, b_frame, _)) = setup();
         let wsid = start_drag(&mut reactor, space, a, a_frame.mid());
         reactor.handle_event(Event::DragMotion(DragMotion {
             point: CGPoint::new(b_frame.mid().x, b_frame.min().y + 12.0),
         }));
         let north_preview = reactor.drag_manager.actor.preview_target().unwrap();
-        assert_eq!(north_preview.kind, PreviewKind::Tile);
-        assert_eq!(north_preview.anchor, PreviewAnchor::Window(b));
-        assert_eq!(
-            north_preview.preview_area,
-            CGRect::new(
-                b_frame.origin,
-                CGSize::new(b_frame.size.width, b_frame.size.height / 2.0)
-            )
-        );
+        assert_eq!(north_preview.kind, PreviewKind::Seam);
+        assert_eq!(north_preview.anchor, PreviewAnchor::Front);
+        assert_eq!(north_preview.preview_area.size.height, 6.0);
+        assert_eq!(north_preview.preview_area.mid().x, b_frame.mid().x);
+        assert!((north_preview.preview_area.mid().y - b_frame.min().y).abs() <= 5.0);
 
         finish_drag(&mut reactor, wsid);
+        apps.simulate_until_quiet(&mut reactor);
         let a_after = laid_out_frame(&mut reactor, space, screen, a).unwrap();
         let b_after = laid_out_frame(&mut reactor, space, screen, b).unwrap();
         assert!((a_after.min().x - b_after.min().x).abs() < 1e-6);
         assert!(a_after.max().y < b_after.min().y);
+
+        let wsid = start_drag(&mut reactor, space, a, a_after.mid());
+        reactor.handle_event(Event::DragMotion(DragMotion {
+            point: CGPoint::new(a_after.min().x + 12.0, a_after.mid().y),
+        }));
+        let left_preview = reactor
+            .drag_manager
+            .actor
+            .preview_target()
+            .expect("the dragged row's left edge should offer a new column");
+        assert_eq!(left_preview.kind, PreviewKind::Seam);
+        finish_drag(&mut reactor, wsid);
+        let a_after = laid_out_frame(&mut reactor, space, screen, a).unwrap();
+        let b_after = laid_out_frame(&mut reactor, space, screen, b).unwrap();
+        assert!(a_after.max().x < b_after.min().x);
+        assert_eq!(a_after.origin.y, b_after.origin.y);
+        assert_eq!(a_after.size.height, b_after.size.height);
     }
 }
 

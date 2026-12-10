@@ -431,23 +431,17 @@ impl LayoutEngine {
             .find_map(|(candidate, frame)| (candidate == window).then_some(frame))
     }
 
-    pub(crate) fn source_move_neighbors(&self, space: SpaceId, source: WindowId) -> [bool; 4] {
-        let Some((workspace, layout)) = self.workspaces.active_layout_for_space(space) else {
-            return [false; 4];
-        };
-        let baseline = &self.workspaces[workspace].layout_system;
-        let directions = [
-            Direction::Left,
-            Direction::Right,
-            Direction::Up,
-            Direction::Down,
-        ];
-        directions.map(|direction| {
-            let Some(mut system) = baseline.preview_clone() else {
-                return false;
-            };
-            system.select_window(layout, source) && system.move_selection(layout, direction)
-        })
+    pub(crate) fn drop_source_column_member(
+        &self,
+        space: SpaceId,
+        source: WindowId,
+    ) -> Option<WindowId> {
+        let (workspace, layout) = self.workspaces.active_layout_for_space(space)?;
+        let mut system = self.workspaces[workspace].layout_system.preview_clone()?;
+        system.select_window(layout, source).then_some(())?;
+        system
+            .window_in_direction(layout, Direction::Up)
+            .or_else(|| system.window_in_direction(layout, Direction::Down))
     }
 
     pub(crate) fn query_workspace_layout(

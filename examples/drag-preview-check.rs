@@ -142,21 +142,43 @@ mod preview {
         if let Some(backdrop) = &preview.backdrop {
             assert!(backdrop.isHidden());
         }
-        preview.show_with_appearance(seam, PreviewAppearance {
-            reduce_motion: true,
-            ..appearance
-        })?;
         assert_eq!(preview.carrier, preview_frame(seam));
         assert!(preview.motion.is_none());
+        let mut swap = PreviewTarget {
+            kind: PreviewKind::Swap,
+            ..PreviewTarget::from(shifted)
+        };
+        swap.preview_area.origin.x += 30.0;
+        let contrast = PreviewAppearance {
+            increase_contrast: true,
+            reduce_transparency: true,
+            ..appearance
+        };
+        preview.show_with_appearance(swap, contrast)?;
+        assert_eq!(preview.carrier, preview_frame(swap));
+        assert!(preview.motion.is_none());
+        assert!(preview.tint.backgroundColor().is_none());
+        assert_eq!(preview.shape.borderWidth(), 3.0);
+        assert_eq!(preview.card.opacity(), 0.0);
+        if let Some(backdrop) = &preview.backdrop {
+            assert!(backdrop.isHidden());
+        }
+        preview.hide();
+        assert_eq!(preview.stage.opacity(), 0.0);
+        assert!(unsafe {
+            preview.stage.animationForKey(&NSString::from_str("preview.opacity")).is_none()
+        });
+        preview.show_with_appearance(swap, appearance)?;
         preview.show_with_appearance(shifted, appearance)?;
         assert_eq!(preview.style, PreviewKind::Stack);
         assert_eq!(preview.shape.cornerRadius(), PREVIEW_CORNER_RADIUS);
+        assert!(preview.motion.is_none());
         if let Some(mut recorder) = recorder {
             assert!(recorder.0.wait()?.success(), "preview motion recording failed");
         }
         preview.finish();
         println!(
-            "PASS: native preview reversals, compositor clock, carrier containment, and Reduce Motion settlement"
+            "PASS: native preview reversals, compositor clock, carrier containment, Reduce Motion settlement, and fixed insertion and swap markers"
         );
         Ok(())
     }

@@ -2,7 +2,7 @@
 use objc2_core_foundation::{CGPoint, CGRect};
 
 use crate::actor::app::WindowId;
-use crate::layout_engine::{Direction, WindowDropAction};
+use crate::layout_engine::WindowDropAction;
 use crate::sys::screen::SpaceId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,8 +23,7 @@ pub struct DragSceneTarget {
 pub struct DragScene {
     /// Layout-wide semantic override. Stack layouts use Swap for every zone.
     pub action_override: Option<WindowDropAction>,
-    /// Whether each source-tile edge points toward a logical tiled neighbor.
-    pub source_neighbors: [bool; 4],
+    pub source_column_member: Option<WindowId>,
     pub targets: Vec<DragSceneTarget>,
 }
 
@@ -55,6 +54,7 @@ pub struct DropTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewKind {
     Seam,
+    Swap,
     Tile,
     Stack,
 }
@@ -76,16 +76,14 @@ pub enum PreviewAnchor {
 impl From<DropTarget> for PreviewTarget {
     fn from(target: DropTarget) -> Self {
         let (anchor, kind) = match target.intent.action {
-            WindowDropAction::Insert(Direction::Left | Direction::Right) => {
-                (PreviewAnchor::Front, PreviewKind::Seam)
+            WindowDropAction::Insert(_) => (PreviewAnchor::Front, PreviewKind::Seam),
+            WindowDropAction::Swap => {
+                (PreviewAnchor::Window(target.intent.window), PreviewKind::Swap)
             }
             WindowDropAction::Stack => {
                 (PreviewAnchor::Window(target.intent.window), PreviewKind::Stack)
             }
-            WindowDropAction::Swap
-            | WindowDropAction::Insert(Direction::Up | Direction::Down)
-            | WindowDropAction::Move(_)
-            | WindowDropAction::ConsumeOrExpel(_) => {
+            WindowDropAction::Move(_) | WindowDropAction::ConsumeOrExpel(_) => {
                 (PreviewAnchor::Window(target.intent.window), PreviewKind::Tile)
             }
         };
