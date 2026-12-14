@@ -10,6 +10,8 @@ Exact snapshots can omit content geometry while the capture buffer still contain
 
 The capture session budgets one output surface for a screenshot and eight for a live stream, including its bootstrap frame, queue, and presentation buffers. Scrolling can prepare several full-resolution tiles while live streams are running, and the open-session retained snapshot cache (`SESSION_FRAME_BYTES`) is sized to 512 MiB so wide Retina workspaces keep all offscreen tiles warm at full resolution during rapid multi-column jumps.
 
+To prevent macOS from attaching a per-window purple sharing indicator (`WINDOW_SHARING_INDICATOR`) to captured windows, live streams never use `SCContentFilter::initWithDesktopIndependentWindow`. Stationary on-screen live sources (`CaptureMode::Live`) stream through `SCContentFilter::initWithDisplay_excludingWindows` cropped to the window's display-local bounds, updating `sourceRect` when bounds change and updating the exclusion filter on fresh discovery. Moving, clipped, or partially offscreen live sources (`CaptureMode::LiveMoving` or windows outside display bounds) capture live frames through an interval-paced `SCScreenshotManager` loop.
+
 Only the crate manifest, build script, library sources, and license files are included. Manifest entries for omitted upstream native tests and examples are removed. The crate remains excluded from the Rift workspace and is used through a relative path dependency.
 
 The upstream GPL-3.0 license is in `LICENSE`. The third-party notice is in `third-party/ProgressiveBlurHeader.LICENSE`.

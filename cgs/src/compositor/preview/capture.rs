@@ -52,6 +52,8 @@ struct Mailbox {
     control_pending: bool,
     dimensions: (usize, usize),
     interval: Duration,
+    source_rect: Option<objc2_core_foundation::CGRect>,
+    filter_generation: u64,
     latest: Option<Sample>,
     status: SourceStatus,
     last: Option<Instant>,
@@ -95,6 +97,8 @@ impl Default for Mailbox {
             control_pending: false,
             dimensions: (0, 0),
             interval: Duration::ZERO,
+            source_rect: None,
+            filter_generation: 0,
             latest: None,
             status: SourceStatus::Starting,
             last: None,
@@ -404,6 +408,21 @@ impl Drop for StreamLease {
         }
     }
 }
+enum StreamOp {
+    Start,
+    Stop,
+    UpdateConfig {
+        dimensions: (usize, usize),
+        interval: Duration,
+        source_rect: objc2_core_foundation::CGRect,
+    },
+    UpdateFilter {
+        filter: Retained<SCContentFilter>,
+        generation: u64,
+    },
+}
+unsafe impl Send for StreamOp {}
+
 // Immutable handles are used only on this serial queue. The output's mutable
 // state is confined to its mailbox. A completion pins the stream/output/lease
 // until it runs; a close during start/update chains stop after that completion.
@@ -418,15 +437,10 @@ struct StreamControl {
 unsafe impl Send for StreamControl {}
 unsafe impl Sync for StreamControl {}
 impl StreamControl {
-    fn submit(
-        self: &Arc<Self>,
-        action: Lifecycle,
-        success: Lifecycle,
-        dimensions: Option<((usize, usize), Duration)>,
-    ) {
+    fn submit(self: &Arc<Self>, action: Lifecycle, success: Lifecycle, op: StreamOp) {
         let control = self.clone();
         self.queue.exec_async(move || {
-            objc2::rc::autoreleasepool(|_| control.run(action, success, dimensions))
+            objc2::rc::autoreleasepool(|_| control.run(action, success, op))
         });
     }
 
@@ -438,15 +452,10 @@ impl StreamControl {
         m.control_pending = true;
         m.lifecycle = Lifecycle::Stopping;
         drop(m);
-        self.submit(Lifecycle::Stopping, Lifecycle::Stopped, None);
+        self.submit(Lifecycle::Stopping, Lifecycle::Stopped, StreamOp::Stop);
     }
 
-    fn run(
-        self: Arc<Self>,
-        action: Lifecycle,
-        success: Lifecycle,
-        dimensions: Option<((usize, usize), Duration)>,
-    ) {
+    fn run(self: Arc<Self>, action: Lifecycle, success: Lifecycle, op: StreamOp) {
         {
             let mut m = self.mailbox.lock().unwrap();
             if m.closed && action != Lifecycle::Stopping {
@@ -456,6 +465,16 @@ impl StreamControl {
                 return;
             }
         }
+        let applied_config = match &op {
+            StreamOp::UpdateConfig { dimensions, interval, source_rect } => {
+                Some((*dimensions, *interval, *source_rect))
+            }
+            _ => None,
+        };
+        let applied_generation = match &op {
+            StreamOp::UpdateFilter { generation, .. } => Some(*generation),
+            _ => None,
+        };
         let completion = Mutex::new(Some(self.clone()));
         let callback = RcBlock::new(move |error: *mut NSError| {
             let Some(control) = completion.lock().unwrap().take() else {
@@ -468,9 +487,13 @@ impl StreamControl {
                 m.status = SourceStatus::Failed(error.to_string());
             } else if m.lifecycle != Lifecycle::Failed {
                 m.lifecycle = success;
-                if let Some((size, interval)) = dimensions {
+                if let Some((size, interval, source_rect)) = applied_config {
                     m.dimensions = size;
                     m.interval = interval;
+                    m.source_rect = Some(source_rect);
+                }
+                if let Some(generation) = applied_generation {
+                    m.filter_generation = generation;
                 }
             }
             let closed = m.closed;
@@ -482,21 +505,120 @@ impl StreamControl {
             }
         });
         unsafe {
-            match action {
-                Lifecycle::Starting => {
+            match op {
+                StreamOp::Start => {
                     self.stream.startCaptureWithCompletionHandler(Some(&callback))
                 }
-                Lifecycle::Stopping => {
+                StreamOp::Stop => {
                     self.stream.stopCaptureWithCompletionHandler(Some(&callback))
                 }
-                Lifecycle::Updating => self.stream.updateConfiguration_completionHandler(
-                    &configuration(dimensions.unwrap().0, dimensions.unwrap().1),
-                    Some(&callback),
-                ),
-                _ => unreachable!(),
+                StreamOp::UpdateConfig { dimensions, interval, source_rect } => {
+                    self.stream.updateConfiguration_completionHandler(
+                        &display_configuration(dimensions, interval, source_rect),
+                        Some(&callback),
+                    )
+                }
+                StreamOp::UpdateFilter { filter, .. } => {
+                    self.stream.updateContentFilter_completionHandler(&filter, Some(&callback))
+                }
             }
         }
     }
+}
+
+struct SnapshotLoopControl {
+    filter: Retained<SCContentFilter>,
+    _lease: Arc<StreamLease>,
+    mailbox: Arc<Mutex<Mailbox>>,
+    wake: Arc<Wake>,
+    queue: DispatchRetained<DispatchQueue>,
+}
+unsafe impl Send for SnapshotLoopControl {}
+unsafe impl Sync for SnapshotLoopControl {}
+impl SnapshotLoopControl {
+    fn step(self: Arc<Self>) {
+        let (dimensions, interval) = {
+            let mut m = self.mailbox.lock().unwrap();
+            if m.closed || m.lifecycle != Lifecycle::Running {
+                m.control_pending = false;
+                return;
+            }
+            (m.dimensions, m.interval)
+        };
+        let config = configuration(dimensions, interval);
+        let keep_filter = self.filter.clone();
+        let keep_config = config.clone();
+        let started = Instant::now();
+        let next = self.clone();
+        let callback = RcBlock::new(move |sample: *mut CMSampleBuffer, _error: *mut NSError| {
+            let _retained = (&keep_filter, &keep_config);
+            let delay = {
+                let mut m = next.mailbox.lock().unwrap();
+                if m.closed || m.lifecycle != Lifecycle::Running {
+                    m.control_pending = false;
+                    return;
+                }
+                if let Some(sample) = unsafe { sample.as_ref() } {
+                    let begin = Instant::now();
+                    if m.publish(sample) {
+                        m.last_callback_us = begin.elapsed().as_micros() as u64;
+                    }
+                }
+                m.interval.saturating_sub(started.elapsed())
+            };
+            next.wake.notify();
+            let scheduled = next.clone();
+            if delay.is_zero() {
+                next.queue.exec_async(move || {
+                    objc2::rc::autoreleasepool(|_| scheduled.step());
+                });
+            } else {
+                let _ = next.queue.after(delay.try_into().unwrap(), move || {
+                    objc2::rc::autoreleasepool(|_| scheduled.step());
+                });
+            }
+        });
+        unsafe {
+            SCScreenshotManager::captureSampleBufferWithFilter_configuration_completionHandler(
+                &self.filter,
+                &config,
+                Some(&callback),
+            );
+        }
+    }
+}
+
+enum LiveControl {
+    DisplayStream {
+        control: Arc<StreamControl>,
+        display_id: u32,
+        desired_source_rect: objc2_core_foundation::CGRect,
+        pending_filter: Option<(u64, Retained<SCContentFilter>)>,
+        needs_reopen: bool,
+    },
+    SnapshotLoop(Arc<SnapshotLoopControl>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesiredLiveKind {
+    None,
+    DisplayStream,
+    SnapshotLoop,
+}
+
+fn desired_live_kind(mode: CaptureMode, has_display_target: bool) -> DesiredLiveKind {
+    match mode {
+        CaptureMode::Live if has_display_target => DesiredLiveKind::DisplayStream,
+        CaptureMode::Live | CaptureMode::LiveMoving => DesiredLiveKind::SnapshotLoop,
+        CaptureMode::Snapshot | CaptureMode::Inactive => DesiredLiveKind::None,
+    }
+}
+
+fn rect_close(a: objc2_core_foundation::CGRect, b: objc2_core_foundation::CGRect) -> bool {
+    (a.origin.x - b.origin.x).abs() <= 0.5
+        && (a.origin.y - b.origin.y).abs() <= 0.5
+        && (a.size.width - b.size.width).abs() <= 0.5
+        && (a.size.height - b.size.height).abs() <= 0.5
 }
 
 struct Slot {
@@ -504,7 +626,7 @@ struct Slot {
     _lease: Arc<StreamLease>,
     request: PreviewSource,
     native_dimensions: (usize, usize),
-    control: Option<Arc<StreamControl>>,
+    control: Option<LiveControl>,
     mailbox: Arc<Mutex<Mailbox>>,
     frame: Option<Frame>,
     // Texture views of at most three capture surfaces. These retain IOSurfaces,
@@ -519,7 +641,7 @@ impl Drop for Slot {
         mailbox.closed = true;
         mailbox.latest = None;
         drop(mailbox);
-        if let Some(control) = &self.control {
+        if let Some(LiveControl::DisplayStream { control, .. }) = &self.control {
             control.retire();
         }
     }
@@ -532,46 +654,93 @@ impl Slot {
     }
 
     fn drive(&mut self) {
-        let Some(control) = &self.control else { return };
-        let mut m = self.mailbox.lock().unwrap();
-        if m.control_pending {
-            return;
+        let Some(control) = &mut self.control else { return };
+        match control {
+            LiveControl::DisplayStream {
+                control,
+                desired_source_rect,
+                pending_filter,
+                ..
+            } => {
+                let mut m = self.mailbox.lock().unwrap();
+                if m.control_pending {
+                    return;
+                }
+                if self.dimensions != m.dimensions && m.dimensions != (0, 0) {
+                    self.dimensions = m.dimensions;
+                    self.textures.clear();
+                    // Keep the last valid frame while a new-size buffer is pending.
+                }
+                let previous = m.lifecycle;
+                let config_changed = m.dimensions != self.desired
+                    || m.interval != self.request.frame_interval
+                    || m.source_rect.is_none_or(|r| !rect_close(r, *desired_source_rect));
+                let filter_changed = pending_filter
+                    .as_ref()
+                    .is_some_and(|(generation, _)| *generation != m.filter_generation);
+                let (action, success, op) = if matches!(previous, Lifecycle::Running | Lifecycle::Stopped)
+                    && filter_changed
+                {
+                    let (generation, filter) = pending_filter.take().unwrap();
+                    (
+                        Lifecycle::Updating,
+                        previous,
+                        StreamOp::UpdateFilter { filter, generation },
+                    )
+                } else if matches!(previous, Lifecycle::Running | Lifecycle::Stopped)
+                    && config_changed
+                {
+                    (
+                        Lifecycle::Updating,
+                        previous,
+                        StreamOp::UpdateConfig {
+                            dimensions: self.desired,
+                            interval: self.request.frame_interval,
+                            source_rect: *desired_source_rect,
+                        },
+                    )
+                } else if previous == Lifecycle::Stopped
+                    && (self.request.mode.is_live() || self.frame.is_none())
+                {
+                    (Lifecycle::Starting, Lifecycle::Running, StreamOp::Start)
+                } else if previous == Lifecycle::Running
+                    && self.request.mode == CaptureMode::Snapshot
+                    && self.frame.is_some()
+                {
+                    (Lifecycle::Stopping, Lifecycle::Stopped, StreamOp::Stop)
+                } else {
+                    return;
+                };
+                m.lifecycle = action;
+                m.control_pending = true;
+                drop(m);
+                control.submit(action, success, op);
+            }
+            LiveControl::SnapshotLoop(control) => {
+                let mut m = self.mailbox.lock().unwrap();
+                if self.dimensions != self.desired && self.desired != (0, 0) {
+                    self.dimensions = self.desired;
+                    self.textures.clear();
+                }
+                m.dimensions = self.desired;
+                m.interval = self.request.frame_interval;
+                if self.request.mode.is_live() {
+                    if m.lifecycle == Lifecycle::Stopped {
+                        m.lifecycle = Lifecycle::Running;
+                        if !m.control_pending {
+                            m.control_pending = true;
+                            drop(m);
+                            let runner = control.clone();
+                            control.queue.exec_async(move || {
+                                objc2::rc::autoreleasepool(|_| runner.step());
+                            });
+                        }
+                    }
+                } else if m.lifecycle == Lifecycle::Running && self.frame.is_some() {
+                    m.lifecycle = Lifecycle::Stopped;
+                }
+            }
         }
-        if self.dimensions != m.dimensions && m.dimensions != (0, 0) {
-            self.dimensions = m.dimensions;
-            self.textures.clear();
-            // Keep the last valid frame while a new-size buffer is pending.
-        }
-        let previous = m.lifecycle;
-        let action = if matches!(previous, Lifecycle::Running | Lifecycle::Stopped)
-            && (m.dimensions != self.desired || m.interval != self.request.frame_interval)
-        {
-            Some(Lifecycle::Updating)
-        } else if previous == Lifecycle::Stopped
-            && (self.request.mode == CaptureMode::Live || self.frame.is_none())
-        {
-            Some(Lifecycle::Starting)
-        } else if previous == Lifecycle::Running
-            && self.request.mode == CaptureMode::Snapshot
-            && self.frame.is_some()
-        {
-            Some(Lifecycle::Stopping)
-        } else {
-            None
-        };
-        let Some(action) = action else {
-            return;
-        };
-        m.lifecycle = action;
-        m.control_pending = true;
-        drop(m);
-        let (success, dimensions) = match action {
-            Lifecycle::Updating => (previous, Some((self.desired, self.request.frame_interval))),
-            Lifecycle::Starting => (Lifecycle::Running, None),
-            Lifecycle::Stopping => (Lifecycle::Stopped, None),
-            _ => unreachable!(),
-        };
-        control.submit(action, success, dimensions);
     }
 }
 
@@ -807,6 +976,132 @@ struct Opening {
     process_id: i32,
     result: Arc<Mutex<Option<Result<Opened, String>>>>,
 }
+fn cg_window_bounds(
+    window_id: u32,
+    process_id: i32,
+) -> Option<objc2_core_foundation::CGRect> {
+    use objc2::runtime::AnyObject;
+    use objc2_core_foundation::{CFArray, CGPoint, CGRect, CGSize};
+    use objc2_core_graphics::CGWindowListCreateDescriptionFromArray;
+    let mut id = window_id as usize as *const std::ffi::c_void;
+    let list = unsafe {
+        CFArray::new(None, &mut id, 1, std::ptr::null())
+            .and_then(|ids| CGWindowListCreateDescriptionFromArray(Some(&ids)))
+    }?;
+    let list =
+        unsafe { &*(&*list as *const _ as *const NSArray<NSDictionary<NSString, AnyObject>>) };
+    for entry in list {
+        let Some(pid) = entry.objectForKey(ns_string!("kCGWindowOwnerPID")) else {
+            continue;
+        };
+        if pid.downcast_ref::<NSNumber>().is_none_or(|n| n.intValue() != process_id) {
+            continue;
+        }
+        let Some(bounds_obj) = entry.objectForKey(ns_string!("kCGWindowBounds")) else {
+            continue;
+        };
+        let Some(bounds) = bounds_obj.downcast_ref::<NSDictionary>() else {
+            continue;
+        };
+        let coord = |key: &NSString| {
+            bounds
+                .objectForKey(key)
+                .and_then(|v| v.downcast_ref::<NSNumber>().map(|n| n.doubleValue()))
+        };
+        if let (Some(x), Some(y), Some(width), Some(height)) = (
+            coord(ns_string!("X")),
+            coord(ns_string!("Y")),
+            coord(ns_string!("Width")),
+            coord(ns_string!("Height")),
+        ) {
+            return Some(CGRect::new(CGPoint::new(x, y), CGSize::new(width, height)));
+        }
+    }
+    None
+}
+
+fn display_local_source_rect(
+    window_frame: objc2_core_foundation::CGRect,
+    display_frame: objc2_core_foundation::CGRect,
+) -> Option<objc2_core_foundation::CGRect> {
+    const TOLERANCE: f64 = 1.0;
+    if window_frame.size.width <= 0.0 || window_frame.size.height <= 0.0 {
+        return None;
+    }
+    let win_min_x = window_frame.origin.x;
+    let win_min_y = window_frame.origin.y;
+    let win_max_x = win_min_x + window_frame.size.width;
+    let win_max_y = win_min_y + window_frame.size.height;
+    let disp_min_x = display_frame.origin.x;
+    let disp_min_y = display_frame.origin.y;
+    let disp_max_x = disp_min_x + display_frame.size.width;
+    let disp_max_y = disp_min_y + display_frame.size.height;
+    if win_min_x < disp_min_x - TOLERANCE
+        || win_min_y < disp_min_y - TOLERANCE
+        || win_max_x > disp_max_x + TOLERANCE
+        || win_max_y > disp_max_y + TOLERANCE
+    {
+        return None;
+    }
+    let x = (win_min_x - disp_min_x).max(0.0);
+    let y = (win_min_y - disp_min_y).max(0.0);
+    let width = window_frame.size.width.min((display_frame.size.width - x).max(0.0));
+    let height = window_frame.size.height.min((display_frame.size.height - y).max(0.0));
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some(objc2_core_foundation::CGRect::new(
+        objc2_core_foundation::CGPoint::new(x, y),
+        objc2_core_foundation::CGSize::new(width, height),
+    ))
+}
+
+fn display_target_for_window(
+    shareable: &SCShareableContent,
+    window_frame: objc2_core_foundation::CGRect,
+) -> Option<(Retained<SCDisplay>, u32, objc2_core_foundation::CGRect)> {
+    for display in unsafe { shareable.displays() }.iter() {
+        let disp_frame = unsafe { display.frame() };
+        if let Some(local) = display_local_source_rect(window_frame, disp_frame) {
+            let display_id = unsafe { display.displayID() };
+            return Some((display, display_id, local));
+        }
+    }
+    None
+}
+
+fn build_display_exclusion_filter(
+    shareable: &SCShareableContent,
+    display: &SCDisplay,
+    window_id: u32,
+) -> Retained<SCContentFilter> {
+    let excluded: Vec<_> = unsafe { shareable.windows() }
+        .iter()
+        .filter(|w| unsafe { w.windowID() } != window_id)
+        .collect();
+    let excluded = NSArray::from_retained_slice(&excluded);
+    let filter = unsafe {
+        SCContentFilter::initWithDisplay_excludingWindows(
+            SCContentFilter::alloc(),
+            display,
+            &excluded,
+        )
+    };
+    unsafe { filter.setIncludeMenuBar(false) };
+    filter
+}
+
+fn display_exclusion_filter_for_display(
+    shareable: &SCShareableContent,
+    display_id: u32,
+    window_id: u32,
+) -> Option<Retained<SCContentFilter>> {
+    let display = unsafe { shareable.displays() }
+        .iter()
+        .find(|d| unsafe { d.displayID() } == display_id)?;
+    Some(build_display_exclusion_filter(shareable, &display, window_id))
+}
+
 fn open_source(
     window: WindowDescription,
     request: PreviewSource,
@@ -816,6 +1111,7 @@ fn open_source(
     wake: Arc<Wake>,
     native: Option<(usize, usize)>,
     bootstrap: bool,
+    content: Option<(u64, Content)>,
 ) -> Result<(Opened, Option<Bootstrap>), String> {
     let mut setup_us = [0; 3];
     let begin = Instant::now();
@@ -830,7 +1126,7 @@ fn open_source(
     );
     setup_us[0] = begin.elapsed().as_micros() as u64;
     let dimensions = capture_dimensions(&request, native.unwrap_or(native_dimensions), None);
-    let bytes = capture_bytes(dimensions, request.mode == CaptureMode::Live);
+    let bytes = capture_bytes(dimensions, request.mode.is_live());
     if dimensions.0 == 0 || dimensions.1 == 0 || bytes > 256 * 1024 * 1024 {
         return Err(format!(
             "capture memory limit: {}x{}, {} reserved bytes",
@@ -855,40 +1151,76 @@ fn open_source(
         lease: lease.clone(),
         snapshot: request.mode == CaptureMode::Snapshot,
     });
-    let control = if request.mode == CaptureMode::Live {
-        let output = Output::alloc().set_ivars(OutputState {
-            mailbox: mailbox.clone(),
-            wake: wake.clone(),
-        });
-        let output: Retained<Output> = unsafe { msg_send![super(output), init] };
-        let create_start = Instant::now();
-        let stream = unsafe {
-            SCStream::initWithFilter_configuration_delegate(
-                SCStream::alloc(),
-                &filter,
-                &config,
-                Some(ProtocolObject::from_ref(&*output)),
-            )
+    let control = if request.mode.is_live() {
+        let display_target = if request.mode == CaptureMode::Live {
+            content.as_ref().and_then(|(generation, content)| {
+                let bounds = cg_window_bounds(window.id, window.pid)
+                    .unwrap_or_else(|| unsafe { window.window.frame() });
+                let (display, display_id, source_rect) =
+                    display_target_for_window(&content.shareable, bounds)?;
+                let display_filter =
+                    build_display_exclusion_filter(&content.shareable, &display, window.id);
+                Some((display_filter, display_id, source_rect, *generation))
+            })
+        } else {
+            None
         };
-        unsafe {
-            stream.addStreamOutput_type_sampleHandlerQueue_error(
-                ProtocolObject::from_ref(&*output),
-                SCStreamOutputType::Screen,
-                Some(&queue),
-            )
+        if let Some((display_filter, display_id, source_rect, generation)) = display_target {
+            let output = Output::alloc().set_ivars(OutputState {
+                mailbox: mailbox.clone(),
+                wake: wake.clone(),
+            });
+            let output: Retained<Output> = unsafe { msg_send![super(output), init] };
+            let stream_config =
+                display_configuration(dimensions, request.frame_interval, source_rect);
+            let create_start = Instant::now();
+            let stream = unsafe {
+                SCStream::initWithFilter_configuration_delegate(
+                    SCStream::alloc(),
+                    &display_filter,
+                    &stream_config,
+                    Some(ProtocolObject::from_ref(&*output)),
+                )
+            };
+            unsafe {
+                stream.addStreamOutput_type_sampleHandlerQueue_error(
+                    ProtocolObject::from_ref(&*output),
+                    SCStreamOutputType::Screen,
+                    Some(&queue),
+                )
+            }
+            .map_err(|e| e.to_string())?;
+            setup_us[1] = create_start.elapsed().as_micros() as u64;
+            {
+                let mut m = mailbox.lock().unwrap();
+                m.source_rect = Some(source_rect);
+                m.filter_generation = generation;
+            }
+            lease.stream.store(true, Ordering::Release);
+            LIVE_STREAMS.fetch_add(1, Ordering::AcqRel);
+            Some(LiveControl::DisplayStream {
+                control: Arc::new(StreamControl {
+                    stream,
+                    _output: output,
+                    _lease: lease.clone(),
+                    mailbox: mailbox.clone(),
+                    wake: wake.clone(),
+                    queue: controls,
+                }),
+                display_id,
+                desired_source_rect: source_rect,
+                pending_filter: None,
+                needs_reopen: false,
+            })
+        } else {
+            Some(LiveControl::SnapshotLoop(Arc::new(SnapshotLoopControl {
+                filter,
+                _lease: lease.clone(),
+                mailbox: mailbox.clone(),
+                wake: wake.clone(),
+                queue: controls,
+            })))
         }
-        .map_err(|e| e.to_string())?;
-        setup_us[1] = create_start.elapsed().as_micros() as u64;
-        lease.stream.store(true, Ordering::Release);
-        LIVE_STREAMS.fetch_add(1, Ordering::AcqRel);
-        Some(Arc::new(StreamControl {
-            stream,
-            _output: output,
-            _lease: lease.clone(),
-            mailbox: mailbox.clone(),
-            wake: wake.clone(),
-            queue: controls,
-        }))
     } else {
         None
     };
@@ -980,6 +1312,9 @@ pub(super) struct Captures {
     opening: Vec<Opening>,
     requested: Vec<PreviewSource>,
     windows: Option<Vec<WindowDescription>>,
+    content: Option<(u64, Content)>,
+    shareable_generation: u64,
+    bounds_checked: Instant,
     discovery: Arc<Mutex<Discovery>>,
     direct: Arc<Mutex<DirectDiscovery>>,
     direct_used: bool,
@@ -1005,6 +1340,9 @@ impl Captures {
             opening: Vec::with_capacity(8),
             requested: Vec::new(),
             windows: None,
+            content: None,
+            shareable_generation: 0,
+            bounds_checked: Instant::now(),
             discovery: Arc::default(),
             direct: Arc::default(),
             direct_used: false,
@@ -1037,6 +1375,7 @@ impl Captures {
         self.opening.clear();
         self.cached.clear();
         self.windows = None;
+        self.content = None;
         self.direct = Arc::default();
         self.direct_used = false;
         self.unavailable.clear();
@@ -1325,9 +1664,20 @@ impl Captures {
                     .cloned()
                     .collect(),
             );
+            self.shareable_generation = self.shareable_generation.wrapping_add(1).max(1);
+            self.content = Some((self.shareable_generation, content));
             self.reconcile = true;
         }
+        if self.bounds_checked.elapsed() >= Duration::from_millis(100)
+            && self
+                .slots
+                .iter()
+                .any(|s| matches!(s.control, Some(LiveControl::DisplayStream { .. })))
+        {
+            self.sync_display_stream_bounds();
+        }
         if self.reconcile && self.windows.is_some() {
+            self.sync_display_stream_bounds();
             self.reconcile()?;
             self.reconcile = false;
         }
@@ -1345,6 +1695,57 @@ impl Captures {
         Ok(())
     }
 
+    fn sync_display_stream_bounds(&mut self) {
+        self.bounds_checked = Instant::now();
+        let Some((generation, content)) = &self.content else {
+            return;
+        };
+        let generation = *generation;
+        for slot in &mut self.slots {
+            let Some(LiveControl::DisplayStream {
+                display_id,
+                desired_source_rect,
+                pending_filter,
+                needs_reopen,
+                ..
+            }) = &mut slot.control
+            else {
+                continue;
+            };
+            let current_filter_gen = slot.mailbox.lock().unwrap().filter_generation;
+            if current_filter_gen != generation
+                && pending_filter.as_ref().is_none_or(|(g, _)| *g != generation)
+            {
+                if let Some(filter) = display_exclusion_filter_for_display(
+                    &content.shareable,
+                    *display_id,
+                    slot.request.window_id,
+                ) {
+                    *pending_filter = Some((generation, filter));
+                } else {
+                    *needs_reopen = true;
+                    self.reconcile = true;
+                    continue;
+                }
+            }
+            let Some(bounds) = cg_window_bounds(slot.request.window_id, slot.request.process_id)
+            else {
+                continue;
+            };
+            match display_target_for_window(&content.shareable, bounds) {
+                Some((_, target_display, local_rect)) if target_display == *display_id => {
+                    if !rect_close(*desired_source_rect, local_rect) {
+                        *desired_source_rect = local_rect;
+                    }
+                }
+                _ => {
+                    *needs_reopen = true;
+                    self.reconcile = true;
+                }
+            }
+        }
+    }
+
     fn reconcile(&mut self) -> PreviewResult<()> {
         self.capacity_limit = 0;
         let windows = self.windows.as_ref().unwrap();
@@ -1356,7 +1757,7 @@ impl Captures {
             .requested
             .iter()
             .filter(|p| p.mode == CaptureMode::Snapshot)
-            .chain(self.requested.iter().filter(|p| p.mode == CaptureMode::Live).skip(6))
+            .chain(self.requested.iter().filter(|p| p.mode.is_live()).skip(6))
             .any(|p| self.needs_sample(p) && !self.unavailable.contains_key(&p.window_id));
         let live_limit = if pending {
             // Reserve most of the cold pool for first frames. Preserve
@@ -1369,7 +1770,7 @@ impl Captures {
         let foreground_ready = self
             .requested
             .iter()
-            .filter(|p| p.mode == CaptureMode::Live)
+            .filter(|p| p.mode.is_live())
             .take(live_limit)
             .all(|p| {
                 // A usable foreground frame is sufficient. Waiting for its
@@ -1385,7 +1786,7 @@ impl Captures {
                 continue;
             }
             let mut request = requested.clone();
-            if request.mode == CaptureMode::Live {
+            if request.mode.is_live() {
                 live_index += 1;
             }
             if request.mode == CaptureMode::Snapshot || live_index > live_limit {
@@ -1400,7 +1801,7 @@ impl Captures {
             // Get initial pixels without waiting for SCStream construction. Once
             // imported, this one-shot slot is upgraded to Live using its cached
             // frame, so stream startup cannot delay the first presentation.
-            if request.mode == CaptureMode::Live && self.source_frame(&request).is_none() {
+            if request.mode.is_live() && self.source_frame(&request).is_none() {
                 request.mode = CaptureMode::Snapshot;
             }
             let request = &request;
@@ -1414,12 +1815,27 @@ impl Captures {
                 }
                 continue;
             };
+            let has_display_target = request.mode == CaptureMode::Live
+                && self.content.as_ref().is_some_and(|(_, content)| {
+                    let bounds = cg_window_bounds(window.id, window.pid)
+                        .unwrap_or_else(|| unsafe { window.window.frame() });
+                    display_target_for_window(&content.shareable, bounds).is_some()
+                });
+            let want_kind = desired_live_kind(request.mode, has_display_target);
             if !self.slots.iter().any(|s| {
                 s.request.window_id == request.window_id
                     && s.request.process_id == request.process_id
-                    && (request.mode != CaptureMode::Live
-                        || s.control.is_some()
-                        || s.frame.is_none())
+                    && match want_kind {
+                        DesiredLiveKind::None => true,
+                        DesiredLiveKind::DisplayStream => matches!(
+                            s.control,
+                            Some(LiveControl::DisplayStream { needs_reopen: false, .. })
+                        ) || (s.control.is_none() && s.frame.is_none()),
+                        DesiredLiveKind::SnapshotLoop => matches!(
+                            s.control,
+                            Some(LiveControl::SnapshotLoop(_))
+                        ) || (s.control.is_none() && s.frame.is_none()),
+                    }
             }) {
                 if self
                     .opening
@@ -1450,6 +1866,7 @@ impl Captures {
                 let native = self.native_sizes.get(&request.window_id).copied();
                 let bootstrap =
                     request.mode == CaptureMode::Snapshot || self.needs_sample(&request);
+                let content = self.content.clone();
                 let wake = self.wake.clone();
                 let queue = self.queue.clone();
                 let controls = self.controls.clone();
@@ -1469,6 +1886,7 @@ impl Captures {
                             wake.clone(),
                             native,
                             bootstrap,
+                            content,
                         );
                         match opened {
                             Ok((opened, initial)) => {
@@ -1501,7 +1919,7 @@ impl Captures {
                 continue;
             }
             if bytes > budget {
-                if request.mode == CaptureMode::Live {
+                if request.mode.is_live() {
                     self.unavailable
                         .insert(request.window_id, "active capture memory limit".into());
                 }
@@ -1606,7 +2024,7 @@ impl Captures {
                 CaptureResolution::Exact { width, height } => (width, height),
                 _ => slot.native_dimensions,
             };
-            let exact_snapshot = slot.control.is_none()
+            let exact_snapshot = !matches!(slot.control, Some(LiveControl::DisplayStream { .. }))
                 && matches!(slot.request.resolution, CaptureResolution::Exact { .. });
             let (uv, native_size) = content_geometry(
                 &sample.0,
@@ -1942,6 +2360,73 @@ mod exact_capture_tests {
         }
         assert_eq!(padded_snapshot_uv(&bytes, stride, width, height), None);
     }
+
+    #[test]
+    fn exact_capture_display_local_source_rect_requires_window_inside_display() {
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        let primary = CGRect::new(CGPoint::new(0., 0.), CGSize::new(1920., 1080.));
+        let secondary = CGRect::new(CGPoint::new(416., 1080.), CGSize::new(1800., 1169.));
+
+        assert_eq!(
+            display_local_source_rect(
+                CGRect::new(CGPoint::new(0., 31.), CGSize::new(960., 1049.)),
+                primary,
+            ),
+            Some(CGRect::new(CGPoint::new(0., 31.), CGSize::new(960., 1049.)))
+        );
+        assert_eq!(
+            display_local_source_rect(
+                CGRect::new(CGPoint::new(516., 1120.), CGSize::new(900., 1000.)),
+                secondary,
+            ),
+            Some(CGRect::new(CGPoint::new(100., 40.), CGSize::new(900., 1000.)))
+        );
+        // 1pt rounding overhang clamps cleanly to the display bounds.
+        assert_eq!(
+            display_local_source_rect(
+                CGRect::new(CGPoint::new(-0.5, 31.), CGSize::new(1920., 1049.)),
+                primary,
+            ),
+            Some(CGRect::new(CGPoint::new(0., 31.), CGSize::new(1920., 1049.)))
+        );
+        // Partially offscreen or parked windows fall back to snapshot loop.
+        assert_eq!(
+            display_local_source_rect(
+                CGRect::new(CGPoint::new(-100., 31.), CGSize::new(960., 1049.)),
+                primary,
+            ),
+            None
+        );
+        assert_eq!(
+            display_local_source_rect(
+                CGRect::new(CGPoint::new(1919., 31.), CGSize::new(960., 1049.)),
+                primary,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn exact_capture_live_kind_avoids_desktop_independent_streams() {
+        assert_eq!(desired_live_kind(CaptureMode::Live, true), DesiredLiveKind::DisplayStream);
+        assert_eq!(desired_live_kind(CaptureMode::Live, false), DesiredLiveKind::SnapshotLoop);
+        assert_eq!(desired_live_kind(CaptureMode::LiveMoving, true), DesiredLiveKind::SnapshotLoop);
+        assert_eq!(desired_live_kind(CaptureMode::LiveMoving, false), DesiredLiveKind::SnapshotLoop);
+        assert_eq!(desired_live_kind(CaptureMode::Snapshot, true), DesiredLiveKind::None);
+        assert_eq!(desired_live_kind(CaptureMode::Inactive, true), DesiredLiveKind::None);
+    }
+}
+fn display_configuration(
+    (width, height): (usize, usize),
+    interval: Duration,
+    source_rect: objc2_core_foundation::CGRect,
+) -> Retained<SCStreamConfiguration> {
+    let config = configuration((width, height), interval);
+    unsafe {
+        config.setSourceRect(source_rect);
+        config.setIgnoreShadowsDisplay(true);
+    }
+    config
 }
 fn configuration(
     (width, height): (usize, usize),

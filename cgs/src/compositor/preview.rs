@@ -51,8 +51,14 @@ impl From<super::CgsWindowError> for PreviewError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureMode {
     Live,
+    LiveMoving,
     Snapshot,
     Inactive,
+}
+impl CaptureMode {
+    pub(crate) fn is_live(self) -> bool {
+        matches!(self, Self::Live | Self::LiveMoving)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureResolution {

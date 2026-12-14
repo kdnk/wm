@@ -461,7 +461,7 @@ fn capture_request(slice: &Slice, width_backing_size: &mut Option<CGSize>) -> Pr
         slice.frame.size
     };
     let (mode, priority, fps) = if slice.clip.is_some() {
-        (CaptureMode::Live, 2, 60.)
+        (CaptureMode::LiveMoving, 2, 60.)
     } else if visible.is_none() {
         let distance = (slice.screen.min().x - slice.frame.max().x)
             .max(slice.frame.min().x - slice.screen.max().x)
@@ -477,7 +477,7 @@ fn capture_request(slice: &Slice, width_backing_size: &mut Option<CGSize>) -> Pr
     } else if cropped.is_some() {
         (CaptureMode::Snapshot, 1, 60.)
     } else if slice.in_motion {
-        (CaptureMode::Live, 1, 60.)
+        (CaptureMode::LiveMoving, 1, 60.)
     } else if slice.strip_eligible
         && visible.is_some_and(|tile| substantially_visible(tile.crop, slice.screen))
     {
@@ -1042,7 +1042,7 @@ mod tests {
         assert_eq!(capture_request(&slice, &mut backing_size), snapshot);
         slice.clip = Some(narrow);
         let clipped = capture_request(&slice, &mut backing_size);
-        assert_eq!(clipped.mode, CaptureMode::Live);
+        assert_eq!(clipped.mode, CaptureMode::LiveMoving);
         assert_eq!(clipped.resolution, CaptureResolution::Exact {
             width: 1500,
             height: 1600
@@ -1089,7 +1089,7 @@ mod tests {
         let outside = capture_request(&tile, &mut backing_size);
         assert_eq!(
             (clipped.mode, moving.mode),
-            (CaptureMode::Live, CaptureMode::Live)
+            (CaptureMode::LiveMoving, CaptureMode::LiveMoving)
         );
         assert_eq!(
             (idle.mode, outside.mode),
