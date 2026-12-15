@@ -2144,7 +2144,7 @@ dependencies = [
 
 [[package]]
 name = "wm"
-version = "0.24.1"
+version = "0.24.2"
 dependencies = [
  "anyhow",
  "bitflags 2.11.0",
