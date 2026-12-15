@@ -1347,6 +1347,7 @@ fn is_ordered_focus_attachment(
     parent != 0
         && parent == target.as_u32()
         && tags.contains(SLSWindowTags::ATTACHED)
+        && !tags.contains(SLSWindowTags::IGNORE_FOR_EVENTS)
         && !is_attached_sharing_indicator(tags, parent)
         && ordered()
 }
