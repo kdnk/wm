@@ -1471,9 +1471,13 @@ mod tests {
         let parent = WindowServerId::new(1);
         let unrelated = WindowServerId::new(2);
         let tags = SLSWindowTags::ATTACHED;
+        let chrome_link_status_bubble = SLSWindowTags::from_bits_retain(0x1400c2282);
+        let chrome_find_bar = SLSWindowTags::from_bits_retain(0x1400c2482);
         for (target, windows, expected_events) in [
             (child, vec![(1, tags, true)], 2),
             (parent, vec![(1, tags, true)], 0),
+            (parent, vec![(1, chrome_find_bar, true)], 0),
+            (parent, vec![(1, chrome_link_status_bubble, true)], 2),
             (unrelated, vec![(1, tags, true)], 2),
             (parent, vec![(1, tags, false)], 2),
             (parent, vec![], 2),
